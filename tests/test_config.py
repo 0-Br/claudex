@@ -1,616 +1,625 @@
-"""claudex.config：`claudex.toml` 的结构校验与模型引用解析。"""
+"""`claudex.config`：`claudex.toml` 的解析与校验，两份片段的读取，模型引用的解析。
 
-import copy
+设计 §4.2 与 §4.3 的每一条规则与每一种报错各有用例。
+"""
+
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from claudex import config
-from claudex.config import ConfigError
+from claudex.output import ConfigError
+
+type WriteConfig = Callable[[str], Path]
+
+TIERS_OK = """
+[tiers]
+fable = "or/vendor/model-d:floor"
+opus = "sub/model-b"
+sonnet = "plan/model-e"
+haiku = "or/vendor/model-c"
+"""
+
+SOURCES_OK = """
+[sources.sub]
+type = "codex"
+
+[sources.or]
+type = "openrouter"
+models = ["vendor/model-c", "vendor/model-d:floor"]
+
+[sources.plan]
+type = "anthropic"
+base_url = "https://example.invalid/anthropic"
+models = ["model-e", "model-f"]
+"""
+
+FULL = """
+compact_factor = 0.9
+
+[gateway]
+port = 18317
+
+[sources.sub]
+type = "codex"
+exclude = ["model-x-*"]
+
+[sources.ag]
+type = "antigravity"
+models = ["model-g"]
+
+[sources.or]
+type = "openrouter"
+models = ["vendor/model-c", "vendor/model-d:floor"]
+
+[sources.oa]
+type = "openai"
+base_url = "http://example.invalid/v1"
+models = ["model-h"]
+
+[sources.plan]
+type = "anthropic"
+base_url = "https://example.invalid/anthropic"
+models = ["model-e", "model-f"]
+
+[models."plan/model-f"]
+context = 256000
+efforts = ["high", "low"]
+name = "Model F"
+price = "vendor/model-f"
+behaves_as = "claude-model-alpha"
+
+[models."oa/model-h"]
+input = ["text", "image"]
+efforts = []
+
+[tiers]
+main = "opus"
+fable = "or/vendor/model-d:floor"
+opus = "sub/model-b"
+sonnet = "plan/model-e"
+haiku = "or/vendor/model-c"
+
+[statusline]
+renderer = "my-statusline"
+extras = "slots"
+"""
 
 
-def valid_data() -> dict[str, object]:
-    """覆盖五种 type 的最小合法配置。"""
-    return {
-        "default_profile": "daily",
-        "mcp_deny": ["mcp__alpha__*"],
-        "compact_window_factor": 0.9,
-        "sources": {
-            "sub": {"type": "codex", "models": ["alpha-1", "alpha-2"]},
-            "ag": {"type": "antigravity", "models": ["beta-1"]},
-            "or": {
-                "type": "openrouter",
-                "models": [
-                    "acme/gamma-1",
-                    {"id": "acme/gamma-2", "openrouter": "acme/gamma-2-alt"},
-                ],
-            },
-            "oa": {
-                "type": "openai",
-                "base_url": "https://oa.example.invalid/v1",
-                "models": ["delta-1"],
-            },
-            "acme": {
-                "type": "anthropic",
-                "base_url": "http://acme.example.invalid/anthropic",
-                "models": [
-                    {"id": "epsilon-1", "openrouter": "acme/epsilon-1"},
-                    {
-                        "id": "epsilon-2",
-                        "context": 256000,
-                        "efforts": ["low", "high"],
-                        "display": "Epsilon Two",
-                    },
-                ],
-            },
-        },
-        "profiles": {
-            "daily": {
-                "fable": "or/acme/gamma-1",
-                "opus": "sub/alpha-1",
-                "sonnet": "acme/epsilon-2",
-                "haiku": "ag/beta-1",
-            },
-            "alt": {
-                "fable": "oa/delta-1",
-                "opus": "sub/alpha-2",
-                "sonnet": "or/acme/gamma-2",
-                "haiku": "acme/epsilon-1",
-            },
-        },
-    }
-
-
-def _sources(data: dict[str, object]) -> dict[str, object]:
-    sources = data["sources"]
-    assert isinstance(sources, dict)
-    return sources
-
-
-def _source(data: dict[str, object], name: str) -> dict[str, object]:
-    source = _sources(data)[name]
-    assert isinstance(source, dict)
-    return source
-
-
-def _profile(data: dict[str, object], name: str) -> dict[str, object]:
-    profiles = data["profiles"]
-    assert isinstance(profiles, dict)
-    profile = profiles[name]
-    assert isinstance(profile, dict)
-    return profile
-
-
-def _models(data: dict[str, object], source: str) -> list[object]:
-    models = _source(data, source)["models"]
-    assert isinstance(models, list)
-    return models
-
-
-# -----------------------------------------------------------------------------
-# 合法配置
-# -----------------------------------------------------------------------------
-
-
-def test_valid_config_parses_into_structure() -> None:
-    parsed = config.parse_config(valid_data())
-    assert parsed.default_profile == "daily"
-    assert parsed.mcp_deny == ("mcp__alpha__*",)
-    assert parsed.compact_window_factor == 0.9
-    assert list(parsed.sources) == ["sub", "ag", "or", "oa", "acme"]
-    assert parsed.sources["sub"] == config.Source(
-        name="sub",
-        type="codex",
-        base_url=None,
-        models=(
-            config.ModelEntry("alpha-1", None, None, None, None, None),
-            config.ModelEntry("alpha-2", None, None, None, None, None),
-        ),
-    )
-    assert parsed.sources["oa"].base_url == "https://oa.example.invalid/v1"
-    assert parsed.sources["acme"].models[1] == config.ModelEntry(
-        id="epsilon-2",
-        openrouter=None,
-        context=256000,
-        efforts=("low", "high"),
-        display="Epsilon Two",
-        input_modalities=None,
-    )
-    assert parsed.profiles["alt"] == config.Profile(
-        name="alt",
-        fable="oa/delta-1",
-        opus="sub/alpha-2",
-        sonnet="or/acme/gamma-2",
-        haiku="acme/epsilon-1",
-    )
-
-
-def test_optional_top_level_keys_have_defaults() -> None:
-    data = valid_data()
-    del data["mcp_deny"]
-    del data["compact_window_factor"]
-    parsed = config.parse_config(data)
-    assert parsed.mcp_deny == ()
-    assert parsed.compact_window_factor == 0.95
-
-
-def test_subscription_source_accepts_table_entries_without_slug_default() -> None:
-    data = valid_data()
-    _models(data, "sub")[1] = {
-        "id": "alpha-2",
-        "openrouter": "acme/alpha-2",
-        "context": 400000,
-        "efforts": ["low", "medium"],
-        "display": "Alpha Two",
-    }
-    _models(data, "ag")[0] = {"id": "beta-1"}
-    parsed = config.parse_config(data)
-    assert parsed.sources["sub"].models[1] == config.ModelEntry(
-        id="alpha-2",
-        openrouter="acme/alpha-2",
-        context=400000,
-        efforts=("low", "medium"),
-        display="Alpha Two",
-        input_modalities=None,
-    )
-    assert parsed.sources["ag"].models[0].openrouter is None
-    resolved = config.resolve_ref(parsed, "sub/alpha-2")
-    assert resolved.gateway_id == "alpha-2"
-    assert resolved.openrouter == "acme/alpha-2"
-
-
-def test_integer_compact_window_factor_of_one_is_accepted() -> None:
-    data = valid_data()
-    data["compact_window_factor"] = 1
-    assert config.parse_config(data).compact_window_factor == 1.0
-
-
-def test_openrouter_slug_defaults_to_id_only_for_openrouter_sources() -> None:
-    parsed = config.parse_config(valid_data())
-    gamma_1, gamma_2 = parsed.sources["or"].models
-    assert gamma_1.openrouter == "acme/gamma-1"
-    assert gamma_2.openrouter == "acme/gamma-2-alt"
-    assert parsed.sources["oa"].models[0].openrouter is None
-    assert parsed.sources["acme"].models[1].openrouter is None
-
-
-def test_load_config_reads_toml(tmp_path: Path) -> None:
-    path = tmp_path / "claudex.toml"
-    path.write_text(
-        'default_profile = "p"\n'
-        "[sources.or]\n"
-        'type = "openrouter"\n'
-        'models = ["acme/gamma-1"]\n'
-        "[profiles.p]\n"
-        'fable = "or/acme/gamma-1"\n'
-        'opus = "or/acme/gamma-1"\n'
-        'sonnet = "or/acme/gamma-1"\n'
-        'haiku = "or/acme/gamma-1"\n',
-        encoding="utf-8",
-    )
-    parsed = config.load_config(path)
-    assert parsed.profiles["p"].fable == "or/acme/gamma-1"
-
-
-def test_load_config_reports_toml_syntax_error_with_path(tmp_path: Path) -> None:
-    path = tmp_path / "claudex.toml"
-    path.write_text("default_profile = \n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="TOML") as caught:
+def _error(write_config: WriteConfig, text: str) -> ConfigError:
+    """写入配置并断言加载失败，返回异常。"""
+    path = write_config(text)
+    with pytest.raises(ConfigError) as caught:
         config.load_config(path)
-    assert str(path) in str(caught.value)
+    return caught.value
 
 
-# -----------------------------------------------------------------------------
-# 非法配置：每条规则至少一例，消息须含位置
-# -----------------------------------------------------------------------------
+def _full_message(error: ConfigError) -> str:
+    return f"{error.message}\n{error.fix or ''}"
 
 
-def _set_top(key: str, value: object) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        data[key] = value
-
-    return mutate
+# --------------------------------------------------------------------------
+# 合法的配置
 
 
-def _drop_top(key: str) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        del data[key]
-
-    return mutate
-
-
-def _set_source(name: str, value: object) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        _sources(data)[name] = value
-
-    return mutate
+def test_minimal_defaults(write_config: WriteConfig) -> None:
+    loaded = config.load_config(write_config(SOURCES_OK + TIERS_OK))
+    assert loaded.compact_factor == pytest.approx(0.95)
+    assert loaded.port == 8317
+    assert loaded.tiers.main == "fable"
+    assert loaded.renderer is None
+    assert loaded.extras == "line"
+    assert loaded.models == {}
 
 
-def _set_source_key(
-    name: str, key: str, value: object
-) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        _source(data, name)[key] = value
-
-    return mutate
-
-
-def _drop_source_key(name: str, key: str) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        del _source(data, name)[key]
-
-    return mutate
-
-
-def _set_model(
-    source: str, index: int, value: object
-) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        _models(data, source)[index] = value
-
-    return mutate
-
-
-def _set_tier(
-    profile: str, tier: str, value: object
-) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        _profile(data, profile)[tier] = value
-
-    return mutate
-
-
-def _drop_tier(profile: str, tier: str) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        del _profile(data, profile)[tier]
-
-    return mutate
-
-
-def _clear_sources(data: dict[str, object]) -> None:
-    data["sources"] = {}
-
-
-def _clear_profiles(data: dict[str, object]) -> None:
-    data["profiles"] = {}
-
-
-def _rename_source(data: dict[str, object]) -> None:
-    sources = _sources(data)
-    sources["Bad_Name"] = sources.pop("ag")
-
-
-def _append_model(source: str, value: object) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        _models(data, source).append(value)
-
-    return mutate
-
-
-def _rename_profile(new_name: str) -> Callable[[dict[str, object]], None]:
-    def mutate(data: dict[str, object]) -> None:
-        profiles = data["profiles"]
-        assert isinstance(profiles, dict)
-        profiles[new_name] = profiles.pop("alt")
-
-    return mutate
-
-
-INVALID_CASES: list[tuple[str, Callable[[dict[str, object]], None], str]] = [
-    ("unknown-top-key", _set_top("extra", 1), "顶层"),
-    ("missing-default-profile", _drop_top("default_profile"), "default_profile"),
-    (
-        "undefined-default-profile",
-        _set_top("default_profile", "nope"),
-        "default_profile",
-    ),
-    ("mcp-deny-not-list", _set_top("mcp_deny", "mcp__x__*"), "mcp_deny"),
-    ("mcp-deny-non-string", _set_top("mcp_deny", ["ok", 3]), "mcp_deny[1]"),
-    ("factor-zero", _set_top("compact_window_factor", 0), "compact_window_factor"),
-    (
-        "factor-above-one",
-        _set_top("compact_window_factor", 1.5),
-        "compact_window_factor",
-    ),
-    ("factor-bool", _set_top("compact_window_factor", True), "compact_window_factor"),
-    ("missing-sources", _drop_top("sources"), "sources"),
-    ("empty-sources", _clear_sources, "sources"),
-    ("missing-profiles", _drop_top("profiles"), "profiles"),
-    ("empty-profiles", _clear_profiles, "profiles"),
-    ("bad-source-name", _rename_source, "sources.Bad_Name"),
-    ("source-not-table", _set_source("ag", "beta-1"), "sources.ag"),
-    ("unknown-type", _set_source_key("ag", "type", "vertex"), "sources.ag.type"),
-    ("missing-type", _drop_source_key("ag", "type"), "sources.ag.type"),
-    (
-        "subscription-base-url",
-        _set_source_key("sub", "base_url", "https://x.example.invalid"),
-        "sources.sub",
-    ),
-    (
-        "openrouter-base-url",
-        _set_source_key("or", "base_url", "https://x.example.invalid"),
-        "sources.or",
-    ),
-    ("unknown-source-key", _set_source_key("oa", "key", "secret"), "sources.oa"),
-    ("missing-base-url", _drop_source_key("acme", "base_url"), "sources.acme.base_url"),
-    (
-        "base-url-scheme",
-        _set_source_key("oa", "base_url", "ftp://oa.example.invalid"),
-        "sources.oa.base_url",
-    ),
-    (
-        "base-url-not-string",
-        _set_source_key("oa", "base_url", 5),
-        "sources.oa.base_url",
-    ),
-    ("missing-models", _drop_source_key("oa", "models"), "sources.oa.models"),
-    ("empty-models", _set_source_key("oa", "models", []), "sources.oa.models"),
-    (
-        "subscription-model-unknown-key",
-        _set_model("sub", 0, {"id": "alpha-1", "price": 1}),
-        "sources.sub.models[0]",
-    ),
-    ("empty-model-string", _set_model("oa", 0, ""), "sources.oa.models[0]"),
-    ("model-not-string-or-table", _set_model("oa", 0, 7), "sources.oa.models[0]"),
-    (
-        "model-missing-id",
-        _set_model("oa", 0, {"context": 1000}),
-        "sources.oa.models[0].id",
-    ),
-    ("model-empty-id", _set_model("oa", 0, {"id": ""}), "sources.oa.models[0].id"),
-    (
-        "model-unknown-key",
-        _set_model("oa", 0, {"id": "delta-1", "price": 1}),
-        "sources.oa.models[0]",
-    ),
-    (
-        "model-empty-openrouter",
-        _set_model("oa", 0, {"id": "delta-1", "openrouter": ""}),
-        "sources.oa.models[0].openrouter",
-    ),
-    (
-        "model-context-zero",
-        _set_model("acme", 1, {"id": "epsilon-2", "context": 0}),
-        "sources.acme.models[1].context",
-    ),
-    (
-        "model-context-bool",
-        _set_model("acme", 1, {"id": "epsilon-2", "context": True}),
-        "sources.acme.models[1].context",
-    ),
-    (
-        "model-efforts-empty",
-        _set_model("acme", 1, {"id": "epsilon-2", "efforts": []}),
-        "sources.acme.models[1].efforts",
-    ),
-    (
-        "model-modalities-wrong-source",
-        _set_model("acme", 1, {"id": "epsilon-2", "input_modalities": ["text"]}),
-        "sources.acme.models[1].input_modalities",
-    ),
-    (
-        "model-modalities-empty",
-        _set_model("oa", 0, {"id": "delta-1", "input_modalities": []}),
-        "sources.oa.models[0].input_modalities",
-    ),
-    (
-        "model-modalities-duplicate",
-        _set_model("oa", 0, {"id": "delta-1", "input_modalities": ["text", "text"]}),
-        "sources.oa.models[0].input_modalities",
-    ),
-    (
-        "model-efforts-unknown",
-        _set_model("acme", 1, {"id": "epsilon-2", "efforts": ["low", "ultra"]}),
-        "sources.acme.models[1].efforts[1]",
-    ),
-    (
-        "model-efforts-duplicate",
-        _set_model("acme", 1, {"id": "epsilon-2", "efforts": ["low", "low"]}),
-        "sources.acme.models[1].efforts",
-    ),
-    (
-        "model-empty-display",
-        _set_model("acme", 1, {"id": "epsilon-2", "display": ""}),
-        "sources.acme.models[1].display",
-    ),
-    ("duplicate-model-id", _set_model("sub", 1, "alpha-1"), "sources.sub.models[1]"),
-    ("profile-not-table", _set_top("profiles", {"daily": "x"}), "profiles.daily"),
-    ("profile-missing-tier", _drop_tier("daily", "haiku"), "profiles.daily.haiku"),
-    (
-        "profile-unknown-tier",
-        _set_tier("daily", "mini", "sub/alpha-1"),
-        "profiles.daily",
-    ),
-    ("tier-not-string", _set_tier("daily", "opus", 1), "profiles.daily.opus"),
-    (
-        "tier-without-slash",
-        _set_tier("daily", "opus", "alpha-1"),
-        "profiles.daily.opus",
-    ),
-    ("tier-empty-model", _set_tier("daily", "opus", "sub/"), "profiles.daily.opus"),
-    (
-        "tier-unknown-source",
-        _set_tier("daily", "opus", "nope/alpha-1"),
-        "profiles.daily.opus",
-    ),
-    (
-        "tier-unlisted-model",
-        _set_tier("daily", "opus", "sub/alpha-9"),
-        "profiles.daily.opus",
-    ),
-    (
-        "openrouter-gateway-alias-collision",
-        _append_model("or", "acme-gamma-1"),
-        "sources.or.models[2]",
-    ),
-    (
-        "openai-gateway-alias-collision",
-        _append_model("oa", {"id": "delta/1"}),
-        "sources.oa.models[1]",
-    ),
-    (
-        "second-codex-source",
-        _set_source("sub2", {"type": "codex", "models": ["alpha-3"]}),
-        "sources.sub2",
-    ),
-    (
-        "second-antigravity-source",
-        _set_source("ag2", {"type": "antigravity", "models": ["beta-2"]}),
-        "sources.ag2",
-    ),
-    ("profile-name-uppercase", _rename_profile("Alt"), "profiles.Alt"),
-    ("profile-name-slash", _rename_profile("a/b"), "profiles.a/b"),
-    ("profile-name-dots", _rename_profile(".."), "profiles.."),
-]
-
-
-@pytest.mark.parametrize(
-    ("mutate", "location"),
-    [
-        pytest.param(mutate, location, id=name)
-        for name, mutate, location in INVALID_CASES
-    ],
-)
-def test_invalid_config_is_rejected_with_location(
-    mutate: Callable[[dict[str, object]], None], location: str
-) -> None:
-    data = copy.deepcopy(valid_data())
-    mutate(data)
-    with pytest.raises(ConfigError) as caught:
-        config.parse_config(data)
-    assert location in str(caught.value)
-
-
-def test_gateway_alias_collision_names_both_ids() -> None:
-    data = valid_data()
-    _models(data, "or").append("acme-gamma-1")
-    with pytest.raises(ConfigError) as caught:
-        config.parse_config(data)
-    message = str(caught.value)
-    assert "'acme/gamma-1'" in message
-    assert "'acme-gamma-1'" in message
-    assert "or/acme-gamma-1" in message
-
-
-def test_second_subscription_source_names_the_first() -> None:
-    data = valid_data()
-    _sources(data)["sub2"] = {"type": "codex", "models": ["alpha-3"]}
-    with pytest.raises(ConfigError, match="'sub'"):
-        config.parse_config(data)
-
-
-@pytest.mark.parametrize(
-    ("source", "entry", "location", "model_id"),
-    [
-        pytest.param("ag", "alpha-1", "sources.ag.models[1]", "alpha-1", id="string"),
-        pytest.param(
-            "ag", {"id": "alpha-2"}, "sources.ag.models[1]", "alpha-2", id="table"
-        ),
-        # 重复项追加在先列出的 sub 里时，报错位置仍落在后列出的 ag 上
-        pytest.param(
-            "sub", "beta-1", "sources.ag.models[0]", "beta-1", id="earlier-source"
-        ),
-    ],
-)
-def test_subscription_sources_must_not_share_model_id(
-    source: str, entry: object, location: str, model_id: str
-) -> None:
-    data = valid_data()
-    _models(data, source).append(entry)
-    with pytest.raises(ConfigError) as caught:
-        config.parse_config(data)
-    message = str(caught.value)
-    assert message.startswith(location)
-    assert f"{model_id!r}" in message
-    assert "'sub'" in message
-    assert "'ag'" in message
-
-
-def test_generic_source_may_reuse_subscription_model_id() -> None:
-    data = valid_data()
-    _models(data, "oa").append("alpha-1")
-    parsed = config.parse_config(data)
-    assert config.resolve_ref(parsed, "oa/alpha-1").gateway_id == "oa/alpha-1"
-
-
-def test_valid_profile_name_with_digits_and_hyphen_is_accepted() -> None:
-    data = valid_data()
-    _rename_profile("alt-2")(data)
-    assert "alt-2" in config.parse_config(data).profiles
-
-
-# -----------------------------------------------------------------------------
-# 引用解析
-# -----------------------------------------------------------------------------
-
-
-def test_resolve_ref_for_subscription_source_uses_upstream_id() -> None:
-    parsed = config.parse_config(valid_data())
-    resolved = config.resolve_ref(parsed, "sub/alpha-1")
-    assert resolved == config.ModelRef(
-        ref="sub/alpha-1",
-        source="sub",
-        source_type="codex",
-        model_id="alpha-1",
-        gateway_id="alpha-1",
-        openrouter=None,
-        context=None,
-        efforts=None,
-        display=None,
-        input_modalities=None,
+def test_full_example(write_config: WriteConfig) -> None:
+    loaded = config.load_config(write_config(FULL))
+    assert loaded.compact_factor == pytest.approx(0.9)
+    assert loaded.port == 18317
+    assert set(loaded.sources) == {"sub", "ag", "or", "oa", "plan"}
+    sub = loaded.sources["sub"]
+    assert (sub.name, sub.type, sub.base_url, sub.models, sub.exclude) == (
+        "sub",
+        "codex",
+        None,
+        None,
+        ("model-x-*",),
     )
+    assert loaded.sources["ag"].models == ("model-g",)
+    assert loaded.sources["or"].models == ("vendor/model-c", "vendor/model-d:floor")
+    plan = loaded.sources["plan"]
+    assert plan.base_url == "https://example.invalid/anthropic"
+    assert plan.exclude == ()
+    override = loaded.models["plan/model-f"]
+    assert override.context == 256000
+    assert override.efforts == ("low", "high")
+    assert override.name == "Model F"
+    assert override.price == "vendor/model-f"
+    assert override.input is None
+    assert override.behaves_as == "claude-model-alpha"
+    other = loaded.models["oa/model-h"]
+    assert other.efforts == ()
+    assert other.input == ("text", "image")
+    assert other.context is None
+    assert loaded.tiers.main == "opus"
+    assert loaded.tiers.refs == {
+        "fable": "or/vendor/model-d:floor",
+        "opus": "sub/model-b",
+        "sonnet": "plan/model-e",
+        "haiku": "or/vendor/model-c",
+    }
+    assert loaded.renderer == "my-statusline"
+    assert loaded.extras == "slots"
 
 
-def test_resolve_ref_for_generic_source_keeps_slash_in_model_id() -> None:
-    parsed = config.parse_config(valid_data())
-    resolved = config.resolve_ref(parsed, "or/acme/gamma-1")
-    assert resolved.source == "or"
-    assert resolved.source_type == "openrouter"
-    assert resolved.model_id == "acme/gamma-1"
-    assert resolved.gateway_id == "or/acme-gamma-1"
-    assert resolved.openrouter == "acme/gamma-1"
+def test_compact_factor_one_allowed(write_config: WriteConfig) -> None:
+    loaded = config.load_config(
+        write_config("compact_factor = 1\n" + SOURCES_OK + TIERS_OK)
+    )
+    assert loaded.compact_factor == pytest.approx(1.0)
 
 
-def test_resolve_ref_carries_explicit_metadata() -> None:
-    parsed = config.parse_config(valid_data())
-    resolved = config.resolve_ref(parsed, "acme/epsilon-2")
-    assert resolved.gateway_id == "acme/epsilon-2"
-    assert resolved.context == 256000
-    assert resolved.efforts == ("low", "high")
-    assert resolved.display == "Epsilon Two"
+def test_type_sets() -> None:
+    assert {"codex", "antigravity"} == config.SUBSCRIPTION_TYPES
+    assert {"openrouter", "openai", "anthropic"} == config.GENERIC_TYPES
+
+
+# --------------------------------------------------------------------------
+# 文件与语法
+
+
+def test_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as caught:
+        config.load_config(tmp_path / "nope.toml")
+    assert "claudex init" in (caught.value.fix or "")
+
+
+def test_syntax_error_names_file_and_line(write_config: WriteConfig) -> None:
+    error = _error(write_config, "compact_factor = \n")
+    assert "claudex.toml" in error.message
+    assert "line 1" in error.message
+
+
+# --------------------------------------------------------------------------
+# 不认识的键与 0.1 的键
+
+
+def test_unknown_top_key(write_config: WriteConfig) -> None:
+    error = _error(write_config, "colour = 1\n" + SOURCES_OK + TIERS_OK)
+    assert "colour" in error.message
 
 
 @pytest.mark.parametrize(
-    "ref", ["sub/alpha-9", "nope/alpha-1", "alpha-1", "/alpha-1", "sub/"]
+    ("line", "hint"),
+    [
+        ('default_profile = "x"\n', "[tiers]"),
+        ("[profiles.x]\nfable = 'a/b'\n", "[tiers]"),
+        ("mcp_deny = []\n", "--"),
+        ("compact_window_factor = 0.9\n", "compact_factor"),
+    ],
 )
-def test_resolve_ref_rejects_invalid_reference(ref: str) -> None:
-    parsed = config.parse_config(valid_data())
-    with pytest.raises(ConfigError, match="模型引用"):
-        config.resolve_ref(parsed, ref)
+def test_old_top_keys_point_to_new(
+    write_config: WriteConfig, line: str, hint: str
+) -> None:
+    error = _error(write_config, line + SOURCES_OK + TIERS_OK)
+    assert hint in _full_message(error)
 
 
-def test_profile_refs_maps_four_tiers() -> None:
-    parsed = config.parse_config(valid_data())
-    refs = config.profile_refs(parsed, "daily")
-    assert list(refs) == ["fable", "opus", "sonnet", "haiku"]
-    assert {tier: ref.gateway_id for tier, ref in refs.items()} == {
-        "fable": "or/acme-gamma-1",
-        "opus": "alpha-1",
-        "sonnet": "acme/epsilon-2",
-        "haiku": "beta-1",
-    }
+@pytest.mark.parametrize(
+    ("text", "location"),
+    [
+        ("[gateway]\nhost = 'x'\n" + SOURCES_OK + TIERS_OK, "gateway.host"),
+        ("[statusline]\ncolor = 1\n" + SOURCES_OK + TIERS_OK, "statusline.color"),
+        (
+            "[sources.sub]\ntype = 'codex'\nflavour = 1\n" + TIERS_OK,
+            "sources.sub.flavour",
+        ),
+        (
+            SOURCES_OK + '[models."or/vendor/model-c"]\nspeed = 1\n' + TIERS_OK,
+            'models."or/vendor/model-c".speed',
+        ),
+        (SOURCES_OK + TIERS_OK + "extra = 'x'\n", "tiers.extra"),
+    ],
+)
+def test_unknown_nested_keys_have_location(
+    write_config: WriteConfig, text: str, location: str
+) -> None:
+    error = _error(write_config, text)
+    assert location in error.message
 
 
-def test_profile_refs_rejects_unknown_profile() -> None:
-    parsed = config.parse_config(valid_data())
-    with pytest.raises(ConfigError, match="nope"):
-        config.profile_refs(parsed, "nope")
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("display", "name"), ("openrouter", "price"), ("input_modalities", "input")],
+)
+def test_old_model_keys_hint(write_config: WriteConfig, old: str, new: str) -> None:
+    text = SOURCES_OK + f'[models."or/vendor/model-c"]\n{old} = "x"\n' + TIERS_OK
+    error = _error(write_config, text)
+    assert new in _full_message(error)
 
 
-def test_input_modalities_parse_for_openai_compatible_source() -> None:
-    data = valid_data()
-    _models(data, "oa")[0] = {"id": "delta-1", "input_modalities": ["text"]}
-    parsed = config.parse_config(data)
-    assert parsed.sources["oa"].models[0].input_modalities == ("text",)
-    assert config.resolve_ref(parsed, "oa/delta-1").input_modalities == ("text",)
+def test_old_model_tables_in_source(write_config: WriteConfig) -> None:
+    text = (
+        "[sources.or]\ntype = 'openrouter'\n"
+        "[[sources.or.models]]\nid = 'vendor/model-c'\n" + TIERS_OK
+    )
+    error = _error(write_config, text)
+    assert '[models."or/' in _full_message(error)
+
+
+# --------------------------------------------------------------------------
+# 标量的取值
+
+
+@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "'x'", "true"])
+def test_compact_factor_range(write_config: WriteConfig, value: str) -> None:
+    error = _error(write_config, f"compact_factor = {value}\n" + SOURCES_OK + TIERS_OK)
+    assert "compact_factor" in error.message
+
+
+@pytest.mark.parametrize("value", ["0", "70000", "'8317'", "true", "1.5"])
+def test_port_range(write_config: WriteConfig, value: str) -> None:
+    error = _error(write_config, f"[gateway]\nport = {value}\n" + SOURCES_OK + TIERS_OK)
+    assert "gateway.port" in error.message
+
+
+@pytest.mark.parametrize("value", ["'fancy'", "1"])
+def test_extras_values(write_config: WriteConfig, value: str) -> None:
+    error = _error(
+        write_config, f"[statusline]\nextras = {value}\n" + SOURCES_OK + TIERS_OK
+    )
+    assert "statusline.extras" in error.message
+
+
+def test_renderer_must_be_text(write_config: WriteConfig) -> None:
+    error = _error(
+        write_config, "[statusline]\nrenderer = ''\n" + SOURCES_OK + TIERS_OK
+    )
+    assert "statusline.renderer" in error.message
+
+
+@pytest.mark.parametrize("section", ["gateway", "statusline", "tiers", "sources"])
+def test_sections_must_be_tables(write_config: WriteConfig, section: str) -> None:
+    error = _error(write_config, f"{section} = 1\n")
+    assert section in error.message
+
+
+# --------------------------------------------------------------------------
+# 来源
+
+
+def test_source_name_pattern(write_config: WriteConfig) -> None:
+    error = _error(write_config, "[sources.Bad_Name]\ntype = 'codex'\n" + TIERS_OK)
+    assert "Bad_Name" in error.message
+
+
+def test_source_type_required(write_config: WriteConfig) -> None:
+    error = _error(write_config, "[sources.sub]\nmodels = ['m']\n" + TIERS_OK)
+    assert "sources.sub.type" in error.message
+
+
+def test_source_type_unknown(write_config: WriteConfig) -> None:
+    error = _error(write_config, "[sources.sub]\ntype = 'magic'\n" + TIERS_OK)
+    assert "magic" in error.message
+
+
+def test_one_source_per_subscription_type(write_config: WriteConfig) -> None:
+    text = "[sources.a]\ntype = 'codex'\n[sources.b]\ntype = 'codex'\n" + TIERS_OK
+    error = _error(write_config, text)
+    assert "codex" in error.message
+
+
+def test_models_and_exclude_exclusive(write_config: WriteConfig) -> None:
+    text = "[sources.sub]\ntype = 'codex'\nmodels = ['a']\nexclude = ['b']\n" + TIERS_OK
+    error = _error(write_config, text)
+    assert "exclude" in error.message
+
+
+@pytest.mark.parametrize("models", ["", "models = []\n"])
+def test_generic_requires_models(write_config: WriteConfig, models: str) -> None:
+    error = _error(
+        write_config, f"[sources.or]\ntype = 'openrouter'\n{models}" + TIERS_OK
+    )
+    assert "sources.or.models" in error.message
+
+
+@pytest.mark.parametrize("kind", ["openai", "anthropic"])
+def test_base_url_required(write_config: WriteConfig, kind: str) -> None:
+    text = f"[sources.x]\ntype = '{kind}'\nmodels = ['m']\n" + TIERS_OK
+    error = _error(write_config, text)
+    assert "sources.x.base_url" in error.message
+
+
+def test_base_url_scheme(write_config: WriteConfig) -> None:
+    text = (
+        "[sources.x]\ntype = 'openai'\nbase_url = 'example.invalid'\nmodels = ['m']\n"
+        + TIERS_OK
+    )
+    error = _error(write_config, text)
+    assert "sources.x.base_url" in error.message
+
+
+@pytest.mark.parametrize(
+    ("source", "location"),
+    [
+        (
+            (
+                "[sources.or]\ntype = 'openrouter'\nmodels = ['m']\n"
+                "base_url = 'https://example.invalid'\n"
+            ),
+            "sources.or.base_url",
+        ),
+        (
+            (
+                "[sources.x]\ntype = 'openai'\nbase_url = 'https://example.invalid'\n"
+                "models = ['m']\nexclude = ['n']\n"
+            ),
+            "sources.x.exclude",
+        ),
+        (
+            "[sources.sub]\ntype = 'codex'\nbase_url = 'https://example.invalid'\n",
+            "sources.sub.base_url",
+        ),
+    ],
+)
+def test_keys_not_for_type(
+    write_config: WriteConfig, source: str, location: str
+) -> None:
+    error = _error(write_config, source + TIERS_OK)
+    assert location in error.message
+
+
+@pytest.mark.parametrize(
+    "models",
+    ["['a', 'a']", "['']", "[1]", "'a'"],
+)
+def test_models_list_values(write_config: WriteConfig, models: str) -> None:
+    text = f"[sources.or]\ntype = 'openrouter'\nmodels = {models}\n" + TIERS_OK
+    error = _error(write_config, text)
+    assert "sources.or.models" in error.message
+
+
+def test_exclude_values(write_config: WriteConfig) -> None:
+    text = "[sources.sub]\ntype = 'codex'\nexclude = ['']\n" + TIERS_OK
+    error = _error(write_config, text)
+    assert "sources.sub.exclude" in error.message
+
+
+# --------------------------------------------------------------------------
+# 逐模型的例外
+
+
+def test_models_ref_unknown_source(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + '[models."nope/model-a"]\ncontext = 1000\n' + TIERS_OK
+    error = _error(write_config, text)
+    assert "nope" in error.message
+
+
+def test_models_ref_bad_form(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + '[models."model-a"]\ncontext = 1000\n' + TIERS_OK
+    error = _error(write_config, text)
+    assert "model-a" in error.message
+
+
+@pytest.mark.parametrize(
+    ("line", "key"),
+    [
+        ("context = 0", "context"),
+        ("context = 'big'", "context"),
+        ("context = true", "context"),
+        ("efforts = ['low', 'turbo']", "efforts"),
+        ("efforts = ['low', 'low']", "efforts"),
+        ("efforts = 'low'", "efforts"),
+        ("name = ''", "name"),
+        ("price = 3", "price"),
+        ("behaves_as = ''", "behaves_as"),
+        ("input = ['text', 'text']", "input"),
+    ],
+)
+def test_model_override_values(write_config: WriteConfig, line: str, key: str) -> None:
+    text = SOURCES_OK + f'[models."or/vendor/model-c"]\n{line}\n' + TIERS_OK
+    error = _error(write_config, text)
+    assert f'models."or/vendor/model-c".{key}' in error.message
+
+
+@pytest.mark.parametrize("ref", ["plan/model-e", "sub/model-b"])
+def test_input_only_for_openai_like(write_config: WriteConfig, ref: str) -> None:
+    text = SOURCES_OK + f'[models."{ref}"]\ninput = ["text"]\n' + TIERS_OK
+    error = _error(write_config, text)
+    assert "input" in error.message
+
+
+def test_input_on_openrouter_ok(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + '[models."or/vendor/model-c"]\ninput = ["text"]\n' + TIERS_OK
+    loaded = config.load_config(write_config(text))
+    assert loaded.models["or/vendor/model-c"].input == ("text",)
+
+
+# --------------------------------------------------------------------------
+# 四档
+
+
+def test_tiers_required(write_config: WriteConfig) -> None:
+    error = _error(write_config, SOURCES_OK)
+    assert "[tiers]" in _full_message(error)
+
+
+@pytest.mark.parametrize("tier", ["fable", "opus", "sonnet", "haiku"])
+def test_each_tier_required(write_config: WriteConfig, tier: str) -> None:
+    lines = [line for line in TIERS_OK.splitlines() if not line.startswith(tier)]
+    error = _error(write_config, SOURCES_OK + "\n".join(lines) + "\n")
+    assert f"tiers.{tier}" in error.message
+
+
+def test_tier_unknown_source(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + TIERS_OK.replace("sub/model-b", "nope/model-b")
+    error = _error(write_config, text)
+    assert "tiers.opus" in error.message
+    assert "nope" in error.message
+
+
+def test_tier_bad_ref(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + TIERS_OK.replace('"sub/model-b"', '"model-b"')
+    error = _error(write_config, text)
+    assert "tiers.opus" in error.message
+
+
+def test_tier_main_value(write_config: WriteConfig) -> None:
+    text = SOURCES_OK + TIERS_OK.replace("[tiers]", "[tiers]\nmain = 'mythos'")
+    error = _error(write_config, text)
+    assert "tiers.main" in error.message
+
+
+# --------------------------------------------------------------------------
+# 模型引用
+
+
+@pytest.mark.parametrize(
+    ("ref", "expected"),
+    [
+        ("or/vendor/model-c", ("or", "vendor/model-c")),
+        ("sub/model-b", ("sub", "model-b")),
+        ("or/vendor/model-d:floor", ("or", "vendor/model-d:floor")),
+    ],
+)
+def test_parse_ref(ref: str, expected: tuple[str, str]) -> None:
+    assert config.parse_ref(ref) == expected
+
+
+@pytest.mark.parametrize("ref", ["model-a", "/model-a", "or/", "Bad/model", ""])
+def test_parse_ref_rejects(ref: str) -> None:
+    with pytest.raises(ConfigError):
+        config.parse_ref(ref)
+
+
+# --------------------------------------------------------------------------
+# gateway.extra.yaml
+
+
+def _write_extra(roots_config: Path, text: str) -> None:
+    roots_config.mkdir(mode=0o700, exist_ok=True)
+    (roots_config / "gateway.extra.yaml").write_text(text, encoding="utf-8")
+
+
+def _extra_error(roots_config: Path, text: str) -> ConfigError:
+    _write_extra(roots_config, text)
+    with pytest.raises(ConfigError) as caught:
+        config.load_gateway_extra()
+    return caught.value
+
+
+def test_gateway_extra_missing_is_empty() -> None:
+    assert config.load_gateway_extra() == {}
+
+
+def test_gateway_extra_empty_file(tmp_path: Path) -> None:
+    _write_extra(tmp_path / "config", "")
+    assert config.load_gateway_extra() == {}
+
+
+def test_gateway_extra_v8_accepted(tmp_path: Path) -> None:
+    text = """
+api-keys:
+  openai-compatibility:
+    - name: mine
+      prefix: mine
+      base-url: https://example.invalid/v1
+requests:
+  payload:
+    override:
+      - models: [{name: "*"}]
+        params: {x: 1}
+debug: true
+"""
+    _write_extra(tmp_path / "config", text)
+    loaded = config.load_gateway_extra()
+    assert loaded["debug"] is True
+    assert isinstance(loaded["api-keys"], dict)
+
+
+@pytest.mark.parametrize(
+    ("text", "path"),
+    [
+        ("server:\n  host: 0.0.0.0\n", "server.host"),
+        ("server:\n  port: 1\n", "server.port"),
+        ("server:\n  kv-store:\n    path: /x\n", "server.kv-store.path"),
+        ("access:\n  api-keys: [a]\n", "access.api-keys"),
+        ("management:\n  secret-key: x\n", "management.secret-key"),
+        ("oauth:\n  auth-dir: /x\n", "oauth.auth-dir"),
+    ],
+)
+def test_gateway_extra_reserved_paths(tmp_path: Path, text: str, path: str) -> None:
+    error = _extra_error(tmp_path / "config", text)
+    assert path in error.message
+
+
+def test_gateway_extra_allows_other_server_keys(tmp_path: Path) -> None:
+    _write_extra(tmp_path / "config", "server:\n  tls: {enable: false}\n")
+    assert config.load_gateway_extra() == {"server": {"tls": {"enable": False}}}
+
+
+@pytest.mark.parametrize(
+    ("text", "hint"),
+    [
+        ("api-keys: [a, b]\n", "access.api-keys"),
+        ("host: 127.0.0.1\n", "server.host"),
+        ("port: 8317\n", "server.port"),
+        ("auth-dir: /x\n", "oauth.auth-dir"),
+        ("remote-management:\n  secret-key: x\n", "management"),
+        ("openai-compatibility: []\n", "api-keys.openai-compatibility"),
+        ("claude-api-key: []\n", "api-keys.claude"),
+    ],
+)
+def test_gateway_extra_old_layout(tmp_path: Path, text: str, hint: str) -> None:
+    error = _extra_error(tmp_path / "config", text)
+    assert hint in _full_message(error)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "api-keys:\n  claude: {name: x}\n",
+        "requests:\n  payload:\n    override: {a: 1}\n",
+    ],
+)
+def test_gateway_extra_lists_must_be_lists(tmp_path: Path, text: str) -> None:
+    _extra_error(tmp_path / "config", text)
+
+
+@pytest.mark.parametrize("text", ["- a\n- b\n", "key: [unclosed\n"])
+def test_gateway_extra_bad_document(tmp_path: Path, text: str) -> None:
+    error = _extra_error(tmp_path / "config", text)
+    assert "gateway.extra.yaml" in error.message
+
+
+# --------------------------------------------------------------------------
+# claude.extra.json
+
+
+def _write_claude_extra(tmp_path: Path, text: str) -> None:
+    directory = tmp_path / "config"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    (directory / "claude.extra.json").write_text(text, encoding="utf-8")
+
+
+def test_claude_extra_missing_is_empty() -> None:
+    assert config.load_claude_extra() == {}
+
+
+def test_claude_extra_blank_is_empty(tmp_path: Path) -> None:
+    _write_claude_extra(tmp_path, "  \n")
+    assert config.load_claude_extra() == {}
+
+
+def test_claude_extra_object(tmp_path: Path) -> None:
+    _write_claude_extra(tmp_path, '{"env": {"A": "1"}, "theme": "dark"}')
+    assert config.load_claude_extra() == {"env": {"A": "1"}, "theme": "dark"}
+
+
+@pytest.mark.parametrize("text", ["[1, 2]", "{bad json"])
+def test_claude_extra_errors(tmp_path: Path, text: str) -> None:
+    _write_claude_extra(tmp_path, text)
+    with pytest.raises(ConfigError) as caught:
+        config.load_claude_extra()
+    assert "claude.extra.json" in caught.value.message

@@ -1,53 +1,257 @@
-"""全部测试共用的隔离与本地假服务 fixture。
+"""全部测试共用的隔离与辅助夹具。
 
-隔离：HOME、config、state 与临时目录一律指到本用例的 tmp_path 下，并清掉会话继承来的
-claudex 变量与代理变量（本地假服务不能被环境代理截走）。
+自动生效的夹具 `roots` 把六个可写的根与 HOME 指到本用例的临时目录，在临时的
+HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.json`），并清掉
+继承来的 `ANTHROPIC_*`、`CLAUDE_CONFIG_DIR`、`CLAUDEX_*`、`XDG_*_HOME`、`NO_COLOR`
+与代理变量。配置目录与数据目录不预先建立，因为它们只由 `claudex init` 建立；状态、
+缓存、网关的两个目录同样不预先建立。
+
+其余的夹具：`main_claude`（伪造的主配置与取快照的函数），`write_config`（写
+`claudex.toml`），`write_keys`（写本机的两枚 key 与上游的 key），`fake_gateway`（装好
+假网关），`fake_services`（进程内的假 HTTP 服务）。
 """
 
-from collections.abc import Iterator
+import hashlib
+import json
+import os
+import socket
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from fake_service import FakeService, running_service
+from fake_gateway import DATA_NAME, LOG_NAME, install
+from fake_services import FakeServices, running_service
 
-# 从调用者环境继承、会改变被测行为的变量
-_CLEARED_ENV = (
-    "CLAUDEX_PROFILE",
-    "CLAUDEX_PROFILE_FILE",
-    "CLAUDEX_FAST",
-    "CLAUDEX_STATUSLINE_COMMAND",
-    "CLAUDEX_NO_REFRESH",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+# 伪造的本机 key：一眼可见的占位值，格式合乎要求
+CLIENT_KEY = "a" * 64
+MANAGEMENT_KEY = "b" * 64
+FAKE_GATEWAY_VERSION = "0.0.1-test"
+_CLEARED_PREFIXES = ("ANTHROPIC_", "CLAUDEX_")
+_CLEARED_NAMES = (
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "NO_COLOR",
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "no_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "NO_PROXY",
 )
+# 伪造的主配置：相对 HOME 的路径与内容；目录以 / 结尾
+_MAIN_CLAUDE: dict[str, str] = {
+    ".claude/CLAUDE.md": "# 伪造的使用者规范\n",
+    ".claude/rules/": "",
+    ".claude/rules/sample.md": "# 伪造的规则\n",
+    ".claude/skills/": "",
+    ".claude/skills/sample/": "",
+    ".claude/skills/sample/SKILL.md": "---\nname: sample\n---\n伪造的 skill\n",
+    ".claude/projects/": "",
+    ".claude/settings.json": json.dumps(
+        {
+            "model": "opus",
+            "permissions": {"allow": ["Bash(ls:*)"]},
+            "hooks": {"UserPromptSubmit": []},
+            "env": {"ANTHROPIC_SAMPLE": "placeholder", "OTHER": "1"},
+        },
+        indent=2,
+    ),
+    ".claude/.credentials.json": json.dumps(
+        {"placeholder": "不是真实的登录凭据"}, ensure_ascii=False
+    ),
+    ".claude.json": json.dumps({"projects": {}, "numStartups": 1}),
+}
+
+type Snapshot = dict[str, str]
+
+
+@dataclass(frozen=True)
+class Roots:
+    """本用例的六个根与临时的主目录。"""
+
+    home: Path
+    config: Path
+    data: Path
+    state: Path
+    cache: Path
+    gateway_versions: Path
+    bin: Path
+
+
+@dataclass(frozen=True)
+class MainClaude:
+    """伪造的使用者 Claude 配置：配置目录、配套的 `.claude.json` 与取快照的函数。"""
+
+    dir: Path
+    json: Path
+    snapshot: Callable[[], Snapshot]
+
+
+@dataclass(frozen=True)
+class FakeGateway:
+    """装好的假网关。
+
+    `binary` 是“网关的链接”，`version` 是版本目录的名字。`set_data` 写配置文件旁边
+    的夹具数据，`requests` 读出假网关记下的事件与请求。
+    """
+
+    binary: Path
+    version: str
+    data_file: Path
+    log_file: Path
+
+    def set_data(self, data: Mapping[str, object]) -> None:
+        """写入夹具数据；假网关在下一个请求时读到。"""
+        self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.data_file.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+
+    def requests(self) -> list[dict[str, object]]:
+        """假网关记下的全部事件与请求，按时间先后。"""
+        if not self.log_file.exists():
+            return []
+        lines = self.log_file.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line]
+
+
+def free_port() -> int:
+    """取一个此刻空闲的本机端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _build_main_claude(home: Path) -> None:
+    for relative, content in _MAIN_CLAUDE.items():
+        path = home / relative
+        if relative.endswith("/"):
+            path.mkdir(parents=True, exist_ok=True)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    (home / ".claude" / ".credentials.json").chmod(0o600)
+
+
+def _snapshot(directory: Path, json_file: Path) -> Snapshot:
+    """记下目录树里每个条目的类型与内容摘要，以及 `.claude.json` 的内容摘要。"""
+    result: Snapshot = {}
+    for path in sorted([directory, *directory.rglob("*")]):
+        key = str(path.relative_to(directory.parent))
+        if path.is_symlink():
+            result[key] = f"link:{path.readlink()}"
+        elif path.is_dir():
+            result[key] = "dir"
+        else:
+            result[key] = "file:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    if json_file.exists():
+        digest = hashlib.sha256(json_file.read_bytes()).hexdigest()
+        result[str(json_file)] = f"file:{digest}"
+    return result
 
 
 @pytest.fixture(autouse=True)
-def _isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """把可写根路径指到临时目录，并清掉会话继承来的 claudex 变量与代理变量。"""
-    roots = {
-        "HOME": tmp_path / "home",
-        "CLAUDEX_CONFIG_DIR": tmp_path / "config",
-        "CLAUDEX_STATE_DIR": tmp_path / "state",
-        "XDG_STATE_HOME": tmp_path / "xdg-state",
-        "TMPDIR": tmp_path / "tmp",
-    }
-    for name, path in roots.items():
-        path.mkdir()
-        monkeypatch.setenv(name, str(path))
-    for name in _CLEARED_ENV:
-        monkeypatch.delenv(name, raising=False)
+def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Roots:
+    """把六个根与 HOME 指到临时目录，伪造主配置，清掉继承来的变量。"""
+    for name in list(os.environ):
+        if name.startswith(_CLEARED_PREFIXES) or name in _CLEARED_NAMES:
+            monkeypatch.delenv(name)
+    result = Roots(
+        home=tmp_path / "home",
+        config=tmp_path / "config",
+        data=tmp_path / "data",
+        state=tmp_path / "state",
+        cache=tmp_path / "cache",
+        gateway_versions=tmp_path / "gateway-versions",
+        bin=tmp_path / "gateway-env" / "bin",
+    )
+    result.home.mkdir()
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setenv("HOME", str(result.home))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    for env, path in (
+        ("CLAUDEX_CONFIG_DIR", result.config),
+        ("CLAUDEX_DATA_DIR", result.data),
+        ("CLAUDEX_STATE_DIR", result.state),
+        ("CLAUDEX_CACHE_DIR", result.cache),
+        ("CLAUDEX_GATEWAY_DIR", result.gateway_versions),
+        ("CLAUDEX_BIN_DIR", result.bin),
+    ):
+        monkeypatch.setenv(env, str(path))
+    _build_main_claude(result.home)
+    return result
 
 
 @pytest.fixture
-def fake_service() -> Iterator[FakeService]:
-    """127.0.0.1 随机端口上的假 HTTP 服务，见 `fake_service.py`。"""
-    with running_service() as service:
-        yield service
+def main_claude(roots: Roots) -> MainClaude:
+    """伪造的主配置目录、配套的 `.claude.json` 与取快照的函数。"""
+    directory = roots.home / ".claude"
+    json_file = roots.home / ".claude.json"
+    return MainClaude(directory, json_file, lambda: _snapshot(directory, json_file))
+
+
+@pytest.fixture
+def write_config(roots: Roots) -> Callable[[str], Path]:
+    """返回一个函数：建立配置目录（0700），把文本写成 `claudex.toml`，返回它的路径。"""
+
+    def write(text: str) -> Path:
+        roots.config.mkdir(mode=0o700, exist_ok=True)
+        path = roots.config / "claudex.toml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    return write
+
+
+@pytest.fixture
+def write_keys(roots: Roots) -> Callable[..., dict[str, str]]:
+    """返回一个函数：写本机的两枚 key 与所给来源的上游 key，返回各自的内容。
+
+    返回的字典里 `client` 与 `management` 是本机的两枚 key，其余的键是来源名。
+    """
+
+    def write(*sources: str) -> dict[str, str]:
+        values = {"client": CLIENT_KEY, "management": MANAGEMENT_KEY}
+        values.update({name: f"sk-test-{name}-placeholder" for name in sources})
+        roots.config.mkdir(mode=0o700, exist_ok=True)
+        targets = {
+            "client": roots.config / "client.key",
+            "management": roots.config / "management.key",
+        }
+        if sources:
+            (roots.config / "keys").mkdir(mode=0o700, exist_ok=True)
+        for name in sources:
+            targets[name] = roots.config / "keys" / f"{name}.key"
+        for name, path in targets.items():
+            path.write_text(values[name] + "\n", encoding="utf-8")
+            path.chmod(0o600)
+        return values
+
+    return write
+
+
+@pytest.fixture
+def fake_gateway(roots: Roots) -> FakeGateway:
+    """在“网关的各个版本”与“网关的链接”两个目录里装好假网关。"""
+    link = install(roots.gateway_versions, roots.bin, FAKE_GATEWAY_VERSION)
+    return FakeGateway(
+        binary=link,
+        version=FAKE_GATEWAY_VERSION,
+        data_file=roots.state / DATA_NAME,
+        log_file=roots.state / LOG_NAME,
+    )
+
+
+@pytest.fixture
+def fake_services() -> Iterator[FakeServices]:
+    """进程内的假服务：OpenRouter 的目录与余额接口、网关的发布页。"""
+    with ExitStack() as stack:
+        yield FakeServices(
+            openrouter=stack.enter_context(running_service()),
+            releases=stack.enter_context(running_service()),
+        )
