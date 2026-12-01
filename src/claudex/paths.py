@@ -118,6 +118,11 @@ def gateway_config_file() -> Path:
     return state_dir() / "gateway.yaml"
 
 
+def gateway_kv_file() -> Path:
+    """网关的缓存库 `gateway-kv.db`（网关配置的 `server.kv-store.path`）。"""
+    return state_dir() / "gateway-kv.db"
+
+
 def gateway_digest_file() -> Path:
     """网关配置输入的摘要 `gateway.digest`，用于判定是否重写。"""
     return state_dir() / "gateway.digest"

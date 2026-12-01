@@ -1,0 +1,606 @@
+"""模型的清单与元数据：网关的模型定义、OpenRouter 目录与配置里的例外，带缓存。
+
+清单是各来源的选择与网关的 `/v1/models` 求交的结果。每个模型的五项元数据按设计
+§5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
+目录；显示名最后退到上游的 id。网关定义与目录各有一份缓存，24 小时之内直接使用；
+需要在线取得而取不到时使用缓存，不论缓存有多旧；没有缓存时相应的元数据为空。
+代码里不带任何静态的模型表。
+"""
+
+import fnmatch
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, cast
+
+from claudex import effort, paths
+from claudex.config import GENERIC_TYPES, SUBSCRIPTION_TYPES, Config, Source
+from claudex.effort import EffortLevel
+from claudex.gateway.client import GatewayClient
+from claudex.output import GatewayError
+
+type Origin = Literal["live", "cache", "none"]
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+CACHE_SECONDS = 24 * 3600
+FETCH_TIMEOUT = 10.0
+CACHE_FILE_MODE = 0o600
+TEXT_ONLY = ["text"]
+
+
+@dataclass(frozen=True)
+class Price:
+    """四项单价，单位是每个 token 的美元；目录里没有缓存的两项时为 None。"""
+
+    input: float
+    output: float
+    cache_read: float | None
+    cache_write: float | None
+
+
+@dataclass(frozen=True)
+class StaticMeta:
+    """不依赖网关的元数据：配置里的例外与 OpenRouter 目录。"""
+
+    name: str | None
+    context: int | None
+    efforts: tuple[EffortLevel, ...] | None
+    input: tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class Model:
+    """清单里的一个模型。
+
+    `ref` 是模型引用 `<来源名>/<上游 id>`；`gateway_id` 是它在网关里的 id。`efforts`
+    为 None 表示取不到，空元组表示不支持推理档位。
+    """
+
+    ref: str
+    source: str
+    source_type: str
+    upstream_id: str
+    gateway_id: str
+    name: str
+    context: int | None
+    efforts: tuple[EffortLevel, ...] | None
+    price: Price | None
+    input: tuple[str, ...] | None
+    behaves_as: str | None
+
+
+@dataclass(frozen=True)
+class Lineup:
+    """这次启动可以选到的全部模型。
+
+    `origins` 的键是来源名，值是这个来源的外部数据出自哪一层：订阅来源指网关定义，
+    `openrouter` 类来源指目录，其余来源没有外部数据，恒为 `none`。`missing` 是配置
+    里明确列出、而网关的 `/v1/models` 里没有的模型引用。
+    """
+
+    models: tuple[Model, ...]
+    origins: Mapping[str, Origin]
+    missing: tuple[str, ...]
+
+    def get(self, ref: str) -> Model | None:
+        """按模型引用查找。"""
+        return next((model for model in self.models if model.ref == ref), None)
+
+    def by_gateway_id(self, gateway_id: str) -> Model | None:
+        """按网关里的 id 查找。"""
+        return next((m for m in self.models if m.gateway_id == gateway_id), None)
+
+
+@dataclass(frozen=True)
+class _CatalogEntry:
+    name: str | None
+    context: int | None
+    efforts: tuple[EffortLevel, ...] | None
+    price: Price | None
+
+
+@dataclass(frozen=True)
+class _Definition:
+    model_id: str
+    name: str | None
+    context: int | None
+    efforts: tuple[EffortLevel, ...] | None
+    text: bool
+
+
+# -----------------------------------------------------------------------------
+# 通用的小工具
+
+
+def gateway_id_for(source: Source, upstream_id: str) -> str:
+    """模型在网关里的 id。
+
+    通用来源是 `<来源名>/<上游 id 把 / 换成 ->`，订阅来源就是上游的 id。
+    """
+    if source.type in GENERIC_TYPES:
+        return f"{source.name}/{upstream_id.replace('/', '-')}"
+    return upstream_id
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _string_list(value: object) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [item for item in cast("list[object]", value) if isinstance(item, str)]
+
+
+def _read_json(path: Path) -> dict[str, object] | None:
+    """读取一份缓存；不存在或者内容损坏时为 None。"""
+    try:
+        loaded: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return cast("dict[str, object]", loaded) if isinstance(loaded, dict) else None
+
+
+def _write_json(path: Path, content: Mapping[str, object]) -> None:
+    """以同目录的临时文件加改名写入一份缓存，权限 0600。"""
+    directory = paths.ensure_private_dir(path.parent)
+    temporary = directory / f".{path.name}.{os.getpid()}.tmp"
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(content, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _fresh(fetched_at: object, refresh: bool) -> bool:
+    if refresh or not isinstance(fetched_at, int | float):
+        return False
+    return time.time() - fetched_at < CACHE_SECONDS
+
+
+# -----------------------------------------------------------------------------
+# OpenRouter 目录
+
+
+def _parse_price(value: object) -> Price | None:
+    if not isinstance(value, dict):
+        return None
+    pricing = cast("dict[str, object]", value)
+
+    def number(key: str) -> float | None:
+        raw = pricing.get(key)
+        if isinstance(raw, bool):
+            return None
+        try:
+            return float(raw) if isinstance(raw, str | int | float) else None
+        except ValueError:
+            return None
+
+    prompt, completion = number("prompt"), number("completion")
+    if prompt is None or completion is None:
+        return None
+    return Price(
+        prompt, completion, number("input_cache_read"), number("input_cache_write")
+    )
+
+
+def _parse_catalog(payload: object) -> dict[str, _CatalogEntry]:
+    """从目录的应答里只取用得到的字段：名字、上下文长度、档位与四项单价。"""
+    if not isinstance(payload, dict):
+        raise ValueError("顶层不是对象")
+    data = cast("dict[str, object]", payload).get("data")
+    if not isinstance(data, list):
+        raise ValueError("缺少 data 列表")
+    result: dict[str, _CatalogEntry] = {}
+    for item in cast("list[object]", data):
+        if not isinstance(item, dict):
+            continue
+        entry = cast("dict[str, object]", item)
+        model_id = entry.get("id")
+        if not isinstance(model_id, str):
+            continue
+        reasoning = entry.get("reasoning")
+        efforts = None
+        if isinstance(reasoning, dict):
+            supported = cast("dict[str, object]", reasoning).get("supported_efforts")
+            efforts = effort.normalize(_string_list(supported))
+        result[model_id] = _CatalogEntry(
+            name=_text(entry.get("name")),
+            context=_positive_int(entry.get("context_length")),
+            efforts=efforts,
+            price=_parse_price(entry.get("pricing")),
+        )
+    return result
+
+
+def _catalog_to_json(entries: Mapping[str, _CatalogEntry]) -> dict[str, object]:
+    def price(value: Price | None) -> object:
+        if value is None:
+            return None
+        return {
+            "input": value.input,
+            "output": value.output,
+            "cache_read": value.cache_read,
+            "cache_write": value.cache_write,
+        }
+
+    return {
+        model_id: {
+            "name": entry.name,
+            "context": entry.context,
+            "efforts": None if entry.efforts is None else list(entry.efforts),
+            "price": price(entry.price),
+        }
+        for model_id, entry in entries.items()
+    }
+
+
+def _catalog_from_cache(stored: Mapping[str, object]) -> dict[str, _CatalogEntry]:
+    models = stored.get("models")
+    if not isinstance(models, dict):
+        return {}
+    result: dict[str, _CatalogEntry] = {}
+    for model_id, raw in cast("dict[str, object]", models).items():
+        if not isinstance(raw, dict):
+            continue
+        item = cast("dict[str, object]", raw)
+        price_raw = item.get("price")
+        price = None
+        if isinstance(price_raw, dict):
+            p = cast("dict[str, object]", price_raw)
+            price = _parse_price(
+                {
+                    "prompt": p.get("input"),
+                    "completion": p.get("output"),
+                    "input_cache_read": p.get("cache_read"),
+                    "input_cache_write": p.get("cache_write"),
+                }
+            )
+        result[model_id] = _CatalogEntry(
+            name=_text(item.get("name")),
+            context=_positive_int(item.get("context")),
+            efforts=effort.normalize(_string_list(item.get("efforts"))),
+            price=price,
+        )
+    return result
+
+
+def _fetch_catalog() -> dict[str, _CatalogEntry]:
+    """在线取得目录；失败时抛 `GatewayError`（只在本模块内部捕获）。"""
+    url = OPENROUTER_MODELS_URL
+    try:
+        with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT) as response:
+            return _parse_catalog(json.loads(response.read()))
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise GatewayError(
+            f"取不到 OpenRouter 目录 {url}：状态码 {error.code}"
+        ) from None
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise GatewayError(f"取不到 OpenRouter 目录 {url}：{error}") from None
+
+
+def _catalog(refresh: bool) -> tuple[dict[str, _CatalogEntry], Origin]:
+    """OpenRouter 目录：新鲜的缓存、在线取得、旧的缓存、没有数据，依次退。"""
+    path = paths.openrouter_cache_file()
+    stored = _read_json(path)
+    if stored is not None and _fresh(stored.get("fetched_at"), refresh):
+        return _catalog_from_cache(stored), "cache"
+    try:
+        entries = _fetch_catalog()
+    except GatewayError:
+        if stored is not None:
+            return _catalog_from_cache(stored), "cache"
+        return {}, "none"
+    _write_json(path, {"fetched_at": time.time(), "models": _catalog_to_json(entries)})
+    return entries, "live"
+
+
+def _needs_catalog(config: Config) -> bool:
+    has_openrouter = any(s.type == "openrouter" for s in config.sources.values())
+    has_price = any(m.price is not None for m in config.models.values())
+    return has_openrouter or has_price
+
+
+def _catalog_key(upstream_id: str) -> str:
+    """`openrouter` 类模型的计价条目：去掉 `:` 之后的变体后缀。"""
+    return upstream_id.split(":", 1)[0]
+
+
+# -----------------------------------------------------------------------------
+# 网关的模型定义
+
+
+def _parse_definition(raw: Mapping[str, object]) -> _Definition | None:
+    model_id = raw.get("id")
+    if not isinstance(model_id, str):
+        return None
+    thinking = raw.get("thinking")
+    efforts = None
+    if isinstance(thinking, dict):
+        levels = cast("dict[str, object]", thinking).get("levels")
+        efforts = effort.normalize(_string_list(levels))
+    return _Definition(
+        model_id=model_id,
+        name=_text(raw.get("display_name")),
+        context=_positive_int(raw.get("context_length")),
+        efforts=efforts,
+        text=raw.get("supportedOutputModalities") == TEXT_ONLY,
+    )
+
+
+def _definition_to_json(item: _Definition) -> dict[str, object]:
+    return {
+        "id": item.model_id,
+        "name": item.name,
+        "context": item.context,
+        "efforts": None if item.efforts is None else list(item.efforts),
+        "text": item.text,
+    }
+
+
+def _definition_from_cache(raw: Mapping[str, object]) -> _Definition | None:
+    model_id = raw.get("id")
+    if not isinstance(model_id, str):
+        return None
+    return _Definition(
+        model_id=model_id,
+        name=_text(raw.get("name")),
+        context=_positive_int(raw.get("context")),
+        efforts=effort.normalize(_string_list(raw.get("efforts"))),
+        text=raw.get("text") is True,
+    )
+
+
+def _definitions(
+    channels: list[str], client: GatewayClient | None, refresh: bool
+) -> dict[str, tuple[list[_Definition], Origin]]:
+    """各订阅通道的模型定义与它出自哪一层。"""
+    path = paths.definitions_cache_file()
+    stored = _read_json(path) or {}
+    cached_channels = stored.get("channels")
+    cached = (
+        cast("dict[str, object]", cached_channels)
+        if isinstance(cached_channels, dict)
+        else {}
+    )
+    result: dict[str, tuple[list[_Definition], Origin]] = {}
+    updated = dict(cached)
+    for channel in channels:
+        entry = cached.get(channel)
+        cache_entry = (
+            cast("dict[str, object]", entry) if isinstance(entry, dict) else None
+        )
+        cache_items: list[_Definition] = []
+        if cache_entry is not None:
+            for raw in cast("list[object]", cache_entry.get("models") or []):
+                if isinstance(raw, dict):
+                    parsed = _definition_from_cache(cast("dict[str, object]", raw))
+                    if parsed is not None:
+                        cache_items.append(parsed)
+        if cache_entry is not None and (
+            client is None or _fresh(cache_entry.get("fetched_at"), refresh)
+        ):
+            result[channel] = (cache_items, "cache")
+            continue
+        live: list[_Definition] | None = None
+        if client is not None:
+            try:
+                raws = client.model_definitions(channel)
+            except GatewayError:
+                live = None
+            else:
+                live = [d for d in map(_parse_definition, raws) if d is not None]
+        if live is not None:
+            result[channel] = (live, "live")
+            updated[channel] = {
+                "fetched_at": time.time(),
+                "models": [_definition_to_json(item) for item in live],
+            }
+        elif cache_entry is not None:
+            result[channel] = (cache_items, "cache")
+        else:
+            result[channel] = ([], "none")
+    if updated != cached:
+        _write_json(path, {"channels": updated})
+    return result
+
+
+# -----------------------------------------------------------------------------
+# 清单与元数据
+
+
+def _generic_refs(config: Config) -> list[tuple[Source, str]]:
+    return [
+        (source, upstream)
+        for source in config.sources.values()
+        if source.type in GENERIC_TYPES
+        for upstream in source.models or ()
+    ]
+
+
+def _static(
+    config: Config, source: Source, upstream: str, catalog: Mapping[str, _CatalogEntry]
+) -> StaticMeta:
+    override = config.models.get(f"{source.name}/{upstream}")
+    entry = catalog.get(_catalog_key(upstream)) if source.type == "openrouter" else None
+    name = override.name if override and override.name else None
+    context = override.context if override and override.context else None
+    efforts = override.efforts if override and override.efforts is not None else None
+    if entry is not None:
+        name = name or entry.name
+        context = context or entry.context
+        if efforts is None:
+            efforts = entry.efforts
+    return StaticMeta(
+        name=name,
+        context=context,
+        efforts=efforts,
+        input=override.input if override else None,
+    )
+
+
+def static_metadata(
+    config: Config, *, refresh: bool = False
+) -> Mapping[str, StaticMeta]:
+    """不依赖网关的元数据，供网关配置的生成在网关运行之前调用。
+
+    参数
+    ----------
+    config : Config
+        校验之后的配置。
+    refresh : bool
+        为真时不论缓存是否新鲜都在线取一次 OpenRouter 目录。
+
+    返回
+    ----------
+    Mapping[str, StaticMeta]
+        键是通用来源的每个模型引用。
+    """
+    catalog, _origin = _catalog(refresh) if _needs_catalog(config) else ({}, "none")
+    return {
+        f"{source.name}/{upstream}": _static(config, source, upstream, catalog)
+        for source, upstream in _generic_refs(config)
+    }
+
+
+def _candidates(source: Source, definitions: list[_Definition]) -> list[str]:
+    """一个来源选中的上游 id，按配置或定义里的次序。"""
+    if source.models is not None:
+        return list(source.models)
+    texts = [item.model_id for item in definitions if item.text]
+    return [
+        model_id
+        for model_id in texts
+        if not any(fnmatch.fnmatchcase(model_id, pattern) for pattern in source.exclude)
+    ]
+
+
+def _price(
+    config: Config, source: Source, upstream: str, catalog: Mapping[str, _CatalogEntry]
+) -> Price | None:
+    override = config.models.get(f"{source.name}/{upstream}")
+    if override is not None and override.price is not None:
+        key: str | None = override.price
+    elif source.type == "openrouter":
+        key = _catalog_key(upstream)
+    else:
+        key = None
+    entry = catalog.get(key) if key is not None else None
+    return entry.price if entry is not None else None
+
+
+def _subscription_model(
+    config: Config, source: Source, upstream: str, found: _Definition | None
+) -> Model:
+    ref = f"{source.name}/{upstream}"
+    override = config.models.get(ref)
+    name = override.name if override and override.name else None
+    context = override.context if override and override.context else None
+    efforts = override.efforts if override and override.efforts is not None else None
+    if found is not None:
+        name = name or found.name
+        context = context or found.context
+        if efforts is None:
+            efforts = found.efforts
+    return Model(
+        ref=ref,
+        source=source.name,
+        source_type=source.type,
+        upstream_id=upstream,
+        gateway_id=gateway_id_for(source, upstream),
+        name=name or upstream,
+        context=context,
+        efforts=efforts,
+        price=None,
+        input=override.input if override else None,
+        behaves_as=override.behaves_as if override else None,
+    )
+
+
+def build_lineup(
+    config: Config, client: GatewayClient | None, *, refresh: bool = False
+) -> Lineup:
+    """取得这次启动的清单与全部元数据。
+
+    参数
+    ----------
+    config : Config
+        校验之后的配置。
+    client : GatewayClient | None
+        网关的客户端；为 None 时只用缓存，也不与 `/v1/models` 求交。
+    refresh : bool
+        为真时不论缓存是否新鲜都在线取一次。
+
+    返回
+    ----------
+    Lineup
+        清单，次序是配置里来源的次序，来源之内按配置或定义里的次序。
+
+    异常
+    ----------
+    GatewayError
+        `client` 不为 None 而 `/v1/models` 取不到。模型定义与目录取不到不是错误。
+    """
+    routable = set(client.models()) if client is not None else None
+    channels = [s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES]
+    definitions = _definitions(channels, client, refresh) if channels else {}
+    catalog, catalog_origin = (
+        _catalog(refresh) if _needs_catalog(config) else ({}, cast("Origin", "none"))
+    )
+    models: list[Model] = []
+    missing: list[str] = []
+    origins: dict[str, Origin] = {}
+    for source in config.sources.values():
+        if source.type in SUBSCRIPTION_TYPES:
+            items, origin = definitions[source.type]
+            by_id = {item.model_id: item for item in items}
+            built = [
+                _subscription_model(config, source, upstream, by_id.get(upstream))
+                for upstream in _candidates(source, items)
+            ]
+        else:
+            origin = catalog_origin if source.type == "openrouter" else "none"
+            built = []
+            for upstream in source.models or ():
+                meta = _static(config, source, upstream, catalog)
+                override = config.models.get(f"{source.name}/{upstream}")
+                built.append(
+                    Model(
+                        ref=f"{source.name}/{upstream}",
+                        source=source.name,
+                        source_type=source.type,
+                        upstream_id=upstream,
+                        gateway_id=gateway_id_for(source, upstream),
+                        name=meta.name or upstream,
+                        context=meta.context,
+                        efforts=meta.efforts,
+                        price=_price(config, source, upstream, catalog),
+                        input=meta.input,
+                        behaves_as=override.behaves_as if override else None,
+                    )
+                )
+        origins[source.name] = origin
+        for model in built:
+            if routable is None or model.gateway_id in routable:
+                models.append(model)
+            elif source.models is not None:
+                missing.append(model.ref)
+    return Lineup(tuple(models), origins, tuple(missing))

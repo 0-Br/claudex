@@ -41,7 +41,8 @@ def _request(
         with _OPENER.open(request, timeout=5) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read())
+        with error:
+            return error.code, json.loads(error.read())
 
 
 def _client(port: int, path: str) -> tuple[int, object]:
@@ -478,4 +479,5 @@ def test_fake_services_raw_bytes(fake_services: FakeServices) -> None:
 def test_fake_services_unknown_route(fake_services: FakeServices) -> None:
     with pytest.raises(urllib.error.HTTPError) as caught:
         _OPENER.open(f"{fake_services.releases.url}/nothing", timeout=5)
-    assert caught.value.code == 404
+    with caught.value:
+        assert caught.value.code == 404

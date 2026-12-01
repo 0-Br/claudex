@@ -1,0 +1,334 @@
+"""网关配置的生成、与片段的合并、是否重写的判定与写入。
+
+生成的配置使用网关 v8 的布局：监听本机回环与配置的端口，客户端的 key、管理密钥、
+OAuth 凭据目录与缓存库由 claudex 写入；每个有 key 的通用来源各一个来源项，模型
+条目的 `thinking.levels` 一律写全五档，推理档位的换算交给 `requests.payload` 的
+规则（规则的内容只出自 `effort.rewrites`）。`gateway.extra.yaml` 按设计 §4.3 并入。
+
+是否重写按输入判定：生成的文档与 claudex 的版本合成一个摘要，记在状态目录里；摘要
+没有变化并且配置文件存在时不写。生成的文档完全由输入决定，所以网关写回的哈希与
+标识不引起重写。重写时带入原文件里网关写下的 `server.server-id`，在同一个目录写出
+临时文件、按 YAML 回读核对，再改名替换，权限 0600。
+"""
+
+import hashlib
+import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import cast
+
+import yaml
+
+from claudex import __version__, keys, paths
+from claudex.config import Config, Source, load_gateway_extra
+from claudex.effort import LEVELS, rewrites
+from claudex.lineup import StaticMeta, gateway_id_for
+from claudex.output import ConfigError, GatewayError
+
+CONFIG_VERSION = 8
+LISTEN_HOST = "127.0.0.1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+CONFIG_FILE_MODE = 0o600
+# 通用来源的类型 → (网关里的分组, 规则的 protocol, 档位在发往上游的请求体里的路径)
+_SOURCE_LAYOUT: dict[str, tuple[str, str, str]] = {
+    "openrouter": ("openai-compatibility", "openai", "reasoning_effort"),
+    "openai": ("openai-compatibility", "openai", "reasoning_effort"),
+    "anthropic": ("claude", "claude", "output_config.effort"),
+}
+# 片段与生成的内容里，片段的项在前、生成的项追加在后的列表
+_APPENDED_LISTS = (("api-keys",), ("requests", "payload"))
+FAST_HEADER = "X-Claudex-Tier"
+FAST_RULE: dict[str, object] = {
+    "models": [{"name": "*", "protocol": "codex", "headers": {FAST_HEADER: "fast"}}],
+    "params": {"service_tier": "priority"},
+}
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    """生成的网关配置，以及因为缺少 key 而没有写进去的来源。"""
+
+    document: dict[str, object]
+    skipped_sources: tuple[str, ...]
+
+    def __repr__(self) -> str:
+        """不写出文档，因为其中有 key。"""
+        return f"RenderResult(skipped_sources={self.skipped_sources!r})"
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """`sync` 的结果：这一次是否重写了配置文件，以及没有写进去的来源。"""
+
+    rewritten: bool
+    skipped_sources: tuple[str, ...]
+
+
+# -----------------------------------------------------------------------------
+# 生成
+
+
+def _model_entry(
+    upstream: str, meta: StaticMeta | None, *, with_input: bool
+) -> dict[str, object]:
+    entry: dict[str, object] = {"name": upstream, "alias": upstream.replace("/", "-")}
+    if meta is not None:
+        if meta.name is not None:
+            entry["display-name"] = meta.name
+        if meta.context is not None:
+            entry["max-context-length"] = meta.context
+        if with_input and meta.input is not None:
+            entry["input-modalities"] = list(meta.input)
+    entry["thinking"] = {"levels": list(LEVELS)}
+    return entry
+
+
+def _effort_rules(
+    source: Source, upstream: str, meta: StaticMeta | None
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """一个模型的改写规则与删去档位的规则。"""
+    if meta is None or meta.efforts is None:
+        return [], []
+    _group, protocol, path = _SOURCE_LAYOUT[source.type]
+    name = gateway_id_for(source, upstream)
+    if not meta.efforts:
+        return [], [
+            {"models": [{"name": name, "protocol": protocol}], "params": [path]}
+        ]
+    overrides: list[dict[str, object]] = [
+        {
+            "models": [{"name": name, "protocol": protocol, "match": [{path: asked}]}],
+            "params": {path: actual},
+        }
+        for asked, actual in rewrites(meta.efforts).items()
+    ]
+    return overrides, []
+
+
+def _generated(
+    config: Config, metadata: Mapping[str, StaticMeta]
+) -> tuple[dict[str, object], tuple[str, ...]]:
+    groups: dict[str, list[dict[str, object]]] = {
+        "openai-compatibility": [],
+        "claude": [],
+    }
+    overrides: list[dict[str, object]] = []
+    filters: list[dict[str, object]] = []
+    skipped: list[str] = []
+    for source in config.sources.values():
+        if source.type not in _SOURCE_LAYOUT:
+            continue
+        key = keys.read_source_key(source.name)
+        if key is None:
+            skipped.append(source.name)
+            continue
+        group, _protocol, _path = _SOURCE_LAYOUT[source.type]
+        base_url = (
+            OPENROUTER_BASE_URL if source.type == "openrouter" else source.base_url
+        )
+        models: list[dict[str, object]] = []
+        for upstream in source.models or ():
+            meta = metadata.get(f"{source.name}/{upstream}")
+            models.append(
+                _model_entry(upstream, meta, with_input=group == "openai-compatibility")
+            )
+            rule_overrides, rule_filters = _effort_rules(source, upstream, meta)
+            overrides.extend(rule_overrides)
+            filters.extend(rule_filters)
+        groups[group].append(
+            {
+                "name": source.name,
+                "prefix": source.name,
+                "base-url": base_url,
+                "keys": [{"api-key": key}],
+                "models": models,
+            }
+        )
+    overrides.append(FAST_RULE)
+    document: dict[str, object] = {
+        "config-version": CONFIG_VERSION,
+        "server": {
+            "host": LISTEN_HOST,
+            "port": config.port,
+            "kv-store": {"path": str(paths.gateway_kv_file())},
+        },
+        "access": {"api-keys": [keys.read_client_key()]},
+        "management": {"secret-key": keys.read_management_key()},
+        "oauth": {"auth-dir": str(paths.auth_dir())},
+        "api-keys": dict(groups),
+        "requests": {"payload": {"override": overrides, "filter": filters}},
+    }
+    return document, tuple(skipped)
+
+
+def _check_source_names(extra: Mapping[str, object], config: Config) -> None:
+    """片段的来源项不能与 claudex 的来源同名。"""
+    api_keys = extra.get("api-keys")
+    if not isinstance(api_keys, dict):
+        return
+    for group in ("openai-compatibility", "claude"):
+        items = cast("dict[str, object]", api_keys).get(group)
+        for index, item in enumerate(cast("list[object]", items or [])):
+            if not isinstance(item, dict):
+                continue
+            name = cast("dict[str, object]", item).get("name")
+            if isinstance(name, str) and name in config.sources:
+                raise ConfigError(
+                    f"{paths.gateway_extra_file()} 里 api-keys.{group}[{index}] 的 "
+                    f"name {name!r} 与 claudex 的来源同名",
+                    "这个来源由 claudex 生成；片段里的项换一个名字，或者删去它",
+                )
+
+
+def _merge(
+    extra: Mapping[str, object],
+    generated: Mapping[str, object],
+    trail: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """按设计 §4.3 合并：映射逐层合并，指定的列表片段在前，其余的键只取片段的。"""
+    result: dict[str, object] = {}
+    for key in [*extra, *(k for k in generated if k not in extra)]:
+        if key not in generated:
+            result[key] = extra[key]
+            continue
+        if key not in extra:
+            result[key] = generated[key]
+            continue
+        mine, theirs = extra[key], generated[key]
+        if isinstance(mine, dict) and isinstance(theirs, dict):
+            result[key] = _merge(
+                cast("dict[str, object]", mine),
+                cast("dict[str, object]", theirs),
+                (*trail, key),
+            )
+        elif (
+            trail in _APPENDED_LISTS
+            and isinstance(mine, list)
+            and isinstance(theirs, list)
+        ):
+            result[key] = [*cast("list[object]", mine), *cast("list[object]", theirs)]
+        else:
+            result[key] = mine
+    return result
+
+
+def render(config: Config, metadata: Mapping[str, StaticMeta]) -> RenderResult:
+    """生成网关配置的文档。
+
+    参数
+    ----------
+    config : Config
+        校验之后的配置。
+    metadata : Mapping[str, StaticMeta]
+        `lineup.static_metadata` 的结果，键是通用来源的模型引用。
+
+    返回
+    ----------
+    RenderResult
+        合并了片段的完整文档，以及缺少 key 而没有写进去的来源。
+
+    异常
+    ----------
+    ConfigError
+        片段不合规则，或者其中的来源项与 claudex 的来源同名。
+    KeyFileError
+        本机的两枚 key 读不到，或者某个上游 key 的权限与格式不对。
+    """
+    extra = load_gateway_extra()
+    _check_source_names(extra, config)
+    generated, skipped = _generated(config, metadata)
+    return RenderResult(_merge(extra, generated), skipped)
+
+
+# -----------------------------------------------------------------------------
+# 写入
+
+
+def _digest(document: Mapping[str, object]) -> str:
+    text = json.dumps(
+        {"version": __version__, "document": document},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _existing_server_id() -> object:
+    """原配置文件里网关写下的 `server.server-id`；没有时为 None。"""
+    path = paths.gateway_config_file()
+    try:
+        loaded: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    server = cast("dict[str, object]", loaded).get("server")
+    if not isinstance(server, dict):
+        return None
+    return cast("dict[str, object]", server).get("server-id")
+
+
+def _write_private(path_name: str, text: str) -> None:
+    """在状态目录里以临时文件加改名写入，权限 0600；写配置时按 YAML 回读核对。"""
+    directory = paths.ensure_private_dir(paths.state_dir())
+    target = directory / path_name
+    temporary = directory / f".{path_name}.{os.getpid()}.tmp"
+    descriptor = os.open(
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CONFIG_FILE_MODE
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), CONFIG_FILE_MODE)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if target == paths.gateway_config_file():
+            reread: object = yaml.safe_load(temporary.read_text(encoding="utf-8"))
+            if reread != yaml.safe_load(text):
+                raise GatewayError(f"写出的网关配置 {temporary} 回读之后与生成的不一致")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def sync(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
+    """按输入判定是否重写网关配置，需要时写入。
+
+    参数
+    ----------
+    config : Config
+        校验之后的配置。
+    metadata : Mapping[str, StaticMeta]
+        `lineup.static_metadata` 的结果。
+
+    返回
+    ----------
+    SyncResult
+        这一次是否重写，以及缺少 key 而没有写进去的来源。
+
+    异常
+    ----------
+    ConfigError、KeyFileError
+        同 `render`。
+    """
+    result = render(config, metadata)
+    digest = _digest(result.document)
+    config_file = paths.gateway_config_file()
+    digest_file = paths.gateway_digest_file()
+    unchanged = (
+        config_file.is_file()
+        and digest_file.is_file()
+        and digest_file.read_text(encoding="utf-8").strip() == digest
+    )
+    if unchanged:
+        return SyncResult(False, result.skipped_sources)
+    document = result.document
+    server_id = _existing_server_id()
+    if server_id is not None:
+        server = dict(cast("dict[str, object]", document["server"]))
+        server["server-id"] = server_id
+        document = {**document, "server": server}
+    _write_private(config_file.name, yaml.safe_dump(document, sort_keys=False))
+    _write_private(digest_file.name, f"{digest}\n")
+    return SyncResult(True, result.skipped_sources)

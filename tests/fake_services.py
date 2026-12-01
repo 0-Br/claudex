@@ -67,6 +67,94 @@ class FakeService:
         self.routes[(method, path)] = handler
 
 
+def openrouter_entry(
+    model_id: str,
+    *,
+    name: str | None = None,
+    context_length: int | None = 128000,
+    reasoning: dict[str, object] | None = None,
+    pricing: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """OpenRouter 公开目录 `GET /api/v1/models` 里的一个条目，形状照真实的应答。
+
+    `reasoning` 原样写入（可以是 None）；`pricing` 缺省给出四项单价，取值是每个
+    token 的美元数的字符串。其余用不到的键只放几样占位，表明条目里还有别的键。
+    """
+    return {
+        "id": model_id,
+        "canonical_slug": model_id,
+        "name": name or model_id,
+        "created": 1700000000,
+        "description": "fake entry",
+        "context_length": context_length,
+        "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+        "pricing": pricing
+        if pricing is not None
+        else {
+            "prompt": "0.000001",
+            "completion": "0.000004",
+            "input_cache_read": "0.0000001",
+            "input_cache_write": "0.00000125",
+            "web_search": "0",
+        },
+        "top_provider": {
+            "context_length": context_length,
+            "max_completion_tokens": 8192,
+        },
+        "reasoning": reasoning,
+        "supported_parameters": ["reasoning", "include_reasoning", "tools"],
+    }
+
+
+# 一份 OpenRouter 目录：覆盖 `reasoning` 的几种真实形状
+OPENROUTER_CATALOG: dict[str, object] = {
+    "data": [
+        openrouter_entry(
+            "vendor/model-c",
+            name="Vendor: Model C",
+            context_length=200000,
+            reasoning={
+                "mandatory": False,
+                "default_enabled": False,
+                "supported_efforts": ["high", "medium", "low", "none"],
+                "default_effort": "medium",
+            },
+        ),
+        openrouter_entry(
+            "vendor/model-d",
+            name="Vendor: Model D",
+            context_length=1000000,
+            reasoning={
+                "mandatory": False,
+                "default_enabled": True,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low"],
+                "default_effort": "high",
+                "supports_max_tokens": True,
+            },
+            pricing={"prompt": "0.000002", "completion": "0.00001"},
+        ),
+        openrouter_entry("vendor/model-n", name="Vendor: Model N", reasoning=None),
+        openrouter_entry(
+            "vendor/model-m",
+            name="Vendor: Model M",
+            reasoning={"mandatory": False, "default_enabled": False},
+        ),
+        openrouter_entry(
+            "vendor/model-z",
+            name="Vendor: Model Z",
+            reasoning={
+                "mandatory": False,
+                "supported_efforts": ["none", "minimal"],
+                "default_effort": "minimal",
+            },
+        ),
+        openrouter_entry(
+            "vendor/model-f", name="Vendor: Model F", context_length=64000
+        ),
+    ]
+}
+
+
 @dataclass(frozen=True)
 class FakeServices:
     """一次用例里的各个假服务。"""
@@ -119,7 +207,10 @@ def running_service() -> Generator[FakeService]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
     service = FakeService(url=f"http://127.0.0.1:{server.server_address[1]}")
     server.RequestHandlerClass = _handler_class(service)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # 轮询间隔取得短，使关闭不必等缺省的半秒
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     try:
         yield service
