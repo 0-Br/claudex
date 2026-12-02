@@ -10,15 +10,26 @@ import difflib
 import json
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
 from typing import cast
 
-from claudex import __version__, effort, keys, launch, lineup, paths
+from claudex import (
+    __version__,
+    doctor,
+    effort,
+    keys,
+    launch,
+    lineup,
+    paths,
+    probe,
+    quota,
+)
 from claudex.config import (
     GENERIC_TYPES,
     SUBSCRIPTION_TYPES,
@@ -28,8 +39,8 @@ from claudex.config import (
     Tier,
     load_config,
 )
-from claudex.gateway import process, render
-from claudex.gateway.client import GatewayClient
+from claudex.gateway import install, process, render
+from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
 from claudex.output import (
     ClaudexError,
     ConfigError,
@@ -37,6 +48,7 @@ from claudex.output import (
     KeyFileError,
     UsageError,
     emit,
+    mark,
     note,
     report,
 )
@@ -44,7 +56,6 @@ from claudex.output import (
 PRIVATE_DIR_MODE = 0o700
 LOGIN_TIMEOUT = 600.0
 UPSTREAM_TIMEOUT = 15.0
-ANTHROPIC_VERSION = "2023-06-01"
 LOGIN_FLAGS: dict[str, list[str]] = {
     "codex": ["-codex-device-login"],
     "antigravity": ["-antigravity-login", "-no-browser"],
@@ -378,7 +389,7 @@ def _confirm(question: str, flags: set[str]) -> bool:
 
 def _gateway(args: list[str]) -> int:
     if not args:
-        raise UsageError("用法：claudex gateway start|stop|restart|status")
+        raise UsageError("用法：claudex gateway start|stop|restart|status|install")
     action, rest = args[0], args[1:]
     if action == "start":
         _flags(rest, ())
@@ -409,10 +420,130 @@ def _gateway(args: list[str]) -> int:
         emit(f"进程：{'运行中' if status.running else '没有运行'}{pid}")
         emit(f"端口：{status.port}")
         emit(f"健康检查：{'通过' if status.healthy else '没有通过'}")
+        try:
+            latest = install.latest_release()
+        except GatewayError:
+            latest = "没有查到"
+        emit(f"最新的正式发布：{latest}")
+        return 0
+    if action == "install":
+        positional, _flags_found = _flags(rest, ())
+        if len(positional) > 1:
+            raise UsageError("用法：claudex gateway install [版本]")
+        installed = install.install(positional[0] if positional else None)
+        state = "已切换到" if installed.switched else "已经是"
+        emit(f"网关{state}版本 {installed.version}：{installed.path}")
+        if _gateway_running():
+            note(
+                "claudex：网关正在运行，"
+                "新的版本在下一次 claudex gateway restart 之后生效"
+            )
         return 0
     raise UsageError(
-        f"gateway 没有子命令 {action}", "子命令是 start、stop、restart、status"
+        f"gateway 没有子命令 {action}",
+        "子命令是 start、stop、restart、status、install",
     )
+
+
+def _gateway_running() -> bool:
+    """配置读得到并且网关在运行时为真；只用于安装之后的提示。"""
+    try:
+        return process.status(_config()).running
+    except ClaudexError:
+        return False
+
+
+def _percent(fraction: float) -> str:
+    return f"{fraction * 100:.0f}%"
+
+
+def _window_text(window: quota.QuotaWindow) -> str:
+    text = f"{window.label} 已用 {_percent(window.used_fraction)}"
+    if window.resets_at is not None:
+        moment = time.strftime("%m-%d %H:%M", time.localtime(window.resets_at))
+        text += f"（{moment} 重置）"
+    return text
+
+
+def _quota(args: list[str]) -> int:
+    _positional, flags = _flags(args, ("--refresh", "--json"))
+    config = _config()
+    snapshot = quota.load_cache()
+    stale = snapshot is None or time.time() - snapshot.written_at > quota.CACHE_MAX_AGE
+    if "--refresh" in flags or stale:
+        snapshot = quota.refresh(config)
+    assert snapshot is not None
+    if "--json" in flags:
+        payload = {
+            "written_at": snapshot.written_at,
+            "sources": {name: asdict(item) for name, item in snapshot.items.items()},
+        }
+        emit(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if not snapshot.items:
+        emit("配置里没有带额度的来源")
+    for item in snapshot.items.values():
+        emit(f"来源 {item.source}（{item.source_type}）")
+        for window in item.windows:
+            emit(f"  {_window_text(window)}")
+        if item.credits is not None:
+            emit(f"  credits {item.credits:g}")
+        for model_id, windows in item.images:
+            texts = "；".join(_window_text(w) for w in windows)
+            emit(f"  图像 {model_id}：{texts}")
+        for bucket in item.buckets:
+            emit(f"  {_window_text(bucket.window)}")
+        if item.balance is not None:
+            emit(f"  余额 ${item.balance:.2f}")
+        if item.failure is not None:
+            emit(f"  [!] 最近一次读取失败：{item.failure}")
+        if item.read_at is None:
+            emit("  还没有读到过")
+    return 0
+
+
+def _doctor(args: list[str]) -> int:
+    _positional, flags = _flags(args, ("--fix", "--json"))
+    findings = doctor.run(paths.config_file(), fix="--fix" in flags)
+    if "--json" in flags:
+        emit(json.dumps([asdict(f) for f in findings], ensure_ascii=False, indent=2))
+    else:
+        for finding in findings:
+            mark(finding.level, f"{finding.section}：{finding.message}", finding.fix)
+    return 1 if any(f.level == "fail" for f in findings) else 0
+
+
+def _yes_no(value: bool | None) -> str:
+    if value is None:
+        return "没有检验"
+    return "接受" if value else "不接受"
+
+
+def _probe(args: list[str]) -> int:
+    refs, _flags_found = _flags(args, ())
+    if not refs:
+        raise UsageError("用法：claudex probe <模型引用>…")
+    config = _config()
+    for result in probe.probe(config, refs):
+        emit(f"{result.ref}（网关里的 id：{result.gateway_id}）")
+        emit(f"  应答：{'正常' if result.reply else '失败'}")
+        if result.error is not None:
+            emit(f"  {result.error}")
+            continue
+        emit(f"  工具调用：{_yes_no(result.tools)}")
+        if result.efforts:
+            texts = " ".join(
+                f"{level}:{_yes_no(ok)}" for level, ok in result.efforts.items()
+            )
+            emit(f"  推理档位：{texts}")
+        if result.efforts_note is not None:
+            emit(f"  {result.efforts_note}")
+        emit(f"  图片输入：{_yes_no(result.image)}")
+        if result.suggestion:
+            emit("  可以写进 claudex.toml 的取值：")
+            for line in result.suggestion:
+                emit(f"    {line}")
+    return 0
 
 
 def _completion(args: list[str]) -> int:
@@ -450,9 +581,14 @@ def _help(args: list[str]) -> int:
 COMMANDS: dict[str, Command] = {
     "init": Command(_init, "建立配置与数据目录，生成两枚 key，写出起步的配置"),
     "models": Command(_models, "列出各来源的模型、元数据与推理档位的换算"),
+    "doctor": Command(_doctor, "doctor [--fix] [--json]：分节的诊断与修复"),
+    "quota": Command(_quota, "订阅额度与余额"),
+    "probe": Command(_probe, "probe <模型引用>…：探测模型的能力"),
     "key": Command(_key, "key set <来源名>：从标准输入读入通用来源的 key"),
     "login": Command(_login, "login <来源名>：订阅来源的登录"),
-    "gateway": Command(_gateway, "gateway start|stop|restart|status：管理网关"),
+    "gateway": Command(
+        _gateway, "gateway start|stop|restart|status|install：管理与安装网关"
+    ),
     "completion": Command(_completion, "completion bash：输出 bash 的补全脚本"),
     "version": Command(_version, "显示版本"),
     "help": Command(_help, "显示用法"),

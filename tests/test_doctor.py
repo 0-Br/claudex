@@ -1,0 +1,436 @@
+"""`claudex.doctor`：分节的诊断与修复（设计 §9）。
+
+每一节都有正常与问题两种用例，每一类修复各有用例；诊断对使用者的 Claude 配置只读，
+带 `--fix` 时同样不改。
+"""
+
+import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+from conftest import FakeGateway, MainClaude, Roots, free_port
+from fake_gateway import credential, definition
+
+from claudex import cli, doctor, lineup, paths, view
+from claudex.config import load_config
+from claudex.doctor import Finding
+from claudex.gateway import process
+
+type WriteConfig = Callable[[str], Path]
+type WriteKeys = Callable[..., dict[str, str]]
+
+PLACEHOLDER = "VISIBLE-PLACEHOLDER-VALUE"
+SECTIONS = {"配置", "key 与登录", "网关", "模型", "四档", "Claude Code", "视图"}
+
+CONFIG = """
+[gateway]
+port = {port}
+
+[sources.sub]
+type = "codex"
+
+[sources.oa]
+type = "openai"
+base_url = "https://example.invalid/v1"
+models = ["model-h"]
+
+[models."oa/model-h"]
+efforts = ["low", "high"]
+context = 90000
+
+[tiers]
+fable = "sub/model-a"
+opus = "sub/model-a"
+sonnet = "sub/model-a"
+haiku = "oa/model-h"
+"""
+
+
+def _defs() -> dict[str, object]:
+    return {
+        "definitions": {"codex": [definition("model-a", context_length=400000)]},
+        "credentials": [credential("codex", "1", "user@example.invalid")],
+    }
+
+
+@pytest.fixture
+def ready(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    main_claude: MainClaude,
+) -> Iterator[Path]:
+    """一套健康的环境：配置、key、数据目录、运行中的网关、同步过的视图目录。
+
+    用例结束时断言伪造的主配置没有变化（用例里自己改的除外，见 `_restore`）。
+    """
+    config_file = write_config(CONFIG.format(port=free_port()))
+    write_keys("oa")
+    (roots.data / "auth").mkdir(mode=0o700, parents=True)
+    roots.data.chmod(0o700)
+    fake_gateway.set_data(_defs())
+    cfg = load_config(config_file)
+    process.ensure_running(cfg, lineup.static_metadata(cfg))
+    view.sync()
+    before = (main_claude.dir / "settings.json").read_bytes()
+    yield config_file
+    assert (main_claude.dir / "settings.json").read_bytes() == before
+
+
+def _run(config_file: Path, *, fix: bool = False) -> list[Finding]:
+    return doctor.run(config_file, fix=fix)
+
+
+def _of(findings: list[Finding], section: str) -> list[Finding]:
+    return [f for f in findings if f.section == section]
+
+
+def _levels(findings: list[Finding], section: str) -> set[str]:
+    return {f.level for f in _of(findings, section)}
+
+
+def _text(findings: list[Finding]) -> str:
+    return "\n".join(f"{f.message} {f.fix or ''}" for f in findings)
+
+
+# --------------------------------------------------------------------------
+# 健康的环境
+
+
+def test_healthy(ready: Path) -> None:
+    findings = _run(ready)
+    assert {f.section for f in findings} == SECTIONS
+    assert [f for f in findings if f.level == "fail"] == []
+
+
+# --------------------------------------------------------------------------
+# 配置
+
+
+def test_config_unparsable(ready: Path) -> None:
+    ready.write_text("colour = 1\n", encoding="utf-8")
+    findings = _run(ready)
+    assert "fail" in _levels(findings, "配置")
+    assert "colour" in _text(_of(findings, "配置"))
+    assert {f.section for f in findings} == SECTIONS
+
+
+def test_legacy_state_files_reported_and_removed(ready: Path, roots: Roots) -> None:
+    legacy = [roots.state / "quota.json", roots.state / "gateway-start.lock"]
+    for path in legacy:
+        path.write_text("{}", encoding="utf-8")
+    (roots.state / "rollouts").mkdir()
+    (roots.state / "rollouts" / "a.json").write_text("{}", encoding="utf-8")
+    sessions = paths.ensure_private_dir(paths.sessions_dir())
+    (sessions / "old.profile.json").write_text("{}", encoding="utf-8")
+    (sessions / "old.settings.json").write_text("{}", encoding="utf-8")
+    keep = sessions / "0123456789abcdef.settings.json"
+    keep.write_text("{}", encoding="utf-8")
+    findings = _run(ready)
+    assert "warn" in _levels(findings, "配置")
+    assert "quota.json" in _text(_of(findings, "配置"))
+    _run(ready, fix=True)
+    for path in [*legacy, roots.state / "rollouts", sessions / "old.profile.json"]:
+        assert not path.exists()
+    assert not (sessions / "old.settings.json").exists()
+    assert keep.exists()
+
+
+def test_old_fragments_reported_not_removed(ready: Path, roots: Roots) -> None:
+    base = roots.config / "gateway.base.yaml"
+    base.write_text("port: 1\n", encoding="utf-8")
+    findings = _run(ready, fix=True)
+    assert "gateway.base.yaml" in _text(_of(findings, "配置"))
+    assert base.exists()
+
+
+# --------------------------------------------------------------------------
+# key 与登录
+
+
+def test_key_permission_fixed(ready: Path, roots: Roots) -> None:
+    key = roots.config / "client.key"
+    key.chmod(0o644)
+    findings = _run(ready)
+    assert "fail" in _levels(findings, "key 与登录")
+    _run(ready, fix=True)
+    assert key.stat().st_mode & 0o777 == 0o600
+    assert "fail" not in _levels(_run(ready), "key 与登录")
+
+
+def test_dir_permission_fixed(ready: Path, roots: Roots) -> None:
+    roots.config.chmod(0o755)
+    assert "warn" in _levels(_run(ready), "key 与登录")
+    _run(ready, fix=True)
+    assert roots.config.stat().st_mode & 0o777 == 0o700
+
+
+def test_missing_source_key_used_by_tiers(ready: Path, roots: Roots) -> None:
+    (roots.config / "keys" / "oa.key").unlink()
+    findings = _of(_run(ready), "key 与登录")
+    assert any(f.level == "fail" and "oa" in f.message for f in findings)
+    assert any("claudex key set oa" in (f.fix or "") for f in findings)
+
+
+def test_missing_subscription_credential(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    fake_gateway.set_data({**_defs(), "credentials": []})
+    findings = _of(_run(ready), "key 与登录")
+    assert any(
+        f.level == "warn" and "claudex login sub" in (f.fix or "") for f in findings
+    )
+
+
+def test_keys_not_in_output(ready: Path, roots: Roots) -> None:
+    text = _text(_run(ready))
+    for name in ("client.key", "management.key"):
+        assert (roots.config / name).read_text(encoding="utf-8").strip() not in text
+    assert "sk-test-oa-placeholder" not in text
+
+
+# --------------------------------------------------------------------------
+# 网关
+
+
+def test_gateway_binary_missing(ready: Path) -> None:
+    paths.gateway_link().unlink()
+    findings = _of(_run(ready), "网关")
+    assert any(
+        f.level == "fail" and "gateway install" in (f.fix or "") for f in findings
+    )
+
+
+def test_gateway_not_running_is_info(ready: Path) -> None:
+    process.stop(load_config(ready))
+    findings = _run(ready)
+    for section in ("网关", "模型", "四档"):
+        assert "fail" not in _levels(findings, section), section
+    assert "info" in _levels(findings, "网关")
+
+
+def test_stale_process_record_removed(ready: Path) -> None:
+    process.stop(load_config(ready))
+    paths.gateway_pid_file().write_text(json.dumps({"pid": 1, "port": 1}), "utf-8")
+    assert "warn" in _levels(_run(ready), "网关")
+    _run(ready, fix=True)
+    assert not paths.gateway_pid_file().exists()
+
+
+def test_gateway_config_out_of_date(ready: Path, roots: Roots) -> None:
+    (roots.config / "gateway.extra.yaml").write_text("debug: true\n", "utf-8")
+    findings = _of(_run(ready), "网关")
+    assert any(f.level == "warn" and "生成的配置" in f.message for f in findings)
+    _run(ready, fix=True)
+    assert "debug: true" in paths.gateway_config_file().read_text(encoding="utf-8")
+    findings = _of(_run(ready), "网关")
+    assert not any("生成的配置" in f.message and f.level == "warn" for f in findings)
+
+
+# --------------------------------------------------------------------------
+# 模型与四档
+
+
+def test_models_section(ready: Path) -> None:
+    text = ready.read_text(encoding="utf-8")
+    ready.write_text(
+        text + '\n[models."sub/model-zz"]\ncontext = 1000\n', encoding="utf-8"
+    )
+    findings = _of(_run(ready), "模型")
+    joined = _text(findings)
+    assert any(f.level == "warn" and "sub/model-zz" in f.message for f in findings)
+    assert "oa/model-h" in joined  # 压缩窗口小于 100000 而没有写
+    assert "数据出自" in joined
+
+
+def test_models_unverified_efforts_point_to_probe(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    fake_gateway.set_data(
+        {**_defs(), "definitions": {"codex": [definition("model-a", thinking=None)]}}
+    )
+    findings = _of(_run(ready, fix=True), "模型")
+    assert any("claudex probe sub/model-a" in (f.fix or "") for f in findings)
+
+
+def test_tiers_section(ready: Path) -> None:
+    findings = _of(_run(ready), "四档")
+    assert "fail" not in {f.level for f in findings}
+    assert any("主模型" in f.message for f in findings)
+    ready.write_text(
+        ready.read_text(encoding="utf-8").replace(
+            'opus = "sub/model-a"', 'opus = "sub/model-aa"'
+        ),
+        encoding="utf-8",
+    )
+    findings = _of(_run(ready), "四档")
+    assert any(f.level == "fail" and "opus" in f.message for f in findings)
+
+
+# --------------------------------------------------------------------------
+# Claude Code
+
+
+def test_claude_missing(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CLAUDE_BIN")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    assert "fail" in _levels(_run(ready), "Claude Code")
+
+
+def test_renderer_not_runnable(ready: Path) -> None:
+    ready.write_text(
+        ready.read_text(encoding="utf-8")
+        + '\n[statusline]\nrenderer = "no-such-renderer-command --x"\n',
+        encoding="utf-8",
+    )
+    findings = _of(_run(ready), "Claude Code")
+    assert any(f.level == "warn" and "渲染器" in f.message for f in findings)
+
+
+def test_renderer_runnable(ready: Path) -> None:
+    ready.write_text(
+        ready.read_text(encoding="utf-8") + '\n[statusline]\nrenderer = "true"\n',
+        encoding="utf-8",
+    )
+    findings = _of(_run(ready), "Claude Code")
+    assert not any(f.level == "warn" for f in findings)
+
+
+# --------------------------------------------------------------------------
+# 视图
+
+
+def test_broken_link_repaired(ready: Path) -> None:
+    link = view.view_dir() / "CLAUDE.md"
+    link.unlink()
+    findings = _of(_run(ready), "视图")
+    assert any(f.level == "warn" and "CLAUDE.md" in f.message for f in findings)
+    _run(ready, fix=True)
+    assert link.is_symlink()
+
+
+def test_stranded_entry_reported_with_handling(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    target = view.view_dir() / "CLAUDE.md"
+    target.unlink()
+    target.write_text("view copy\n", encoding="utf-8")
+    findings = _of(_run(ready), "视图")
+    stranded = [f for f in findings if "CLAUDE.md" in f.message]
+    assert stranded
+    assert stranded[0].level == "warn"
+    assert "已有同名的文件" in stranded[0].message
+    assert str(target) in (stranded[0].fix or "")
+    before = main_claude.snapshot()
+    _run(ready, fix=True)
+    assert target.read_text(encoding="utf-8") == "view copy\n"
+    assert main_claude.snapshot() == before
+
+
+def test_settings_changes_listed_without_values(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    settings = view.view_dir() / "settings.json"
+    doc = json.loads(settings.read_text(encoding="utf-8"))
+    doc["theme"] = PLACEHOLDER
+    settings.write_text(json.dumps(doc), encoding="utf-8")
+    findings = _of(_run(ready), "视图")
+    text = _text(findings)
+    assert "theme" in text
+    assert "set" in text
+    assert PLACEHOLDER not in text
+    assert str(settings) in text
+    before = settings.read_bytes()
+    main_before = main_claude.snapshot()
+    _run(ready, fix=True)
+    assert settings.read_bytes() == before
+    assert main_claude.snapshot() == main_before
+
+
+def _restore(main_claude: MainClaude, document: dict[str, object]) -> bytes:
+    path = main_claude.dir / "settings.json"
+    original = path.read_bytes()
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return original
+
+
+def test_main_settings_model_and_project_keys(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    path = main_claude.dir / "settings.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["model"] = "oa/model-h"
+    doc["availableModels"] = [PLACEHOLDER]
+    doc["env"] = {"ANTHROPIC_BASE_URL": PLACEHOLDER}
+    original = _restore(main_claude, doc)
+    try:
+        findings = _of(_run(ready), "视图")
+    finally:
+        path.write_bytes(original)
+    text = _text(findings)
+    assert "model" in text
+    assert "availableModels" in text
+    assert "env.ANTHROPIC_BASE_URL" in text
+    assert PLACEHOLDER not in text
+    assert "oa/model-h" not in text
+
+
+def test_other_view_dirs_listed(ready: Path) -> None:
+    other = paths.views_root() / "0000000000000000"
+    other.mkdir()
+    findings = _of(_run(ready), "视图")
+    assert any(f.level == "info" and other.name in f.message for f in findings)
+    assert other.exists()
+
+
+def test_section_error_does_not_stop_others(
+    ready: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> object:
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(view, "inspect", broken)
+    findings = _run(ready)
+    assert {f.section for f in findings} == SECTIONS
+    assert any(
+        f.level == "fail" and "injected" in f.message for f in _of(findings, "视图")
+    )
+
+
+def test_fix_leaves_main_config_untouched(ready: Path, main_claude: MainClaude) -> None:
+    (view.view_dir() / "rules").unlink()
+    before = main_claude.snapshot()
+    _run(ready, fix=True)
+    assert main_claude.snapshot() == before
+
+
+# --------------------------------------------------------------------------
+# 命令行
+
+
+def test_cli_doctor_exit_codes(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "[OK]" in out
+    paths.gateway_link().unlink()
+    assert cli.main(["doctor"]) == 1
+    assert "[X]" in capsys.readouterr().out
+
+
+def test_cli_doctor_json(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["doctor", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert {"section", "level", "message", "fix"} <= set(payload[0])
+
+
+def test_doctor_without_config(roots: Roots) -> None:
+    findings = doctor.run(roots.config / "claudex.toml", fix=False)
+    assert "fail" in _levels(findings, "配置")
+    assert {f.section for f in findings} == SECTIONS
+    assert not roots.config.exists()

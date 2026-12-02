@@ -476,8 +476,12 @@ def test_write_session_removes_stale_files(cfg: Config) -> None:
     other.write_text("{}", encoding="utf-8")
     old_style = sessions / "keep-me.settings.json"
     old_style.write_text("{}", encoding="utf-8")
+    stale_cost = sessions / "cost-1111111111111111.json"
+    stale_cost.write_text("{}", encoding="utf-8")
+    recent_cost = sessions / "cost-2222222222222222.json"
+    recent_cost.write_text("{}", encoding="utf-8")
     old = time.time() - 8 * 86400
-    for path in (stale, other, old_style):
+    for path in (stale, other, old_style, stale_cost):
         os.utime(path, (old, old))
     selection = _selection(cfg)
     launch.write_session(
@@ -488,6 +492,9 @@ def test_write_session_removes_stale_files(cfg: Config) -> None:
     )
     assert not stale.exists()
     assert recent.exists()
+    # 状态栏的费用结算文件同样按各自的修改时间清理
+    assert not stale_cost.exists()
+    assert recent_cost.exists()
     # 0.1 留下的文件由诊断处理，这里不动
     assert other.exists()
     assert old_style.exists()

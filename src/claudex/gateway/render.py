@@ -292,6 +292,15 @@ def _write_private(path_name: str, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
+    """生成的网关配置是否与现在的输入一致；只读，不写任何文件。"""
+    digest_file = paths.gateway_digest_file()
+    if not paths.gateway_config_file().is_file() or not digest_file.is_file():
+        return False
+    expected = _digest(render(config, metadata).document)
+    return digest_file.read_text(encoding="utf-8").strip() == expected
+
+
 def sync(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
     """按输入判定是否重写网关配置，需要时写入。
 

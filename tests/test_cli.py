@@ -235,6 +235,9 @@ def test_tables() -> None:
     assert set(cli.COMMANDS) == {
         "init",
         "models",
+        "doctor",
+        "quota",
+        "probe",
         "key",
         "login",
         "gateway",

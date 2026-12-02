@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# claudex 的 bash 补全：补命令名、启动选项、档位选项之后的模型引用，以及
-# key set 与 login 之后的来源名。
+# claudex 的 bash 补全：补命令名、启动选项、档位选项与 probe 之后的模型引用，
+# key set 与 login 之后的来源名，以及各命令的选项。
 #
 # 用法：在 ~/.bashrc 里写 eval "$(claudex completion bash)"。
 #
@@ -44,7 +44,7 @@ _claudex() {
   if ((COMP_CWORD > 0)); then
     prev=${COMP_WORDS[COMP_CWORD - 1]}
   fi
-  local commands="init models key login gateway completion version help"
+  local commands="init models doctor quota probe key login gateway completion version help"
   local options="--model --fable --opus --sonnet --haiku --all --fast"
   local tiers="fable opus sonnet haiku"
   local index
@@ -83,7 +83,7 @@ _claudex() {
       ;;
     gateway)
       if ((COMP_CWORD == 2)); then
-        _claudex_reply "start stop restart status" "$cur"
+        _claudex_reply "start stop restart status install" "$cur"
       elif [[ ${COMP_WORDS[2]} == stop || ${COMP_WORDS[2]} == restart ]]; then
         _claudex_reply "--yes" "$cur"
       fi
@@ -95,6 +95,15 @@ _claudex() {
       ;;
     models)
       _claudex_reply "$(_claudex_sources) --upstream --refresh --json" "$cur"
+      ;;
+    doctor)
+      _claudex_reply "--fix --json" "$cur"
+      ;;
+    quota)
+      _claudex_reply "--refresh --json" "$cur"
+      ;;
+    probe)
+      _claudex_reply "$(_claudex_refs)" "$cur"
       ;;
     -*)
       _claudex_reply "$options --" "$cur"

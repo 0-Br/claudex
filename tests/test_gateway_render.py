@@ -431,6 +431,14 @@ def test_sync_detects_each_input(
     assert render.sync(current, meta).rewritten is True
 
 
+def test_is_current(cfg: Config, roots: Roots) -> None:
+    assert render.is_current(cfg, META) is False
+    render.sync(cfg, META)
+    assert render.is_current(cfg, META) is True
+    _write_extra(roots, "debug: true\n")
+    assert render.is_current(cfg, META) is False
+
+
 def test_sync_rewrites_when_file_missing(cfg: Config) -> None:
     render.sync(cfg, META)
     paths.gateway_config_file().unlink()

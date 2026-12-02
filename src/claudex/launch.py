@@ -60,7 +60,12 @@ SESSION_FILE_MODE = 0o600
 SETTINGS_SUFFIX = ".settings.json"
 RECORD_SUFFIX = ".record.json"
 DIGEST_LENGTH = 16
-_SESSION_NAME = re.compile(rf"[0-9a-f]{{{DIGEST_LENGTH}}}\.(settings|record)\.json")
+# 状态栏适配器的费用结算文件：`cost-<会话标识的摘要>.json`
+COST_PREFIX = "cost-"
+_SESSION_NAME = re.compile(
+    rf"[0-9a-f]{{{DIGEST_LENGTH}}}\.(settings|record)\.json"
+    rf"|{COST_PREFIX}[0-9a-f]{{{DIGEST_LENGTH}}}\.json"
+)
 
 
 @dataclass(frozen=True)
@@ -379,9 +384,10 @@ def _write_private(path: Path, content: object) -> None:
 
 
 def _remove_stale(directory: Path, keep: Sequence[Path]) -> None:
-    """删去七天没有刷新的启动设置与记录文件，按各自的修改时间。
+    """删去七天没有刷新的启动设置、记录文件与费用结算文件，按各自的修改时间。
 
-    只认 `<摘要>.settings.json` 与 `<摘要>.record.json`，0.1 留下的文件由诊断处理。
+    只认 `<摘要>.settings.json`、`<摘要>.record.json` 与 `cost-<摘要>.json`，
+    0.1 留下的文件由诊断处理。
     """
     cutoff = time.time() - SESSION_MAX_AGE
     for item in directory.iterdir():

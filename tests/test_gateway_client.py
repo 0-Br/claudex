@@ -98,6 +98,17 @@ def test_api_call(port: int) -> None:
     assert (status, body) == (200, "{}")
 
 
+def test_messages(port: int, fake_gateway: FakeGateway) -> None:
+    client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
+    status, text = client.messages(
+        {"model": "model-a", "max_tokens": 8, "messages": []}
+    )
+    assert status == 200
+    assert '"type": "message"' in text
+    sent = [e for e in fake_gateway.requests() if e.get("path") == "/v1/messages"]
+    assert sent[-1]["anthropic_version"] == "2023-06-01"
+
+
 def test_healthy_true(port: int) -> None:
     assert GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY).healthy() is True
 

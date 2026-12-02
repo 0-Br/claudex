@@ -13,6 +13,7 @@ from typing import cast
 from claudex.output import GatewayError
 
 REQUEST_TIMEOUT = 5.0
+ANTHROPIC_VERSION = "2023-06-01"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -49,7 +50,13 @@ class GatewayClient:
         return f"http://127.0.0.1:{self.port}{path}"
 
     def _send(
-        self, method: str, path: str, *, management: bool, body: object = None
+        self,
+        method: str,
+        path: str,
+        *,
+        management: bool,
+        body: object = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> tuple[int, bytes]:
         """发出一个请求，返回状态码与应答体；连不上时抛 `GatewayError`。"""
         key = self._management_key if management else self._client_key
@@ -61,6 +68,7 @@ class GatewayClient:
             headers={
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
+                **(extra_headers or {}),
             },
         )
         try:
@@ -192,6 +200,21 @@ class GatewayClient:
         except GatewayError:
             return None
         return status
+
+    def messages(self, body: Mapping[str, object]) -> tuple[int, str]:
+        """经网关发一条 Anthropic 格式的 `POST /v1/messages`，返回状态码与应答体。
+
+        带 `anthropic-version` 请求头，与 Claude Code 的请求一致。不按状态码抛错，
+        由调用方判定；连不上时抛 `GatewayError`。
+        """
+        status, raw = self._send(
+            "POST",
+            "/v1/messages",
+            management=False,
+            body=dict(body),
+            extra_headers={"anthropic-version": ANTHROPIC_VERSION},
+        )
+        return status, raw.decode("utf-8", errors="replace")
 
     def healthy(self) -> bool:
         """健康检查：带客户端 key 的 `GET /v1/models` 返回 200。"""

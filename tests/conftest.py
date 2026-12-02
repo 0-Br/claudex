@@ -16,6 +16,7 @@ HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.jso
 """
 
 import hashlib
+import importlib
 import json
 import os
 import signal
@@ -193,6 +194,30 @@ def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Roots:
         monkeypatch.setenv(env, str(path))
     _build_main_claude(result.home)
     return result
+
+
+# 测试里外部服务的地址一律先指到这个不可达的本机地址；需要外部服务的用例再把它们
+# 改指到进程内的假服务
+BLOCKED_URL = "http://127.0.0.1:9/blocked-in-tests"
+
+
+@pytest.fixture(autouse=True)
+def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """把各模块里外部服务的地址常量改成不可达的本机地址，测试不会联网。"""
+    targets = {
+        "claudex.lineup": ("OPENROUTER_MODELS_URL",),
+        "claudex.gateway.install": ("LATEST_RELEASE_URL", "DOWNLOAD_BASE_URL"),
+        "claudex.quota": (
+            "CODEX_USAGE_URL",
+            "OPENROUTER_CREDITS_URL",
+        ),
+    }
+    for module_name, names in targets.items():
+        module = importlib.import_module(module_name)
+        for name in names:
+            monkeypatch.setattr(module, name, BLOCKED_URL)
+    quota_module = importlib.import_module("claudex.quota")
+    monkeypatch.setattr(quota_module, "ANTIGRAVITY_QUOTA_URLS", (BLOCKED_URL,))
 
 
 @pytest.fixture

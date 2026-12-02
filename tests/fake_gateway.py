@@ -25,12 +25,14 @@ site-packages`，使经链接启动的解释器按一个独立的虚拟环境运
 - 配置文件旁边的 `fake-gateway.json` 是夹具数据，每个请求都重新读取，格式是：
   `definitions`（通道名到模型定义列表），`hidden`（不出现在 `/v1/models` 里的 id），
   `credentials`（凭据清单的 `files`），`api_calls`（代发请求的应答，按
-  `auth_index` 与 `url` 匹配），`messages`（按模型 id 指定 `/v1/messages` 的状态码
-  与应答），`unhealthy`（为真时 `/v1/models` 一律 503），`start_delay`（开始监听
-  之前等待的秒数）。
+  `auth_index` 与 `url` 匹配，`header` 可以写成字符串或字符串列表），`messages`
+  （按模型 id 指定 `/v1/messages` 的状态码与应答），`rejections`（按模型 id 列出以
+  400 拒绝的特性：`tools`、`image`、`effort:<档位>`），`unhealthy`（为真时
+  `/v1/models` 一律 503），`start_delay`（开始监听之前等待的秒数）。
 - 配置文件旁边的 `fake-gateway-requests.jsonl` 每行记一个事件：启动时记 `event`、
   `pid`、`argv`、`cwd`、`writable_path`、`umask`；每个请求记 `method`、`path`、
-  `auth`（`client`、`management` 或 `none`）与 JSON 请求体，不记请求头的值。
+  `auth`（`client`、`management` 或 `none`）与 JSON 请求体，不记请求头的值；
+  `/v1/messages` 另记 `anthropic-version` 请求头的取值（协议版本，不是凭据）。
 
 接口与应答的形状：
 
@@ -41,9 +43,11 @@ site-packages`，使经链接启动的解释器按一个独立的虚拟环境运
   `Authorization: Bearer` 或 `X-Management-Key`）：`{"channel": …, "models": […]}`。
 - `GET /v8/management/credentials`：`{"files": […], "observed_at": …}`。
 - `POST /v8/management/requests/api-call`：请求体有 `auth_index`、`method`、`url`、
-  `header` 与可选的 `data`；应答 `{"status_code": …, "header": {…}, "body": "…"}`，
-  没有对应的条目时 `status_code` 是 404。这个形状没有对照真实网关核实。
-- `POST /v1/messages`（客户端 key）：缺省应答一条最小的 Anthropic 消息。
+  `header` 与可选的 `data`，缺 `method` 或 `url` 时 400 `{"error": "invalid body"}`；
+  应答 `{"status_code": …, "header": {<名字>: [<取值>, …]}, "body": "…"}`，没有对应
+  的条目时 `status_code` 是 404。
+- `POST /v1/messages`（客户端 key）：缺省应答一条最小的 Anthropic 消息；请求用到
+  `rejections` 里列出的特性时 400。
 
 不实现档位的夹紧与 `requests.payload` 的规则。
 """
@@ -320,6 +324,32 @@ class _Gateway:
         return [model_id for model_id in ids if model_id not in hidden]
 
 
+def _header_lists(value: object) -> dict[str, list[str]]:
+    """api-call 应答的 header：取值是字符串列表，照真实网关；缺省带一个内容类型。"""
+    if not isinstance(value, dict):
+        return {"Content-Type": ["application/json"]}
+    result: dict[str, list[str]] = {}
+    for name, raw in cast("dict[str, object]", value).items():
+        items = cast("list[object]", raw) if isinstance(raw, list) else [raw]
+        result[name] = [str(item) for item in items]
+    return result
+
+
+def _features(body: dict[str, object]) -> list[str]:
+    """一条 /v1/messages 请求用到的特性：tools、image、effort:<档位>。"""
+    features: list[str] = []
+    if body.get("tools"):
+        features.append("tools")
+    for message in _list(body.get("messages")):
+        content = _mapping(message).get("content")
+        if any(_mapping(block).get("type") == "image" for block in _list(content)):
+            features.append("image")
+    level = _mapping(body.get("output_config")).get("effort")
+    if isinstance(level, str):
+        features.append(f"effort:{level}")
+    return features
+
+
 def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(
@@ -353,7 +383,16 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
             body: object = json.loads(raw) if raw else None
             path = urlsplit(self.path).path
             auth = self._auth()
-            gateway.log({"method": method, "path": path, "auth": auth, "body": body})
+            entry: dict[str, object] = {
+                "method": method,
+                "path": path,
+                "auth": auth,
+                "body": body,
+            }
+            if path == "/v1/messages":
+                # 协议版本不是凭据，记下取值供用例核对
+                entry["anthropic_version"] = self.headers.get("anthropic-version")
+            gateway.log(entry)
             data = gateway.data()
             if path.startswith("/v8/management/"):
                 if auth != "management":
@@ -390,6 +429,9 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
                 files = _list(data.get("credentials"))
                 self._reply(200, {"files": files, "observed_at": OBSERVED_AT})
             elif (method, path) == ("POST", "/v8/management/requests/api-call"):
+                if not body.get("method") or not body.get("url"):
+                    self._reply(400, {"error": "invalid body"})
+                    return
                 for call in _list(data.get("api_calls")):
                     entry = _mapping(call)
                     if entry.get("auth_index") == body.get("auth_index") and entry.get(
@@ -399,18 +441,35 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
                             200,
                             {
                                 "status_code": entry.get("status_code", 200),
-                                "header": entry.get("header", {}),
+                                "header": _header_lists(entry.get("header")),
                                 "body": entry.get("body", ""),
                             },
                         )
                         return
-                self._reply(200, {"status_code": 404, "header": {}, "body": ""})
+                self._reply(
+                    200,
+                    {"status_code": 404, "header": _header_lists(None), "body": ""},
+                )
             else:
                 self._reply(404, {"error": "not found"})
 
         def _message(self, body: dict[str, object], data: dict[str, object]) -> None:
             model = body.get("model")
             override = _mapping(_mapping(data.get("messages")).get(str(model)))
+            rejected = _list(_mapping(data.get("rejections")).get(str(model)))
+            feature = next((f for f in _features(body) if f in rejected), None)
+            if feature is not None:
+                self._reply(
+                    400,
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": f"rejected {feature}",
+                        },
+                    },
+                )
+                return
             if override:
                 status = override.get("status", 200)
                 self._reply(

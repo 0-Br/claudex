@@ -371,7 +371,15 @@ def test_api_call(running: tuple[int, Path], fake_gateway: FakeGateway) -> None:
     }
     status, payload = _management(port, "/v8/management/requests/api-call", body)
     assert status == 200
-    assert payload == {"status_code": 200, "header": {}, "body": '{"ok": true}'}
+    assert payload == {
+        "status_code": 200,
+        "header": {"Content-Type": ["application/json"]},
+        "body": '{"ok": true}',
+    }
+    status, invalid = _management(
+        port, "/v8/management/requests/api-call", {"auth_index": "1"}
+    )
+    assert (status, invalid) == (400, {"error": "invalid body"})
     other = {**body, "url": "https://example.invalid/other"}
     _status, missing = _management(port, "/v8/management/requests/api-call", other)
     assert isinstance(missing, dict)
@@ -399,6 +407,23 @@ def test_messages(running: tuple[int, Path]) -> None:
         port, "POST", "/v1/messages", headers, {"model": "or/vendor-model-c"}
     )
     assert (status, payload) == (400, {"error": "bad"})
+
+
+def test_messages_rejections(
+    running: tuple[int, Path], fake_gateway: FakeGateway
+) -> None:
+    port, _config = running
+    fake_gateway.set_data({**DATA, "rejections": {"model-a": ["image", "effort:max"]}})
+    headers = {"x-api-key": CLIENT}
+    image = {"type": "image", "source": {"type": "base64", "data": "AA=="}}
+    plain = {"model": "model-a", "messages": [{"role": "user", "content": "hi"}]}
+    assert _request(port, "POST", "/v1/messages", headers, plain)[0] == 200
+    with_image = {**plain, "messages": [{"role": "user", "content": [image]}]}
+    assert _request(port, "POST", "/v1/messages", headers, with_image)[0] == 400
+    high = {**plain, "output_config": {"effort": "high"}}
+    assert _request(port, "POST", "/v1/messages", headers, high)[0] == 200
+    top = {**plain, "output_config": {"effort": "max"}}
+    assert _request(port, "POST", "/v1/messages", headers, top)[0] == 400
 
 
 def test_request_log_has_no_key_values(
