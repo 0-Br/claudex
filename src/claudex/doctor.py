@@ -31,7 +31,7 @@ from claudex.config import (
 )
 from claudex.gateway import process, render
 from claudex.gateway.client import GatewayClient
-from claudex.output import ClaudexError, GatewayError, Level
+from claudex.output import ClaudexError, GatewayError, LaunchError, Level
 
 CONFIG_VERSION_MAJOR = "8"
 VERSION_TIMEOUT = 10.0
@@ -53,9 +53,18 @@ LEGACY_STATE = (
 LEGACY_CONFIG = ("gateway.base.yaml", "settings.base.json")
 STRANDED_TEXT = {
     "file_exists": "主配置里已有同名的文件",
-    "dir_conflict": "目录里有并不进主配置的内容",
+    # 并入途中出错时，已搬入的部分留在主配置里（设计 §12）
+    "dir_conflict": "目录里有并不进主配置的内容；可能已有一部分并进了您的 Claude 配置",
     "cross_device": "与主配置不在同一个文件系统上",
     "link_failed": "建链接时原处又出现了同名的条目",
+}
+# 设置改动的种类在输出里的写法
+CHANGE_KIND_TEXT: dict[view.ChangeKind, str] = {
+    "set": "新增",
+    "delete": "删去",
+    "replace": "改动",
+    "add_items": "列表新增元素",
+    "remove_items": "列表删去元素",
 }
 LOGIN_FILES = (".credentials.json",)
 PROJECT_KEYS = ("availableModels", "modelOverrides")
@@ -196,9 +205,16 @@ def _section_keys(ctx: _Context) -> None:
         paths.data_dir(),
         paths.auth_dir(),
         paths.keys_dir(),
+        paths.state_dir(),
+        paths.cache_dir(),
     ):
         _check_mode(ctx, section, directory, DIR_MODE, "warn")
-    for path in (paths.client_key_file(), paths.management_key_file()):
+    # 生成的网关配置里写着本机的两枚 key 与上游的 key
+    for path in (
+        paths.client_key_file(),
+        paths.management_key_file(),
+        paths.gateway_config_file(),
+    ):
         _check_mode(ctx, section, path, FILE_MODE, "fail")
     for reader, name in (
         (keys.read_client_key, "下游 key"),
@@ -345,7 +361,8 @@ def _section_gateway(ctx: _Context) -> None:
             "info",
             f"网关没有运行（端口 {status.port}）；依赖网关的各项只作说明",
         )
-    metadata = lineup.static_metadata(config, refresh=ctx.fix)
+    # 不带 --fix 时不在线取 OpenRouter 目录，也不改写缓存
+    metadata = lineup.static_metadata(config, refresh=ctx.fix, readonly=not ctx.fix)
     if render.is_current(config, metadata):
         _add(ctx, section, "ok", "生成的配置与输入一致")
     elif ctx.fix:
@@ -371,7 +388,9 @@ def _section_models(ctx: _Context) -> None:
     if config is None:
         _add(ctx, section, "info", "配置读不到，没有检查模型")
         return
-    found = lineup.build_lineup(config, ctx.client, refresh=ctx.fix)
+    found = lineup.build_lineup(
+        config, ctx.client, refresh=ctx.fix, readonly=not ctx.fix
+    )
     ctx.found = found
     if ctx.client is None:
         _add(ctx, section, "info", "网关没有运行，清单只取自缓存，没有与网关核对")
@@ -504,7 +523,7 @@ def _section_claude(ctx: _Context) -> None:
             section,
             "warn",
             "状态栏的渲染器的程序找不到",
-            "核对 [statusline] renderer 或者你的用户设置里 statusLine.command",
+            "核对 [statusline] renderer 或者您的用户设置里 statusLine.command",
         )
 
 
@@ -518,8 +537,15 @@ def _gateway_ids(found: lineup.Lineup | None) -> set[str]:
 
 def _section_view(ctx: _Context) -> None:
     section = "视图"
-    state = view.inspect()
-    current = view.view_dir()
+    # 主配置目录不存在、主设置不能解析这类使用者的配置问题，照报错自带的办法报告
+    try:
+        state = view.inspect()
+        current = view.view_dir()
+    except LaunchError as error:
+        _add(ctx, section, "fail", error.message, error.fix)
+        return
+    for name in view.OWN_FILES:
+        _check_mode(ctx, section, current / name, FILE_MODE, "warn")
     if state.broken:
         names = "、".join(state.broken)
         if ctx.fix:
@@ -539,7 +565,7 @@ def _section_view(ctx: _Context) -> None:
                 "运行 claudex doctor --fix 重建",
             )
     else:
-        _add(ctx, section, "ok", "视图目录里的链接都指向你的 Claude 配置")
+        _add(ctx, section, "ok", "视图目录里的链接都指向您的 Claude 配置")
     main = view.main_claude_dir()
     for item in state.stranded:
         handling = (
@@ -553,7 +579,7 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            f"{item.name} 没能并进你的 Claude 配置：{STRANDED_TEXT[item.reason]}",
+            f"{item.name} 没能并进您的 Claude 配置：{STRANDED_TEXT[item.reason]}",
             handling,
         )
     for change in state.changes:
@@ -562,7 +588,7 @@ def _section_view(ctx: _Context) -> None:
             section,
             "info",
             "claudex 一侧的设置相对上一次的底稿有改动："
-            f"{'.'.join(change.path)}（{change.kind}）",
+            f"{'.'.join(change.path)}（{CHANGE_KIND_TEXT[change.kind]}）",
         )
     if state.changes:
         _add(
@@ -571,7 +597,7 @@ def _section_view(ctx: _Context) -> None:
             "info",
             "这些改动只在 claudex 的会话里生效",
             f"要放弃它们，删去 {current / view.SETTINGS_NAME}，"
-            "下一次启动照你的用户设置重新写出",
+            "下一次启动照您的用户设置重新写出",
         )
     root = paths.views_root()
     if root.is_dir():
@@ -583,7 +609,11 @@ def _section_view(ctx: _Context) -> None:
                     "info",
                     f"{item.name} 是另一份主配置的视图目录（{item}）",
                 )
-    settings = view.main_settings()
+    try:
+        settings = view.main_settings()
+    except LaunchError as error:
+        _add(ctx, section, "fail", error.message, error.fix)
+        return
     model = settings.get("model")
     if (
         isinstance(model, str)
@@ -594,7 +624,7 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            "你的用户设置里的 model 是网关里的模型 id，普通会话会拿它去请求官方的后端",
+            "您的用户设置里的 model 是网关里的模型 id，普通会话会拿它去请求官方的后端",
             f"在 {main / 'settings.json'} 里改回",
         )
     present = [key for key in PROJECT_KEYS if key in settings]
@@ -606,7 +636,7 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            f"你的用户设置里有 {'、'.join(present)}；"
+            f"您的用户设置里有 {'、'.join(present)}；"
             "从主目录启动时它们会作为项目设置生效",
             f"需要时在 {main / 'settings.json'} 里删去",
         )

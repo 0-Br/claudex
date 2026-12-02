@@ -297,12 +297,19 @@ def _fetch_catalog() -> dict[str, _CatalogEntry]:
         raise GatewayError(f"取不到 OpenRouter 目录 {url}：{error}") from None
 
 
-def _catalog(refresh: bool) -> tuple[dict[str, _CatalogEntry], Origin]:
-    """OpenRouter 目录：新鲜的缓存、在线取得、旧的缓存、没有数据，依次退。"""
+def _catalog(
+    refresh: bool, *, readonly: bool = False
+) -> tuple[dict[str, _CatalogEntry], Origin]:
+    """OpenRouter 目录：新鲜的缓存、在线取得、旧的缓存、没有数据，依次退。
+
+    `readonly` 为真时不在线取，也不写缓存，缓存不论新旧都用。
+    """
     path = paths.openrouter_cache_file()
     stored = _read_json(path)
-    if stored is not None and _fresh(stored.get("fetched_at"), refresh):
+    if stored is not None and (readonly or _fresh(stored.get("fetched_at"), refresh)):
         return _catalog_from_cache(stored), "cache"
+    if readonly:
+        return {}, "none"
     try:
         entries = _fetch_catalog()
     except GatewayError:
@@ -370,9 +377,13 @@ def _definition_from_cache(raw: Mapping[str, object]) -> _Definition | None:
 
 
 def _definitions(
-    channels: list[str], client: GatewayClient | None, refresh: bool
+    channels: list[str],
+    client: GatewayClient | None,
+    refresh: bool,
+    *,
+    readonly: bool = False,
 ) -> dict[str, tuple[list[_Definition], Origin]]:
-    """各订阅通道的模型定义与它出自哪一层。"""
+    """各订阅通道的模型定义与它出自哪一层；`readonly` 为真时不写缓存。"""
     path = paths.definitions_cache_file()
     stored = _read_json(path) or {}
     cached_channels = stored.get("channels")
@@ -418,7 +429,7 @@ def _definitions(
             result[channel] = (cache_items, "cache")
         else:
             result[channel] = ([], "none")
-    if updated != cached:
+    if updated != cached and not readonly:
         _write_json(path, {"channels": updated})
     return result
 
@@ -458,7 +469,7 @@ def _static(
 
 
 def static_metadata(
-    config: Config, *, refresh: bool = False
+    config: Config, *, refresh: bool = False, readonly: bool = False
 ) -> Mapping[str, StaticMeta]:
     """不依赖网关的元数据，供网关配置的生成在网关运行之前调用。
 
@@ -468,13 +479,18 @@ def static_metadata(
         校验之后的配置。
     refresh : bool
         为真时不论缓存是否新鲜都在线取一次 OpenRouter 目录。
+    readonly : bool
+        为真时 OpenRouter 目录只用缓存（不论新旧），不在线取，也不写缓存；供不带
+        `--fix` 的诊断使用。
 
     返回
     ----------
     Mapping[str, StaticMeta]
         键是通用来源的每个模型引用。
     """
-    catalog, _origin = _catalog(refresh) if _needs_catalog(config) else ({}, "none")
+    catalog, _origin = (
+        _catalog(refresh, readonly=readonly) if _needs_catalog(config) else ({}, "none")
+    )
     return {
         f"{source.name}/{upstream}": _static(config, source, upstream, catalog)
         for source, upstream in _generic_refs(config)
@@ -508,8 +524,13 @@ def _price(
 
 
 def _subscription_model(
-    config: Config, source: Source, upstream: str, found: _Definition | None
+    config: Config,
+    source: Source,
+    upstream: str,
+    found: _Definition | None,
+    catalog: Mapping[str, _CatalogEntry],
 ) -> Model:
+    """订阅来源的一个模型：元数据取配置的例外，其次模型定义；计价条目同通用来源。"""
     ref = f"{source.name}/{upstream}"
     override = config.models.get(ref)
     name = override.name if override and override.name else None
@@ -529,14 +550,18 @@ def _subscription_model(
         name=name or upstream,
         context=context,
         efforts=efforts,
-        price=None,
+        price=_price(config, source, upstream, catalog),
         input=override.input if override else None,
         behaves_as=override.behaves_as if override else None,
     )
 
 
 def build_lineup(
-    config: Config, client: GatewayClient | None, *, refresh: bool = False
+    config: Config,
+    client: GatewayClient | None,
+    *,
+    refresh: bool = False,
+    readonly: bool = False,
 ) -> Lineup:
     """取得这次启动的清单与全部元数据。
 
@@ -548,6 +573,9 @@ def build_lineup(
         网关的客户端；为 None 时只用缓存，也不与 `/v1/models` 求交。
     refresh : bool
         为真时不论缓存是否新鲜都在线取一次。
+    readonly : bool
+        为真时不写任何缓存：OpenRouter 目录只用缓存（不论新旧），不在线取；模型
+        定义照常向网关查询，查到的不写进缓存。供不带 `--fix` 的诊断使用。
 
     返回
     ----------
@@ -561,9 +589,13 @@ def build_lineup(
     """
     routable = set(client.models()) if client is not None else None
     channels = [s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES]
-    definitions = _definitions(channels, client, refresh) if channels else {}
+    definitions = (
+        _definitions(channels, client, refresh, readonly=readonly) if channels else {}
+    )
     catalog, catalog_origin = (
-        _catalog(refresh) if _needs_catalog(config) else ({}, cast("Origin", "none"))
+        _catalog(refresh, readonly=readonly)
+        if _needs_catalog(config)
+        else ({}, cast("Origin", "none"))
     )
     models: list[Model] = []
     missing: list[str] = []
@@ -573,7 +605,9 @@ def build_lineup(
             items, origin = definitions[source.type]
             by_id = {item.model_id: item for item in items}
             built = [
-                _subscription_model(config, source, upstream, by_id.get(upstream))
+                _subscription_model(
+                    config, source, upstream, by_id.get(upstream), catalog
+                )
                 for upstream in _candidates(source, items)
             ]
         else:

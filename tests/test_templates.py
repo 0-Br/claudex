@@ -4,9 +4,8 @@ import tomllib
 from importlib import resources
 from pathlib import Path
 
-from conftest import Roots
-
 from claudex import cli, config
+from conftest import Roots
 
 REPO = Path(__file__).resolve().parent.parent
 EXAMPLES = REPO / "examples"

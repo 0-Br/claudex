@@ -522,9 +522,7 @@ def load_gateway_extra() -> dict[str, object]:
     try:
         loaded: object = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as error:
-        raise ConfigError(
-            f"{path} 不是合法的 YAML：{error}", "按报错的行列改正"
-        ) from None
+        raise ConfigError(_yaml_error_text(path, error), "按报错的行列改正") from None
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
@@ -550,6 +548,22 @@ def load_gateway_extra() -> dict[str, object]:
         if found and not isinstance(value, list):
             raise _Where(path, keys).fail("应当是列表")
     return document
+
+
+def _yaml_error_text(path: Path, error: yaml.YAMLError) -> str:
+    """YAML 的报错只写行列与问题，不用 `str(error)`。
+
+    `str(error)` 带出出错的那一行原文，片段里写着上游的 key，key 所在的行写错时
+    key 会进入错误信息。
+    """
+    mark = getattr(error, "problem_mark", None)
+    problem = getattr(error, "problem", None)
+    if not isinstance(mark, yaml.Mark):
+        return f"{path} 不是合法的 YAML"
+    where = f"第 {mark.line + 1} 行第 {mark.column + 1} 列"
+    if isinstance(problem, str):
+        return f"{path} 不是合法的 YAML：{where}，{problem}"
+    return f"{path} 不是合法的 YAML：{where}"
 
 
 def load_claude_extra() -> dict[str, object]:

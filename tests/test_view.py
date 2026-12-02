@@ -13,11 +13,11 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from conftest import MainClaude, Roots
 
 from claudex import paths, view
 from claudex.output import LaunchError
 from claudex.view import Change
+from conftest import MainClaude, Roots
 
 type Doc = dict[str, object]
 

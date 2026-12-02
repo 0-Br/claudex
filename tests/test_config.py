@@ -593,6 +593,20 @@ def test_gateway_extra_bad_document(tmp_path: Path, text: str) -> None:
     assert "gateway.extra.yaml" in error.message
 
 
+def test_gateway_extra_syntax_error_on_key_line_hides_key(tmp_path: Path) -> None:
+    secret = "VISIBLE-PLACEHOLDER-KEY-123"
+    text = (
+        "api-keys:\n"
+        "  openai-compatibility:\n"
+        "    - name: mine\n"
+        "      api-key-entries:\n"
+        f"        - api-key: {secret}: x\n"
+    )
+    error = _extra_error(tmp_path / "config", text)
+    assert secret not in _full_message(error)
+    assert "第 5 行" in error.message
+
+
 # --------------------------------------------------------------------------
 # claude.extra.json
 

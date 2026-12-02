@@ -8,10 +8,10 @@ import stat
 from pathlib import Path
 
 import pytest
-from conftest import Roots
 
 from claudex import keys
 from claudex.output import KeyFileError
+from conftest import Roots
 
 CLIENT = "a" * 64
 UPSTREAM = "sk-test-upstream-placeholder"

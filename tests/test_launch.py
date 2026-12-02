@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from claudex import cli, config, launch, paths, view
+from claudex import lineup as lineup_module
+from claudex.config import Config, Tier
+from claudex.effort import EffortLevel
+from claudex.lineup import Lineup, Model, Price
+from claudex.output import LaunchError, UsageError
 from conftest import (
     CLIENT_KEY,
     MANAGEMENT_KEY,
@@ -25,12 +32,6 @@ from conftest import (
     free_port,
 )
 from fake_gateway import definition
-
-from claudex import config, launch, paths, view
-from claudex.config import Config, Tier
-from claudex.effort import EffortLevel
-from claudex.lineup import Lineup, Model, Price
-from claudex.output import LaunchError, UsageError
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -285,7 +286,8 @@ def test_settings_helpers_and_statusline(cfg: Config) -> None:
     assert isinstance(status_line, dict)
     assert status_line["type"] == "command"
     assert sys.executable in status_line["command"]
-    assert status_line["command"].endswith("-m claudex.statusline")
+    # -P：不把会话的当前目录放进 sys.path，项目里同名的包不会顶替安装的 claudex
+    assert status_line["command"].endswith(" -P -m claudex.statusline")
 
 
 def test_settings_main_claude_variables(cfg: Config, main_claude: MainClaude) -> None:
@@ -595,6 +597,9 @@ def ready(
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-inherited-placeholder")
     monkeypatch.setenv("ANTHROPIC_MODEL", "inherited")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-test-inherited-token-placeholder")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid/inherited")
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "123")
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Keep: 1\nX-Claudex-Tier: fast")
     monkeypatch.setenv("CLAUDEX_SESSION_FILE", "/nonexistent")
     before = (main_claude.dir / "settings.json").read_bytes()
@@ -620,7 +625,13 @@ def test_launch_execs_claude(
     env = run["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
+    for name in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    ):
         assert name not in env
     assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1"
     for name in paths.ROOT_ENVS:
@@ -748,6 +759,98 @@ def test_config_error_before_any_request(
     assert fake_gateway.requests() == []
     assert not paths.gateway_config_file().exists()
     _assert_not_started(fake_claude)
+    del ready
+
+
+def _forbid_exec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """进程内调用启动时，不让它以 exec 换掉测试进程；走到 exec 就让用例失败。"""
+
+    def refuse(*args: object) -> None:
+        del args
+        pytest.fail("启动走到了 exec")
+
+    monkeypatch.setattr(os, "execve", refuse)
+
+
+# 写错的片段：文件名、内容、报错里应有的文字
+BAD_FRAGMENTS = [
+    ("gateway.extra.yaml", "debug: [unclosed\n", "gateway.extra.yaml"),
+    (
+        "gateway.extra.yaml",
+        "api-keys:\n  openai-compatibility:\n    - name: oa\n",
+        "'oa'",
+    ),
+    ("claude.extra.json", "{not json\n", "claude.extra.json"),
+]
+
+
+@pytest.mark.parametrize(("name", "text", "expected"), BAD_FRAGMENTS)
+def test_fragment_checked_before_metadata(
+    ready: object,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    text: str,
+    expected: str,
+) -> None:
+    # 取元数据可能在线取 OpenRouter 目录；片段的错误要在这之前报出
+    (roots.config / name).write_text(text, encoding="utf-8")
+    called: list[object] = []
+
+    def record_call(*args: object, **kwargs: object) -> dict[str, object]:
+        called.append((args, kwargs))
+        return {}
+
+    monkeypatch.setattr(lineup_module, "static_metadata", record_call)
+    _forbid_exec(monkeypatch)
+    assert cli.main([]) == 1
+    assert expected in capsys.readouterr().err
+    assert called == []
+    del ready
+
+
+@pytest.mark.parametrize(("name", "text", "expected"), BAD_FRAGMENTS)
+def test_fragment_error_before_any_request(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    name: str,
+    text: str,
+    expected: str,
+) -> None:
+    (roots.config / name).write_text(text, encoding="utf-8")
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert expected in err
+    assert fake_gateway.requests() == []
+    assert not paths.gateway_config_file().exists()
+    _assert_not_started(fake_claude)
+    del ready
+
+
+@pytest.mark.parametrize("executable", [False, True])
+def test_client_key_helper_checked(
+    ready: object,
+    fake_gateway: FakeGateway,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    executable: bool,
+) -> None:
+    # 不在或不可执行时，会话里的每个请求都取不到 key；启动时就报错
+    helper = tmp_path / "helper-dir" / "claudex-client-key"
+    if executable:
+        helper.parent.mkdir()
+        helper.write_text("#!/bin/sh\n", encoding="utf-8")
+        helper.chmod(0o644)
+    monkeypatch.setattr(launch, "client_key_helper", lambda: helper)
+    _forbid_exec(monkeypatch)
+    assert cli.main([]) == 1
+    assert str(helper) in capsys.readouterr().err
+    assert fake_gateway.requests() == []
     del ready
 
 

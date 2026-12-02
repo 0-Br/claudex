@@ -213,7 +213,27 @@ def _merge(
     return result
 
 
-def render(config: Config, metadata: Mapping[str, StaticMeta]) -> RenderResult:
+def check_extra(config: Config) -> dict[str, object]:
+    """读取并校验 `gateway.extra.yaml`，连同其中与 claudex 的来源同名的项。
+
+    启动在任何网络请求之前调用它（设计 §6.1 第 2 步），结果交给 `render`。
+
+    异常
+    ----------
+    ConfigError
+        片段不合规则，或者其中的来源项与 claudex 的来源同名。
+    """
+    extra = load_gateway_extra()
+    _check_source_names(extra, config)
+    return extra
+
+
+def render(
+    config: Config,
+    metadata: Mapping[str, StaticMeta],
+    *,
+    extra: Mapping[str, object] | None = None,
+) -> RenderResult:
     """生成网关配置的文档。
 
     参数
@@ -222,6 +242,8 @@ def render(config: Config, metadata: Mapping[str, StaticMeta]) -> RenderResult:
         校验之后的配置。
     metadata : Mapping[str, StaticMeta]
         `lineup.static_metadata` 的结果，键是通用来源的模型引用。
+    extra : Mapping[str, object] | None
+        `check_extra` 校验过的片段；为 None 时在这里读取并校验。
 
     返回
     ----------
@@ -235,8 +257,8 @@ def render(config: Config, metadata: Mapping[str, StaticMeta]) -> RenderResult:
     KeyFileError
         本机的两枚 key 读不到，或者某个上游 key 的权限与格式不对。
     """
-    extra = load_gateway_extra()
-    _check_source_names(extra, config)
+    if extra is None:
+        extra = check_extra(config)
     generated, skipped = _generated(config, metadata)
     return RenderResult(_merge(extra, generated), skipped)
 
@@ -301,7 +323,12 @@ def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
     return digest_file.read_text(encoding="utf-8").strip() == expected
 
 
-def sync(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
+def sync(
+    config: Config,
+    metadata: Mapping[str, StaticMeta],
+    *,
+    extra: Mapping[str, object] | None = None,
+) -> SyncResult:
     """按输入判定是否重写网关配置，需要时写入。
 
     参数
@@ -310,6 +337,8 @@ def sync(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
         校验之后的配置。
     metadata : Mapping[str, StaticMeta]
         `lineup.static_metadata` 的结果。
+    extra : Mapping[str, object] | None
+        同 `render`。
 
     返回
     ----------
@@ -321,7 +350,7 @@ def sync(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
     ConfigError、KeyFileError
         同 `render`。
     """
-    result = render(config, metadata)
+    result = render(config, metadata, extra=extra)
     digest = _digest(result.document)
     config_file = paths.gateway_config_file()
     digest_file = paths.gateway_digest_file()

@@ -238,6 +238,33 @@ def test_effort_removed_when_unsupported() -> None:
     assert statusline.format_extra(info) == "claudex plan（anthropic）"
 
 
+def test_effort_kept_without_assurance_on_subscription_without_efforts() -> None:
+    # 订阅来源的模型不在网关配置里，efforts = [] 拦不住档位：照原值显示并加问号
+    record = _record()
+    record["models"]["model-z"] = {
+        "name": "Model Z",
+        "source": "sub",
+        "source_type": "codex",
+        "context": None,
+        "efforts": [],
+        "price": None,
+    }
+    payload = _payload("model-z", level="high")
+    assert statusline.rewrite(payload, record, None)["effort"] == {"level": "high"}
+    info = statusline.extra(payload, record, None, cost_estimated=False)
+    assert (info.effort_actual, info.effort_assured) == ("high", False)
+    assert statusline.format_extra(info) == "claudex sub（codex） · high?"
+
+
+def test_model_id_with_one_million_suffix() -> None:
+    # Claude Code 可能给 id 加上 [1m]；查记录之前去掉
+    payload = _payload("or/vendor-model-c[1m]", level="high")
+    result = statusline.rewrite(payload, _record(), None)
+    assert _get(result, "model", "display_name") == "Vendor C"
+    info = statusline.extra(payload, _record(), None, cost_estimated=False)
+    assert info.source == "or"
+
+
 # --------------------------------------------------------------------------
 # Extra 的三组字段
 
@@ -567,6 +594,21 @@ def test_refresh_spawned_when_cache_old(
     del session
 
 
+def test_spawn_refresh_ignores_current_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[list[str]] = []
+
+    def fake_popen(argv: list[str], **_options: object) -> None:
+        spawned.append(argv)
+
+    monkeypatch.setattr(statusline.subprocess, "Popen", fake_popen)
+    statusline._spawn_refresh()
+    (argv,) = spawned
+    # -P：不把当前目录放进 sys.path，项目里同名的包不会顶替安装的 claudex
+    assert argv[1:4] == ["-P", "-m", "claudex.cli"]
+
+
 def test_no_refresh_when_cache_fresh(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
@@ -613,9 +655,10 @@ def test_cost_settlement(
     window = _get(later, "context_window")
     assert isinstance(window, dict)
     cast("dict[str, object]", window)["total_input_tokens"] = 3000
+    # 累计数变了而这次响应的用量没变（例如 subagent 的用量计入了累计）：不再结算
     _run(later, monkeypatch, capsys)
     third = json.loads(session.renderer_input.read_text(encoding="utf-8"))
-    assert third["cost"]["total_cost_usd"] == pytest.approx(2 * expected)
+    assert third["cost"]["total_cost_usd"] == pytest.approx(expected)
 
 
 def test_cost_absent_until_priced_response(

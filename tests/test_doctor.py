@@ -9,18 +9,19 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from conftest import FakeGateway, MainClaude, Roots, free_port
-from fake_gateway import credential, definition
 
 from claudex import cli, doctor, lineup, paths, view
 from claudex.config import load_config
 from claudex.doctor import Finding
 from claudex.gateway import process
+from conftest import FakeGateway, MainClaude, Roots, free_port
+from fake_gateway import credential, definition
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
 PLACEHOLDER = "VISIBLE-PLACEHOLDER-VALUE"
+DIR_MODE = 0o700
 SECTIONS = {"配置", "key 与登录", "网关", "模型", "四档", "Claude Code", "视图"}
 
 CONFIG = """
@@ -117,6 +118,24 @@ def test_config_unparsable(ready: Path) -> None:
     assert {f.section for f in findings} == SECTIONS
 
 
+def test_gateway_extra_syntax_error_hides_key(
+    ready: Path, roots: Roots, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (roots.config / "gateway.extra.yaml").write_text(
+        "api-keys:\n"
+        "  openai-compatibility:\n"
+        "    - name: mine\n"
+        "      api-key-entries:\n"
+        f"        - api-key: {PLACEHOLDER}: x\n",
+        encoding="utf-8",
+    )
+    findings = _run(ready)
+    assert "gateway.extra.yaml" in _text(findings)
+    assert PLACEHOLDER not in _text(findings)
+    cli.main(["doctor", "--json"])
+    assert PLACEHOLDER not in capsys.readouterr().out
+
+
 def test_legacy_state_files_reported_and_removed(ready: Path, roots: Roots) -> None:
     legacy = [roots.state / "quota.json", roots.state / "gateway-start.lock"]
     for path in legacy:
@@ -165,6 +184,28 @@ def test_dir_permission_fixed(ready: Path, roots: Roots) -> None:
     assert "warn" in _levels(_run(ready), "key 与登录")
     _run(ready, fix=True)
     assert roots.config.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize(
+    ("target", "wide", "mode"),
+    [
+        (paths.gateway_config_file, 0o644, 0o600),
+        (paths.state_dir, 0o755, DIR_MODE),
+        (paths.cache_dir, 0o755, DIR_MODE),
+        (lambda: view.view_dir() / view.SETTINGS_NAME, 0o644, 0o600),
+        (lambda: view.view_dir() / view.SYNCED_NAME, 0o644, 0o600),
+    ],
+)
+def test_generated_files_permission_fixed(
+    ready: Path, target: Callable[[], Path], wide: int, mode: int
+) -> None:
+    path = target()
+    if mode == DIR_MODE:
+        path.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
+    path.chmod(wide)
+    assert any(str(path) in f.message for f in _run(ready))
+    _run(ready, fix=True)
+    assert path.stat().st_mode & 0o777 == mode
 
 
 def test_missing_source_key_used_by_tiers(ready: Path, roots: Roots) -> None:
@@ -231,6 +272,15 @@ def test_gateway_config_out_of_date(ready: Path, roots: Roots) -> None:
 
 # --------------------------------------------------------------------------
 # 模型与四档
+
+
+def test_without_fix_writes_no_cache(ready: Path) -> None:
+    # 不带 --fix 时不写缓存（模型定义照常向网关查询）；带 --fix 时写
+    findings = _run(ready)
+    assert [f for f in findings if f.level == "fail"] == []
+    assert not paths.definitions_cache_file().exists()
+    _run(ready, fix=True)
+    assert paths.definitions_cache_file().exists()
 
 
 def test_models_section(ready: Path) -> None:
@@ -333,6 +383,20 @@ def test_stranded_entry_reported_with_handling(
     assert main_claude.snapshot() == before
 
 
+def test_stranded_directory_mentions_partial_merge(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    # 目录的并入途中出错时，已搬入的部分留在主配置里；说明里要写到这一点
+    target = view.view_dir() / "rules"
+    target.unlink()
+    target.mkdir()
+    (target / "sample.md").write_text("view copy\n", encoding="utf-8")
+    findings = _of(_run(ready), "视图")
+    (stranded,) = [f for f in findings if f.message.startswith("rules ")]
+    assert "可能已有一部分并进了您的 Claude 配置" in stranded.message
+    del main_claude
+
+
 def test_settings_changes_listed_without_values(
     ready: Path, main_claude: MainClaude
 ) -> None:
@@ -342,8 +406,10 @@ def test_settings_changes_listed_without_values(
     settings.write_text(json.dumps(doc), encoding="utf-8")
     findings = _of(_run(ready), "视图")
     text = _text(findings)
-    assert "theme" in text
-    assert "set" in text
+    # 改动的种类写在消息里，以中文写出
+    assert any(
+        f.level == "info" and f.message.endswith("theme（新增）") for f in findings
+    )
     assert PLACEHOLDER not in text
     assert str(settings) in text
     before = settings.read_bytes()
@@ -374,7 +440,11 @@ def test_main_settings_model_and_project_keys(
     finally:
         path.write_bytes(original)
     text = _text(findings)
-    assert "model" in text
+    # 落在这条提醒固定的消息上；输出里的路径含用例名，检索单词 model 总会命中
+    assert any(
+        f.level == "warn" and "用户设置里的 model 是网关里的模型 id" in f.message
+        for f in findings
+    )
     assert "availableModels" in text
     assert "env.ANTHROPIC_BASE_URL" in text
     assert PLACEHOLDER not in text
@@ -387,6 +457,24 @@ def test_other_view_dirs_listed(ready: Path) -> None:
     findings = _of(_run(ready), "视图")
     assert any(f.level == "info" and other.name in f.message for f in findings)
     assert other.exists()
+
+
+def test_view_section_reports_unreadable_main_settings(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    # 使用者的配置问题在这一节里接住，给出它自带的办法，不当作程序出错
+    path = main_claude.dir / "settings.json"
+    original = path.read_bytes()
+    path.write_text("{not json\n", encoding="utf-8")
+    try:
+        findings = _of(_run(ready), "视图")
+    finally:
+        path.write_bytes(original)
+    failed = [f for f in findings if f.level == "fail"]
+    assert failed
+    assert all("这一节出错" not in f.message for f in failed)
+    assert all("报告给维护者" not in (f.fix or "") for f in failed)
+    assert any(str(path) in f.message for f in failed)
 
 
 def test_section_error_does_not_stop_others(

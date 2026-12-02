@@ -231,8 +231,12 @@ def _strip_fast_header(headers: str) -> str:
 
 
 def statusline_command() -> str:
-    """状态栏适配器的命令：安装 claudex 的解释器加 `-m claudex.statusline`。"""
-    return f"{shlex.quote(sys.executable)} -m claudex.statusline"
+    """状态栏适配器的命令：安装 claudex 的解释器加 `-P -m claudex.statusline`。
+
+    Claude Code 在会话的工作目录里运行这条命令；`-P` 使当前目录不进入 `sys.path`，
+    项目里名为 `claudex` 的包不会顶替安装的适配器被执行。
+    """
+    return f"{shlex.quote(sys.executable)} -P -m claudex.statusline"
 
 
 def client_key_helper() -> Path:
@@ -313,16 +317,19 @@ def build_settings(
     *,
     fast: bool,
     renderer: str | None,
+    extra: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """生成启动设置（设计 §6.3）。
 
     以 `claude.extra.json` 为基底，claudex 生成的键覆盖同名的键；`env` 与
     `modelSettings` 按条目覆盖，基底里其余的条目保留。不写 `availableModels` 与
     `modelOverrides`。`env.CLAUDEX_SESSION_FILE` 由 `write_session` 在写出时填入。
-    `renderer` 只进入记录文件，这里不用。
+    `renderer` 只进入记录文件，这里不用。`extra` 是启动开头读到的
+    `claude.extra.json`；为 None 时在这里读取。
     """
     del renderer
-    settings = copy.deepcopy(load_claude_extra())
+    base = load_claude_extra() if extra is None else extra
+    settings = copy.deepcopy(dict(base))
     base_env = settings.get("env")
     env: dict[str, object] = (
         dict(cast("dict[str, object]", base_env)) if isinstance(base_env, dict) else {}
@@ -491,6 +498,17 @@ def claude_binary() -> Path:
     return Path(found)
 
 
+def _check_client_key_helper() -> None:
+    """`apiKeyHelper` 指向的程序要在并且可执行，否则会话里每个请求都取不到 key。"""
+    helper = client_key_helper()
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        raise LaunchError(
+            f"{helper} 不在或者不可执行，会话取不到访问网关的 key",
+            "以安装 claudex 时生成的命令运行 claudex，不要用别的解释器运行它的模块；"
+            "仍然如此时重新安装 claudex",
+        )
+
+
 def _check_data_dirs() -> None:
     for directory in (paths.data_dir(), paths.auth_dir()):
         if not directory.is_dir():
@@ -565,26 +583,35 @@ def _report_view(report: view.SyncReport) -> None:
     if report.stranded:
         names = "、".join(item.name for item in report.stranded)
         note(
-            f"claudex：视图目录里有没能并进你的 Claude 配置的条目：{names}；"
+            f"claudex：视图目录里有没能并进您的 Claude 配置的条目：{names}；"
             "运行 claudex doctor 查看处理的办法"
         )
     if report.reset:
         note(
-            "claudex：claudex 一侧的设置与上一次的底稿没能比较，已照你的用户设置重写；"
+            "claudex：claudex 一侧的设置与上一次的底稿没能比较，已照您的用户设置重写；"
             "运行 claudex doctor 查看详情"
         )
     if report.dropped:
         keys_text = "、".join(".".join(path) for path in report.dropped)
         note(
-            f"claudex：claudex 一侧的设置改动因与你的用户设置冲突而丢弃：{keys_text}；"
+            f"claudex：claudex 一侧的设置改动因与您的用户设置冲突而丢弃：{keys_text}；"
             "运行 claudex doctor 查看详情"
         )
 
 
 def launch(
-    config: Config, selection: Selection, *, fast: bool, claude_args: Sequence[str]
+    config: Config,
+    selection: Selection,
+    *,
+    fast: bool,
+    claude_args: Sequence[str],
+    gateway_extra: Mapping[str, object] | None = None,
+    claude_extra: Mapping[str, object] | None = None,
 ) -> NoReturn:
     """完成启动的其余各步，最后以 `exec` 换成 `claude`。
+
+    `gateway_extra` 与 `claude_extra` 是启动开头校验过的两份片段（`cli` 在
+    `load_config` 之后立即读取，设计 §6.1 第 2 步）；为 None 时在用到的地方读取。
 
     异常
     ----------
@@ -592,10 +619,11 @@ def launch(
         设计 §6.2 列出的每一种中止。
     """
     claude = claude_binary()
+    _check_client_key_helper()
     _check_data_dirs()
     _check_keys(config, selection)
     metadata = lineup.static_metadata(config)
-    running = process.ensure_running(config, metadata)
+    running = process.ensure_running(config, metadata, extra=gateway_extra)
     client = GatewayClient(
         config.port, keys.read_client_key(), keys.read_management_key()
     )
@@ -609,7 +637,9 @@ def launch(
     report = view.sync()
     _report_view(report)
     renderer = resolve_renderer(config)
-    settings = build_settings(config, selection, found, fast=fast, renderer=renderer)
+    settings = build_settings(
+        config, selection, found, fast=fast, renderer=renderer, extra=claude_extra
+    )
     record = build_record(
         selection, found, fast=fast, renderer=renderer, extras=config.extras
     )

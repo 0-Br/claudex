@@ -6,21 +6,23 @@
 import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
-from fake_services import FakeServices
 
 from claudex import config, paths
 from claudex.config import Config
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
+from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
+from fake_services import FakeServices
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -248,6 +250,45 @@ def test_stop(cfg: Config) -> None:
     assert not _alive(running.pid)
     assert not paths.gateway_pid_file().exists()
     assert process.stop(cfg) is False
+
+
+def _copied_version(roots: Roots, version: str) -> Path:
+    """在版本目录里放一份解释器的副本，末尾追加版本名，使各版本的内容不同。"""
+    executable = roots.gateway_versions / version / paths.GATEWAY_BINARY_NAME
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(sys.executable).resolve(), executable)
+    with executable.open("ab") as stream:
+        stream.write(version.encode("ascii"))
+    return executable
+
+
+def _point_link(target: Path) -> None:
+    """像 `gateway install` 一样把网关的链接改指 `target`。"""
+    link = paths.gateway_link()
+    temporary = link.with_name(f".{link.name}.switch")
+    temporary.symlink_to(target)
+    temporary.replace(link)
+
+
+def test_restart_after_upgrade_runs_new_version(
+    cfg: Config, fake_gateway: FakeGateway, roots: Roots
+) -> None:
+    del fake_gateway
+    old = _copied_version(roots, "0.0.1-old")
+    new = _copied_version(roots, "0.0.2-new")
+    _point_link(old)
+    first = process.ensure_running(cfg, {})
+    assert first.pid is not None
+    assert Path(f"/proc/{first.pid}/exe").readlink() == old
+    _point_link(new)
+    assert process.status(cfg).version == "0.0.1-old"
+    assert process.stop(cfg) is True
+    assert not _alive(first.pid)
+    second = process.ensure_running(cfg, {})
+    assert second.started is True
+    assert second.pid is not None
+    assert Path(f"/proc/{second.pid}/exe").readlink() == new
+    assert process.status(cfg).version == "0.0.2-new"
 
 
 def test_stop_without_gateway(cfg: Config) -> None:

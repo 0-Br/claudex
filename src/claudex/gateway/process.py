@@ -11,9 +11,11 @@
 等待，网关于是脱离 claudex 的进程树，由系统收养。这样 claudex 之后 `exec claude`
 时网关不成为 `claude` 的子进程，网关退出时不会挂在会话下成为僵尸进程。
 
-身份的核对：进程记录里的进程仍在，可执行文件与“网关的链接”解析之后相同，命令行
-带着 `-config <生成的配置>`。记录缺失而端口上有一个接受本机 key 的网关时照常使用；
-端口被不接受本机 key 的程序占用时报错。
+身份的核对：进程记录里的进程仍在，可执行文件与记录里拉起时“网关的链接”所指的
+版本文件解析之后相同，命令行带着 `-config <生成的配置>`。比对拉起时的版本文件而
+不比对链接现在所指的，因为安装新版本只改指链接，旧版本的网关要到重启时才结束。
+记录缺失而端口上有一个接受本机 key 的网关时照常使用；端口被不接受本机 key 的程序
+占用时报错。
 """
 
 import fcntl
@@ -85,15 +87,24 @@ class Status:
 
 @dataclass(frozen=True)
 class _Record:
+    """进程记录：进程号、端口，以及拉起时网关的链接所指的版本文件。"""
+
     pid: int
     port: int
+    binary: Path
 
 
 # -----------------------------------------------------------------------------
 # 进程记录与身份
 
 
+def _linked_binary(link: Path) -> Path:
+    """网关的链接这时所指的版本文件（只跟一层）；链接不是符号链接时就是它自己。"""
+    return link.parent / link.readlink() if link.is_symlink() else link
+
+
 def _read_record() -> _Record | None:
+    """读出进程记录；文件不存在、不能解析或缺少字段时为 None。"""
     try:
         loaded: object = json.loads(
             paths.gateway_pid_file().read_text(encoding="utf-8")
@@ -103,16 +114,21 @@ def _read_record() -> _Record | None:
     if not isinstance(loaded, dict):
         return None
     pid, port = loaded.get("pid"), loaded.get("port")
-    if not isinstance(pid, int) or not isinstance(port, int):
+    binary = loaded.get("binary")
+    if (
+        not isinstance(pid, int)
+        or not isinstance(port, int)
+        or not isinstance(binary, str)
+    ):
         return None
-    return _Record(pid, port)
+    return _Record(pid, port, Path(binary))
 
 
-def _write_record(pid: int, port: int) -> None:
+def _write_record(pid: int, port: int, binary: Path) -> None:
     directory = paths.ensure_private_dir(paths.state_dir())
     target = paths.gateway_pid_file()
     temporary = directory / f".{target.name}.{os.getpid()}.tmp"
-    content = {"pid": pid, "port": port, "binary": str(paths.gateway_link())}
+    content = {"pid": pid, "port": port, "binary": str(binary)}
     descriptor = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, RECORD_FILE_MODE
     )
@@ -133,8 +149,13 @@ def _alive(pid: int) -> bool:
     return text.rsplit(")", 1)[1].split()[0] != "Z"
 
 
-def _is_gateway(pid: int) -> bool:
-    """进程号 `pid` 是不是以生成的配置运行的网关。"""
+def _is_gateway(record: _Record) -> bool:
+    """记录里的进程是不是以生成的配置运行的网关。
+
+    可执行文件与记录里拉起时的版本文件比对，不与网关的链接现在所指的比对，因为
+    安装新版本改指链接之后，旧版本的网关仍要认得出、停得掉。
+    """
+    pid = record.pid
     if not _alive(pid):
         return False
     try:
@@ -142,7 +163,7 @@ def _is_gateway(pid: int) -> bool:
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
-    if exe != paths.gateway_link().resolve():
+    if exe != record.binary.resolve():
         return False
     config_file = os.fsencode(str(paths.gateway_config_file()))
     return any(
@@ -281,6 +302,7 @@ def ensure_running(
     *,
     lock_timeout: float = LOCK_TIMEOUT,
     ready_timeout: float = READY_TIMEOUT,
+    extra: Mapping[str, object] | None = None,
 ) -> Running:
     """同步网关配置，网关没有运行时拉起，等到健康检查通过。
 
@@ -292,6 +314,9 @@ def ensure_running(
         `lineup.static_metadata` 的结果，供网关配置的生成。
     lock_timeout, ready_timeout : float
         等待锁与等待就绪的时限，单位秒；测试经它们缩短。
+    extra : Mapping[str, object] | None
+        `render.check_extra` 校验过的片段，交给 `render.sync`；为 None 时在生成
+        网关配置时读取。
 
     返回
     ----------
@@ -309,7 +334,7 @@ def ensure_running(
     link = _require_binary()
     with _locked(lock_timeout):
         record = _read_record()
-        if record is not None and not _is_gateway(record.pid):
+        if record is not None and not _is_gateway(record):
             paths.gateway_pid_file().unlink(missing_ok=True)
             record = None
         if record is not None and record.port != config.port:
@@ -319,7 +344,7 @@ def ensure_running(
                 "运行 claudex gateway restart，以新的端口重新拉起网关；"
                 "这会切断正在经网关工作的会话",
             )
-        rewritten = sync(config, metadata).rewritten
+        rewritten = sync(config, metadata, extra=extra).rewritten
         client = _client(config)
         if record is not None:
             if not _wait_ready(client, None, ready_timeout):
@@ -335,8 +360,9 @@ def ensure_running(
                 "在 claudex.toml 的 [gateway] 里换一个 port，"
                 "或者结束占用这个端口的程序",
             )
+        binary = _linked_binary(link)
         pid = _spawn(link)
-        _write_record(pid, config.port)
+        _write_record(pid, config.port, binary)
         if not _wait_ready(client, pid, ready_timeout):
             if not _terminate(pid, STOP_TIMEOUT):
                 with suppress(ProcessLookupError):
@@ -370,7 +396,7 @@ def stop(
         record = _read_record()
         if record is None:
             return False
-        if not _is_gateway(record.pid):
+        if not _is_gateway(record):
             paths.gateway_pid_file().unlink(missing_ok=True)
             return False
         if not _terminate(record.pid, stop_timeout):
@@ -383,12 +409,20 @@ def stop(
 
 
 def status(config: Config) -> Status:
-    """网关的现状；只读，不拉起，不改动任何文件。"""
+    """网关的现状；只读，不拉起，不改动任何文件。
+
+    网关在运行时，版本取进程记录里拉起时的版本文件，因为安装新版本之后、重启之前
+    运行的仍是旧版本；没有运行时取网关的链接现在所指的版本。
+    """
     link = paths.gateway_link()
     binary = link if link.exists() else None
     version = link.readlink().parent.name if link.is_symlink() else None
     record = _read_record()
-    pid = record.pid if record is not None and _is_gateway(record.pid) else None
+    pid = None
+    if record is not None and _is_gateway(record):
+        pid = record.pid
+        if record.binary != link:
+            version = record.binary.parent.name
     try:
         healthy = _client(config).healthy()
     except KeyFileError:

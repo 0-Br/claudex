@@ -1,4 +1,5 @@
-# shell 脚本的格式标准，shfmt 读本文件。bin/ 下的脚本没有 .sh 后缀，格式化时显式给同样的参数：
+# shell 脚本的格式标准，shfmt 读本文件。补全脚本 src/claudex/templates/completion.bash
+# 的后缀不是 .sh，格式化时显式给同样的参数：
 # shfmt -ln bash -i 2 -ci -bn
 root = true
 

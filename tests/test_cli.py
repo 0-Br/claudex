@@ -8,18 +8,18 @@ import json
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
 import pytest
-from conftest import CLIENT_KEY, FakeClaude, FakeGateway, Roots, free_port
-from fake_gateway import definition
-from fake_services import FakeServices
 
 from claudex import __version__, cli, launch, paths
 from claudex.config import Config, Tier, load_config
 from claudex.gateway import process
+from conftest import CLIENT_KEY, FakeClaude, FakeGateway, Roots, free_port
+from fake_gateway import definition
+from fake_services import FakeServices
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -67,8 +67,10 @@ class LaunchCall:
         *,
         fast: bool,
         claude_args: list[str],
+        gateway_extra: Mapping[str, object] | None = None,
+        claude_extra: Mapping[str, object] | None = None,
     ) -> int:
-        del config
+        del config, gateway_extra, claude_extra
         self.calls.append((selection, fast, list(claude_args)))
         return 0
 

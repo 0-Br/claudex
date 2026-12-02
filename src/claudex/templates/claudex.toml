@@ -1,4 +1,4 @@
-# claudex 的配置。下面的来源名、模型 id 与地址都是示例，按你实际接入的来源改写。
+# claudex 的配置。下面的来源名、模型 id 与地址都是示例，按您实际接入的来源改写。
 # 配置只写选择：模型的显示名、上下文长度与推理档位由 claudex 在运行时取得。
 
 # 自动压缩的窗口取模型上下文长度的多少，取值在 0 到 1 之间（不含 0）。可选，缺省 0.95。
@@ -54,7 +54,7 @@ opus = "sub/model-b"
 sonnet = "plan/model-e"
 haiku = "or/vendor/model-c"
 
-# 状态栏。renderer 是你自己的状态栏命令，不写时取你的用户设置里 statusLine 的命令；
+# 状态栏。renderer 是您自己的状态栏命令，不写时取您的用户设置里 statusLine 的命令；
 # extras 取 line（claudex 在渲染器的输出之后另画一行）或 slots（经显示槽位交给渲染器）。
 [statusline]
 renderer = "my-statusline"

@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from claudex import keys, paths
 from conftest import FakeClaude, FakeGateway, MainClaude, Roots, free_port
 from fake_gateway import credential, definition, image_definition, v8_config
 from fake_services import FakeServices
-
-from claudex import keys, paths
 
 CLIENT = "a" * 64
 MANAGEMENT = "b" * 64

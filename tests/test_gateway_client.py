@@ -6,13 +6,13 @@ from collections.abc import Iterator
 
 import pytest
 import yaml
-from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
-from fake_gateway import credential, definition, v8_config
-from fake_services import FakeServices
 
 from claudex import paths
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
+from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
+from fake_gateway import credential, definition, v8_config
+from fake_services import FakeServices
 
 _READY_TIMEOUT = 10.0
 

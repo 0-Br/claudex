@@ -7,14 +7,14 @@ from typing import Any, cast
 
 import pytest
 import yaml
-from conftest import CLIENT_KEY, MANAGEMENT_KEY, Roots
-from fake_gateway import fake_hash
 
 from claudex import config, paths
 from claudex.config import Config
 from claudex.gateway import render
 from claudex.lineup import StaticMeta
 from claudex.output import ConfigError
+from conftest import CLIENT_KEY, MANAGEMENT_KEY, Roots
+from fake_gateway import fake_hash
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]

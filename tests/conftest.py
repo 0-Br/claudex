@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
 from fake_claude import RECORD_ENV
 from fake_gateway import DATA_NAME, LOG_NAME, install
 from fake_services import FakeServices, running_service
@@ -207,6 +208,8 @@ def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     targets = {
         "claudex.lineup": ("OPENROUTER_MODELS_URL",),
         "claudex.gateway.install": ("LATEST_RELEASE_URL", "DOWNLOAD_BASE_URL"),
+        # openrouter 类来源的上游地址，`cli` 列出上游的模型时也用它
+        "claudex.gateway.render": ("OPENROUTER_BASE_URL",),
         "claudex.quota": (
             "CODEX_USAGE_URL",
             "OPENROUTER_CREDITS_URL",
@@ -343,11 +346,20 @@ def run_claudex() -> Callable[..., subprocess.CompletedProcess[str]]:
     """返回一个函数：以子进程运行 `python -m claudex.cli <参数>`，环境是本用例的环境。
 
     启动会话的路径最后 `exec` 一个程序，只能在子进程里测；`input` 是标准输入的文本。
+    子进程不受 `no_external_urls` 的改指，所以代理变量指向不可达的本机端口：发往外部的
+    请求立即失败而不会联网；claudex 对本机网关的请求不经代理，不受影响。
     """
+    blocked = "http://127.0.0.1:9"
 
     def run(*args: str, input: str | None = None) -> subprocess.CompletedProcess[str]:  # noqa: A002  与 subprocess.run 的参数同名
+        env = dict(os.environ)
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env[name] = env[name.lower()] = blocked
+        env.pop("NO_PROXY", None)
+        env.pop("no_proxy", None)
         return subprocess.run(
             [sys.executable, "-m", "claudex.cli", *args],
+            env=env,
             input=input,
             stdin=None if input is not None else subprocess.DEVNULL,
             capture_output=True,

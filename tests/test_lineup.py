@@ -10,13 +10,13 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
-from fake_gateway import definition, image_definition
-from fake_services import OPENROUTER_CATALOG, FakeServices
 
 from claudex import config, lineup, paths
 from claudex.gateway.client import GatewayClient
 from claudex.lineup import Price
 from claudex.output import GatewayError
+from fake_gateway import definition, image_definition
+from fake_services import OPENROUTER_CATALOG, FakeServices
 
 type WriteConfig = Callable[[str], Path]
 
@@ -136,6 +136,18 @@ def test_subscription_metadata_from_definitions(write_config: WriteConfig) -> No
     assert model.price is None
     assert model.input is None
     assert model.behaves_as is None
+
+
+def test_subscription_price_from_config(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    del catalog
+    extra = '[models."sub/model-a"]\nprice = "vendor/model-f"\n'
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    model = lineup.build_lineup(cfg, client).get("sub/model-a")
+    assert model is not None
+    assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
 
 
 def test_subscription_missing_metadata(write_config: WriteConfig) -> None:
@@ -341,6 +353,30 @@ def test_catalog_stale_cache_refetched(
     _age_cache(paths.openrouter_cache_file(), days=2)
     assert _or_lineup(write_config).origins["or"] == "live"
     assert _catalog_requests(catalog) == 2
+
+
+def test_readonly_writes_no_cache_and_skips_catalog(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    cfg = _config(write_config, OR_SOURCE)
+    client = StubClient([*OR_IDS, *ALL_CODEX_IDS], {"codex": CODEX_DEFINITIONS})
+    lineup.build_lineup(cfg, client)
+    _age_cache(paths.openrouter_cache_file(), days=2)
+    _age_cache(paths.definitions_cache_file(), days=2)
+    before = {
+        path: path.read_bytes()
+        for path in (paths.openrouter_cache_file(), paths.definitions_cache_file())
+    }
+    result = lineup.build_lineup(cfg, client, readonly=True)
+    lineup.static_metadata(cfg, readonly=True)
+    # 目录不在线取，旧的缓存照用；模型定义照常向网关查询，但不写缓存
+    assert _catalog_requests(catalog) == 1
+    assert client.definition_calls == 2
+    assert {path: path.read_bytes() for path in before} == before
+    assert (result.origins["or"], result.origins["sub"]) == ("cache", "live")
+    model = result.get("or/vendor/model-c")
+    assert model is not None
+    assert model.price is not None
 
 
 def test_catalog_failure_uses_cache(

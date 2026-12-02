@@ -10,11 +10,11 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from fake_services import FakeServices
 
 from claudex import cli, paths
 from claudex.gateway import install
 from claudex.output import GatewayError
+from fake_services import FakeServices
 
 API_PATH = "/repos/router-for-me/CLIProxyAPI/releases/latest"
 

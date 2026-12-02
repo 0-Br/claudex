@@ -37,6 +37,7 @@ from claudex.config import (
     Config,
     Source,
     Tier,
+    load_claude_extra,
     load_config,
 )
 from claudex.gateway import install, process, render
@@ -171,10 +172,20 @@ def _launch(args: list[str]) -> int:
             "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用"
         )
     config = _config()
+    # 两份片段在任何网络请求之前读取并校验（设计 §6.1 第 2 步）
+    gateway_extra = render.check_extra(config)
+    claude_extra = load_claude_extra()
     selection = launch.resolve_selection(
         config, model=model, overrides=overrides, all_ref=all_ref
     )
-    launch.launch(config, selection, fast=fast, claude_args=rest)
+    launch.launch(
+        config,
+        selection,
+        fast=fast,
+        claude_args=rest,
+        gateway_extra=gateway_extra,
+        claude_extra=claude_extra,
+    )
 
 
 # -----------------------------------------------------------------------------

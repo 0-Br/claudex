@@ -7,12 +7,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import FakeGateway, free_port
-from fake_gateway import definition
 
 from claudex import cli, config, paths, probe
 from claudex.config import Config
 from claudex.output import UsageError
+from conftest import FakeGateway, free_port
+from fake_gateway import definition
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]

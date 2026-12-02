@@ -1,4 +1,4 @@
-"""状态栏适配器：`python -m claudex.statusline`（设计 §10.1、§10.2）。
+"""状态栏适配器：`python -P -m claudex.statusline`（设计 §10.1、§10.2）。
 
 适配器读 Claude Code 交给状态栏的 JSON，做两件事。其一，把几个标准字段改成网关
 会话的口径，交给使用者自己的渲染器：显示名、按单价结算的费用、换算之后的推理档位、
@@ -39,6 +39,8 @@ SEVEN_DAY = 604_800
 # 窗口的时长与 5 小时、7 天相差不到十分之一才写进对应的位置
 SPAN_TOLERANCE = 0.1
 STATE_FILE_MODE = 0o600
+# Claude Code 给百万上下文的模型 id 加的后缀
+ONE_MILLION_SUFFIX = "[1m]"
 _PLACES = (("five_hour", FIVE_HOUR), ("seven_day", SEVEN_DAY))
 
 
@@ -66,8 +68,15 @@ def _dict(value: object) -> dict[str, object]:
 
 
 def _model_id(payload: dict[str, object]) -> str:
+    """输入里的模型 id，去掉末尾的 `[1m]`。
+
+    记录文件以网关里的 id 为键；Claude Code 解析模型时可能自己给 id 加上
+    `[1m]`，不去掉就查不到记录。
+    """
     model_id = _dict(payload.get("model")).get("id")
-    return model_id if isinstance(model_id, str) else ""
+    if not isinstance(model_id, str):
+        return ""
+    return model_id.removesuffix(ONE_MILLION_SUFFIX)
 
 
 def _record_model(
@@ -77,7 +86,14 @@ def _record_model(
 
 
 def _efforts(model: RecordModel | None) -> tuple[EffortLevel, ...] | None:
+    """模型受支持的档位集合；None 表示没有保证。
+
+    订阅来源上的空集合同样算没有保证：订阅来源的模型不在网关配置里，没有规则
+    去掉档位，Claude Code 发出的档位会照常到达上游。
+    """
     if model is None or model["efforts"] is None:
+        return None
+    if not model["efforts"] and model["source_type"] in SUBSCRIPTION_TYPES:
         return None
     return tuple(level for level in LEVELS if level in model["efforts"])
 
@@ -203,8 +219,8 @@ def extra(
 ) -> Extra:
     """算出 claudex 特有的内容。
 
-    实际的档位没有保证，指档位集合取不到，或者来源是订阅来源而所选的档位不受支持
-    又不高于最高档（要靠网关自己的夹紧）。
+    实际的档位没有保证，指档位集合取不到（订阅来源上的空集合也算，见 `_efforts`），
+    或者来源是订阅来源而所选的档位不受支持又不高于最高档（要靠网关自己的夹紧）。
     """
     model = _record_model(payload, record)
     source = model["source"] if model is not None else "未知"
@@ -323,8 +339,11 @@ def settle(
 ) -> tuple[float | None, bool]:
     """结算主对话的费用，返回到目前为止的费用与费用里有没有按标价折算的部分。
 
-    这次响应的用量（`context_window.current_usage` 与两个累计）与上一次结算的不同，
-    才算新的一次响应；会话里还没有一次计得出费用的响应时费用为 None。
+    模型 id 与这次响应的用量（`context_window.current_usage`）与上一次结算的不同，
+    才算新的一次响应；会话里还没有一次计得出费用的响应时费用为 None。指纹不含
+    `total_input_tokens` 与 `total_output_tokens` 两个累计：它们是否包括 subagent
+    的用量、会话接回之后是否重新起算都没有读数，累计数单独变化时若算作新的响应，
+    同一次响应会被重复结算。
     """
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id:
@@ -339,15 +358,7 @@ def settle(
     window = _dict(payload.get("context_window"))
     usage = window.get("current_usage")
     if isinstance(usage, dict):
-        fingerprint = json.dumps(
-            [
-                _model_id(payload),
-                usage,
-                window.get("total_input_tokens"),
-                window.get("total_output_tokens"),
-            ],
-            sort_keys=True,
-        )
+        fingerprint = json.dumps([_model_id(payload), usage], sort_keys=True)
         if fingerprint != state.get("last"):
             model = _record_model(payload, record)
             cost = _response_cost(model, _dict(usage))
@@ -385,9 +396,12 @@ def _write_state(path: Path, content: dict[str, object]) -> None:
 
 
 def _spawn_refresh() -> None:
-    """在后台拉起一次额度的刷新，不等待它。"""
+    """在后台拉起一次额度的刷新，不等待它。
+
+    `-P` 使会话的当前目录不进入 `sys.path`，理由同 `launch.statusline_command`。
+    """
     subprocess.Popen(
-        [sys.executable, "-m", "claudex.cli", "quota", "--refresh"],
+        [sys.executable, "-P", "-m", "claudex.cli", "quota", "--refresh"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
