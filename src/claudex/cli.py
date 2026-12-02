@@ -673,7 +673,7 @@ COMMANDS: dict[str, Command] = {
     "key": Command(_key, "key set <来源名>：从标准输入读入通用来源的 key"),
     "login": Command(_login, "login <来源名>：订阅来源的登录"),
     "gateway": Command(
-        _gateway, "gateway start|stop|restart|status|install：管理与安装网关"
+        _gateway, "gateway start|stop|restart|status|install [版本]：管理与安装网关"
     ),
     "completion": Command(_completion, "completion bash：输出 bash 的补全脚本"),
     "version": Command(_version, "显示版本"),

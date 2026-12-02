@@ -613,7 +613,11 @@ def test_profile_value_starting_with_dash(
 
 
 def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> None:
-    """README 第 9 节写了参数的命令，help 里那一行以同样的用法起头。"""
+    """README 第 9 节写了参数的命令，help 里那一行以同样的用法起头。
+
+    逐行核对的只是第一格恰好一个代码片段的行；`gateway` 一行的第一格有几个片段，
+    另以一条断言核对；`version` 与 `help` 两行不带参数，不核对。
+    """
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(
         encoding="utf-8"
     )
@@ -633,6 +637,9 @@ def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> Non
         assert line.split(None, 1)[1].startswith(f"{name} {args}："), (name, line)
         checked += 1
     assert checked >= 7
+    assert "`status`、`install [版本]`" in section
+    gateway = next(item for item in lines if item.startswith("  gateway "))
+    assert "status|install [版本]：" in gateway, gateway
 
 
 def test_models_json(

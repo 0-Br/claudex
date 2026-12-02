@@ -247,8 +247,8 @@ def _model_settings(config: Config, model: Model) -> dict[str, object]:
 def _picker(config: Config, selection: Selection, found: Lineup) -> dict[str, object]:
     """`/model` 的各行（设计 1.5）。
 
-    次序：主模型；四个级别的默认；所选 profile 的其余成员，按 fable、opus、sonnet、
-    haiku、无级别分组；其余模型按来源。只列清单里的模型。
+    次序：主模型；四个级别这一次所用的模型；所选 profile 的其余成员，按 fable、
+    opus、sonnet、haiku、无级别分组；其余模型按来源。只列清单里的模型。
     """
     profile = config.profiles[selection.profile]
     members = [m.ref for m in found.models if is_member(config, profile, m.ref)]

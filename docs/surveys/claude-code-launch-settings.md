@@ -188,7 +188,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - `.claude.json` 经链接被 Claude Code 第一次改写：链接保留，链接所指的文件被写入，键由 1 个变成 10 个，文件的 inode 变了，即写入是对链接所指的真实路径做改名替换（实测，2026-12-01，2.1.332；来源 15）。
 - 主配置目录里还没有的条目（实验里是 `plugins/`、`sessions/`、`telemetry/`），Claude Code 在视图目录里建成真实的目录，不建在主配置目录里（实测，2026-12-01，2.1.332；来源 15）。
 - 非交互的会话从一个新目录启动时，没有在 `.claude.json` 里写项目条目（实测，2026-12-01，2.1.332；来源 15）。
-- 视图会话对 `.claude.json` 的改动：先以普通方式运行一次，文件里有 `firstStartTime`、`firstStartVersion`、`hasCompletedOnboarding`、`hasResetAutoModeOptInForDefaultOffer`、`machineID`、`migrationVersion`、`opusProMigrationComplete`、`pluginUsage`、`seenNotifications`、`userID` 十个顶层键；随后两次视图会话（模型是网关的 id）没有新增任何键，文件里检索不到网关的模型 id 与档位名，没有 `projects` 一项；另一次逐键比较取值，第二次普通会话与随后的视图会话都没有改动任何已有键的取值（实测，2026-12-01，2.1.332；来源 15）。
+- 视图会话对 `.claude.json` 的改动：先以普通方式运行一次，文件里有 `firstStartTime`、`firstStartVersion`、`hasCompletedOnboarding`、`hasResetAutoModeOptInForDefaultOffer`、`machineID`、`migrationVersion`、`opusProMigrationComplete`、`pluginUsage`、`seenNotifications`、`userID` 十个顶层键；随后两次视图会话（模型是网关的 id）没有新增任何键，文件里检索不到网关的模型 id 与档位名（“档位名”指级别的别名还是推理档位，未核实：原始记录没有保存），没有 `projects` 一项；另一次逐键比较取值，第二次普通会话与随后的视图会话都没有改动任何已有键的取值（实测，2026-12-01，2.1.332；来源 15）。
 
 ### 7.4 插件目录
 
