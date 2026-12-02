@@ -1,0 +1,580 @@
+"""`claudex.cli`：命令分发、启动选项与主线的命令（设计 §8）。
+
+分发与启动选项在进程之内测，`launch.launch` 换成记录参数的替身（真实的启动在
+`test_launch.py` 里以子进程测）；命令直接调用 `cli.main`。
+"""
+
+import json
+import stat
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import pytest
+from conftest import CLIENT_KEY, FakeClaude, FakeGateway, Roots, free_port
+from fake_gateway import definition
+from fake_services import FakeServices
+
+from claudex import __version__, cli, launch, paths
+from claudex.config import Config, Tier, load_config
+from claudex.gateway import process
+
+type WriteConfig = Callable[[str], Path]
+type WriteKeys = Callable[..., dict[str, str]]
+
+CONFIG = """
+[gateway]
+port = {port}
+
+[sources.sub]
+type = "codex"
+
+[sources.oa]
+type = "openai"
+base_url = "{base_url}"
+models = ["model-h"]
+
+[tiers]
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "sub/model-a"
+haiku = "oa/model-h"
+"""
+
+
+def _write(
+    write_config: WriteConfig, *, base_url: str = "https://example.invalid/v1"
+) -> Path:
+    return write_config(CONFIG.format(port=free_port(), base_url=base_url))
+
+
+class LaunchCall:
+    """记下 `launch.launch` 收到的参数，代替 exec。
+
+    真实的 `launch.launch` 不返回；替身返回之后 `cli.main` 的返回值没有意义，用例只看
+    记下的参数。
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[launch.Selection, bool, list[str]]] = []
+
+    def __call__(
+        self,
+        config: Config,
+        selection: launch.Selection,
+        *,
+        fast: bool,
+        claude_args: list[str],
+    ) -> int:
+        del config
+        self.calls.append((selection, fast, list(claude_args)))
+        return 0
+
+
+@pytest.fixture
+def launched(monkeypatch: pytest.MonkeyPatch) -> LaunchCall:
+    recorder = LaunchCall()
+    monkeypatch.setattr(launch, "launch", recorder)
+    return recorder
+
+
+def _state_untouched(roots: Roots) -> None:
+    assert not roots.state.exists()
+
+
+# --------------------------------------------------------------------------
+# 分发
+
+
+@pytest.mark.parametrize("word", ["nosuchcommand", "--resume", "modles", "-x"])
+def test_unknown_first_word(
+    word: str,
+    roots: Roots,
+    launched: LaunchCall,
+    fake_claude: FakeClaude,
+    write_config: WriteConfig,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    assert cli.main([word]) == 2
+    err = capsys.readouterr().err
+    assert word in err
+    assert "claudex -- --resume" in err
+    _state_untouched(roots)
+    assert launched.calls == []
+    assert fake_claude.runs() == []
+
+
+def test_unknown_word_lists_close_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["modles"]) == 2
+    assert "models" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--fast", "--resume"],
+        ["--model", "opus", "-c"],
+        ["--model"],
+        ["--model", "--"],
+        ["--fast", "--fast"],
+        ["--all", "sub/model-a", "--opus", "sub/model-b"],
+        ["--all", "sub/model-a", "--model", "opus"],
+    ],
+)
+def test_bad_launch_options(
+    args: list[str],
+    roots: Roots,
+    launched: LaunchCall,
+    write_config: WriteConfig,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    assert cli.main(args) == 2
+    assert capsys.readouterr().err
+    _state_untouched(roots)
+    assert launched.calls == []
+
+
+def test_no_arguments_launches(launched: LaunchCall, write_config: WriteConfig) -> None:
+    _write(write_config)
+    cli.main([])
+    selection, fast, rest = launched.calls[0]
+    assert (selection.main, fast, rest) == ("fable", False, [])
+
+
+def test_arguments_after_double_dash_pass_through(
+    launched: LaunchCall, write_config: WriteConfig
+) -> None:
+    _write(write_config)
+    cli.main(["--", "--resume", "--model", "x", "--", "y"])
+    assert launched.calls[0][2] == ["--resume", "--model", "x", "--", "y"]
+
+
+@pytest.mark.parametrize(
+    ("args", "main", "tiers"),
+    [
+        (["--model", "opus"], "opus", {}),
+        (["--model", "oa/model-h"], "oa/model-h", {}),
+        (["--fable", "oa/model-h"], "fable", {"fable": "oa/model-h"}),
+        (["--opus", "oa/model-h"], "fable", {"opus": "oa/model-h"}),
+        (["--sonnet", "oa/model-h"], "fable", {"sonnet": "oa/model-h"}),
+        (["--haiku", "sub/model-b"], "fable", {"haiku": "sub/model-b"}),
+        (
+            ["--all", "oa/model-h"],
+            "oa/model-h",
+            dict.fromkeys(("fable", "opus", "sonnet", "haiku"), "oa/model-h"),
+        ),
+    ],
+)
+def test_each_launch_option(
+    args: list[str],
+    main: str,
+    tiers: dict[str, str],
+    launched: LaunchCall,
+    write_config: WriteConfig,
+) -> None:
+    _write(write_config)
+    cli.main([*args, "--", "x"])
+    selection, fast, rest = launched.calls[0]
+    assert selection.main == main
+    for tier, ref in tiers.items():
+        assert selection.tiers[cast("Tier", tier)] == ref
+    assert (fast, rest) == (False, ["x"])
+
+
+def test_fast_option(launched: LaunchCall, write_config: WriteConfig) -> None:
+    _write(write_config)
+    cli.main(["--fast"])
+    assert launched.calls[0][1] is True
+
+
+def test_option_ref_to_unknown_source(
+    launched: LaunchCall,
+    write_config: WriteConfig,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    assert cli.main(["--opus", "nosuch/model-x"]) == 2
+    assert "nosuch" in capsys.readouterr().err
+    assert launched.calls == []
+    _state_untouched(roots)
+
+
+def test_launch_without_config(
+    capsys: pytest.CaptureFixture[str], roots: Roots
+) -> None:
+    assert cli.main([]) == 1
+    assert "claudex init" in capsys.readouterr().err
+    _state_untouched(roots)
+
+
+@pytest.mark.parametrize("args", [["--version"], ["-V"], ["version"]])
+def test_version_without_config(
+    args: list[str], capsys: pytest.CaptureFixture[str], roots: Roots
+) -> None:
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out == f"claudex {__version__}\n"
+    assert not roots.config.exists()
+
+
+@pytest.mark.parametrize("args", [["--help"], ["-h"], ["help"]])
+def test_help(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    for name in cli.COMMANDS:
+        assert name in out
+    for option in cli.LAUNCH_OPTIONS:
+        assert option in out
+
+
+def test_tables() -> None:
+    assert set(cli.COMMANDS) == {
+        "init",
+        "models",
+        "key",
+        "login",
+        "gateway",
+        "completion",
+        "version",
+        "help",
+    }
+    assert cli.LAUNCH_OPTIONS == (
+        "--model",
+        "--fable",
+        "--opus",
+        "--sonnet",
+        "--haiku",
+        "--all",
+        "--fast",
+    )
+
+
+def test_entry_point_module(roots: Roots) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "claudex.cli", "nosuchcommand"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    _state_untouched(roots)
+
+
+# --------------------------------------------------------------------------
+# init
+
+
+def test_init_creates_dirs_keys_and_config(
+    roots: Roots, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["init"]) == 0
+    for directory in (roots.config, roots.data, roots.data / "auth"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    for name in ("client.key", "management.key"):
+        assert stat.S_IMODE((roots.config / name).stat().st_mode) == 0o600
+    assert (roots.config / "claudex.toml").is_file()
+    out = capsys.readouterr().out
+    assert "claudex.toml" in out
+    client = (roots.config / "client.key").read_text(encoding="utf-8").strip()
+    assert client not in out
+
+
+def test_init_keeps_existing_files(
+    roots: Roots, write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write(write_config)
+    before = path.read_text(encoding="utf-8")
+    assert cli.main(["init"]) == 0
+    key_before = (roots.config / "client.key").read_bytes()
+    capsys.readouterr()
+    assert cli.main(["init"]) == 0
+    assert path.read_text(encoding="utf-8") == before
+    assert (roots.config / "client.key").read_bytes() == key_before
+    assert "没有改动" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# key set
+
+
+def test_key_set(
+    write_config: WriteConfig,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    secret = "sk-test-typed-placeholder"
+    monkeypatch.setattr("sys.stdin", _Stdin(secret + "\n"))
+    assert cli.main(["key", "set", "oa"]) == 0
+    path = roots.config / "keys" / "oa.key"
+    assert path.read_text(encoding="utf-8") == secret + "\n"
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "args", [["key", "set", "sub"], ["key", "set", "nope"], ["key"]]
+)
+def test_key_set_usage_errors(
+    args: list[str],
+    write_config: WriteConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write(write_config)
+    monkeypatch.setattr("sys.stdin", _Stdin("sk-test-x\n"))
+    assert cli.main(args) == 2
+
+
+class _Stdin:
+    """标准输入的替身：给定的文本，可以指定是否是终端。"""
+
+    def __init__(self, text: str, *, tty: bool = False) -> None:
+        self._text = text
+        self._tty = tty
+
+    def read(self) -> str:
+        return self._text
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+# --------------------------------------------------------------------------
+# 网关的命令
+
+
+@pytest.fixture
+def gateway_ready(
+    write_config: WriteConfig, write_keys: WriteKeys, fake_gateway: FakeGateway
+) -> FakeGateway:
+    """配置、key 与假网关的模型定义；网关不预先拉起。"""
+    _write(write_config)
+    write_keys("oa")
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [
+                    definition(
+                        "model-a", context_length=400000, levels=["low", "high"]
+                    ),
+                    definition("model-b", thinking=None),
+                ]
+            }
+        }
+    )
+    return fake_gateway
+
+
+def _start_pids(fake_gateway: FakeGateway) -> list[int]:
+    return [
+        int(str(e["pid"])) for e in fake_gateway.requests() if e.get("event") == "start"
+    ]
+
+
+def test_gateway_start_status_stop(
+    gateway_ready: FakeGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sys.stdin", _Stdin(""))
+    assert cli.main(["gateway", "start"]) == 0
+    assert "已拉起" in capsys.readouterr().out
+    assert cli.main(["gateway", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "运行中" in out
+    assert gateway_ready.version in out
+    assert "通过" in out
+    assert cli.main(["gateway", "stop"]) == 0
+    assert "已停止" in capsys.readouterr().out
+    assert cli.main(["gateway", "status"]) == 0
+    assert "没有运行" in capsys.readouterr().out
+
+
+def test_gateway_restart_with_yes(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    assert cli.main(["gateway", "restart", "--yes"]) == 0
+    assert "已拉起" in capsys.readouterr().out
+    assert len(_start_pids(gateway_ready)) == 2
+
+
+def test_gateway_stop_asks_on_terminal(
+    gateway_ready: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    monkeypatch.setattr("sys.stdin", _Stdin("", tty=True))
+    answers = iter(["n"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
+    assert cli.main(["gateway", "stop"]) == 1
+    assert "已取消" in capsys.readouterr().err
+    assert process.status(_load()).running is True
+    assert cli.main(["gateway", "stop", "--yes"]) == 0
+    assert process.status(_load()).running is False
+
+
+def _load() -> Config:
+    return load_config(paths.config_file())
+
+
+def test_gateway_unknown_action() -> None:
+    assert cli.main(["gateway", "reload"]) == 2
+
+
+# --------------------------------------------------------------------------
+# models
+
+
+def test_models_with_running_gateway(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models"]) == 0
+    out = capsys.readouterr().out
+    assert "来源 sub（codex，数据：在线）" in out
+    assert "  sub/model-a" in out
+    assert "档位 low high" in out
+    assert "medium→low" in out
+    assert "档位 未核实" in out
+    assert "fable 档" in out
+    assert CLIENT_KEY not in out
+
+
+def test_models_json(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models", "sub", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    refs = [m["ref"] for m in payload["models"]]
+    assert refs == ["sub/model-a", "sub/model-b"]
+    first = payload["models"][0]
+    assert first["rewrites"] == {"medium": "low", "xhigh": "high", "max": "high"}
+    assert first["tiers"] == ["fable", "sonnet"]
+    assert payload["models"][1]["efforts"] is None
+
+
+def test_models_without_gateway(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["models"]) == 0
+    captured = capsys.readouterr()
+    assert "网关没有运行" in captured.err
+    assert "数据：没有数据" in captured.out
+    assert _start_pids(gateway_ready) == []
+
+
+def test_models_upstream(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_services: FakeServices,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config, base_url=f"{fake_services.openrouter.url}/v1")
+    keys = write_keys("oa")
+    fake_services.openrouter.reply(
+        "GET", "/v1/models", {"data": [{"id": "model-h"}, {"id": "model-k"}]}
+    )
+    assert cli.main(["models", "oa", "--upstream"]) == 0
+    assert capsys.readouterr().out == "model-h\nmodel-k\n"
+    request = fake_services.openrouter.requests[0]
+    assert request.headers["authorization"] == f"Bearer {keys['oa']}"
+
+
+def test_models_upstream_needs_generic_source(
+    write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(write_config)
+    assert cli.main(["models", "sub", "--upstream"]) == 2
+    assert cli.main(["models", "--upstream"]) == 2
+    assert cli.main(["models", "nope"]) == 2
+    capsys.readouterr()
+
+
+# --------------------------------------------------------------------------
+# login
+
+
+def test_login_runs_gateway_login(
+    gateway_ready: FakeGateway, roots: Roots, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (roots.data / "auth").mkdir(mode=0o700, parents=True)
+    assert cli.main(["login", "sub"]) == 0
+    assert (roots.data / "auth" / "codex-fake.json").is_file()
+    start = next(e for e in gateway_ready.requests() if e.get("event") == "start")
+    argv = start["argv"]
+    assert isinstance(argv, list)
+    assert argv[:2] == ["-config", str(paths.gateway_config_file())]
+    assert "-codex-device-login" in argv
+    capsys.readouterr()
+
+
+def test_login_usage_errors(gateway_ready: FakeGateway, roots: Roots) -> None:
+    (roots.data / "auth").mkdir(mode=0o700, parents=True)
+    assert cli.main(["login", "oa"]) == 2
+    assert cli.main(["login"]) == 2
+    assert cli.main(["login", "nope"]) == 2
+    del gateway_ready
+
+
+def test_login_without_data_dir(gateway_ready: FakeGateway) -> None:
+    assert cli.main(["login", "sub"]) == 1
+    del gateway_ready
+
+
+# --------------------------------------------------------------------------
+# completion
+
+
+def test_completion_bash(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["completion", "bash"]) == 0
+    assert "complete -F _claudex claudex" in capsys.readouterr().out
+    assert cli.main(["completion", "zsh"]) == 2
+
+
+def _complete(script: Path, tmp_path: Path, words: list[str], cword: int) -> list[str]:
+    driver = tmp_path / "driver.sh"
+    quoted = " ".join(f"'{w}'" for w in words)
+    driver.write_text(
+        "claudex() { printf 'header\\n  sub/model-a  Model A\\n  oa/model-h  H\\n'; }\n"
+        f"source {script}\n"
+        f"COMP_WORDS=({quoted})\nCOMP_CWORD={cword}\n_claudex\n"
+        'printf "%s\\n" "${COMPREPLY[@]}"\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(driver)], capture_output=True, text=True, timeout=30, check=True
+    )
+    return result.stdout.split()
+
+
+def test_completion_behaviour(
+    tmp_path: Path, write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(write_config)
+    assert cli.main(["completion", "bash"]) == 0
+    script = tmp_path / "completion.bash"
+    script.write_text(capsys.readouterr().out, encoding="utf-8")
+    assert "gateway" in _complete(script, tmp_path, ["claudex", "g"], 1)
+    assert _complete(script, tmp_path, ["claudex", "--opus", ""], 2) == [
+        "sub/model-a",
+        "oa/model-h",
+    ]
+    assert "opus" in _complete(script, tmp_path, ["claudex", "--model", ""], 2)
+    assert _complete(script, tmp_path, ["claudex", "key", "set", ""], 3) == [
+        "sub",
+        "oa",
+    ]
+    assert _complete(script, tmp_path, ["claudex", "login", "s"], 2) == ["sub"]
+    assert _complete(script, tmp_path, ["claudex", "--", "--re"], 2) == []

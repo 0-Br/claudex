@@ -1,0 +1,106 @@
+# shellcheck shell=bash
+# claudex 的 bash 补全：补命令名、启动选项、档位选项之后的模型引用，以及
+# key set 与 login 之后的来源名。
+#
+# 用法：在 ~/.bashrc 里写 eval "$(claudex completion bash)"。
+#
+# 来源名从 claudex.toml 的 [sources.<名>] 表头读出；模型引用取自 claudex models 的
+# 输出（每个模型一行，以两个空格加模型引用起头）。含冒号的模型引用受 bash 的
+# COMP_WORDBREAKS 影响，补全到冒号为止。
+
+_claudex_config_file() {
+  local base=${CLAUDEX_CONFIG_DIR:-}
+  if [[ -z $base ]]; then
+    if [[ ${XDG_CONFIG_HOME:-} == /* ]]; then
+      base=$XDG_CONFIG_HOME/claudex
+    else
+      base=$HOME/.config/claudex
+    fi
+  fi
+  printf '%s\n' "$base/claudex.toml"
+}
+
+# 配置里的来源名，一行一个
+_claudex_sources() {
+  local file
+  file=$(_claudex_config_file)
+  [[ -r $file ]] || return 0
+  sed -n 's/^\[sources\.\([a-z0-9-]*\)\].*/\1/p' "$file"
+}
+
+# 清单里的模型引用，一行一个
+_claudex_refs() {
+  claudex models 2>/dev/null | sed -n 's/^  \([a-z0-9-]*\/[^ ]*\).*/\1/p'
+}
+
+# 以候选词填写 COMPREPLY
+_claudex_reply() {
+  mapfile -t COMPREPLY < <(compgen -W "$1" -- "$2")
+}
+
+_claudex() {
+  local cur=${COMP_WORDS[COMP_CWORD]}
+  local prev=""
+  if ((COMP_CWORD > 0)); then
+    prev=${COMP_WORDS[COMP_CWORD - 1]}
+  fi
+  local commands="init models key login gateway completion version help"
+  local options="--model --fable --opus --sonnet --haiku --all --fast"
+  local tiers="fable opus sonnet haiku"
+  local index
+  for ((index = 1; index < COMP_CWORD; index++)); do
+    if [[ ${COMP_WORDS[index]} == -- ]]; then
+      COMPREPLY=()
+      return 0
+    fi
+  done
+  case $prev in
+    --model)
+      _claudex_reply "$tiers $(_claudex_refs)" "$cur"
+      return 0
+      ;;
+    --fable | --opus | --sonnet | --haiku | --all)
+      _claudex_reply "$(_claudex_refs)" "$cur"
+      return 0
+      ;;
+  esac
+  if ((COMP_CWORD == 1)); then
+    _claudex_reply "$commands $options -- --help --version" "$cur"
+    return 0
+  fi
+  case ${COMP_WORDS[1]} in
+    key)
+      if ((COMP_CWORD == 2)); then
+        _claudex_reply "set" "$cur"
+      elif ((COMP_CWORD == 3)); then
+        _claudex_reply "$(_claudex_sources)" "$cur"
+      fi
+      ;;
+    login)
+      if ((COMP_CWORD == 2)); then
+        _claudex_reply "$(_claudex_sources)" "$cur"
+      fi
+      ;;
+    gateway)
+      if ((COMP_CWORD == 2)); then
+        _claudex_reply "start stop restart status" "$cur"
+      elif [[ ${COMP_WORDS[2]} == stop || ${COMP_WORDS[2]} == restart ]]; then
+        _claudex_reply "--yes" "$cur"
+      fi
+      ;;
+    completion)
+      if ((COMP_CWORD == 2)); then
+        _claudex_reply "bash" "$cur"
+      fi
+      ;;
+    models)
+      _claudex_reply "$(_claudex_sources) --upstream --refresh --json" "$cur"
+      ;;
+    -*)
+      _claudex_reply "$options --" "$cur"
+      ;;
+  esac
+  return 0
+}
+
+complete -F _claudex claudex

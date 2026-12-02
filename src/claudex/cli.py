@@ -1,0 +1,485 @@
+"""命令分发与各命令的入口（设计 §8）。
+
+claudex 只在完全认得输入时才启动会话：第一个参数是命令名时执行命令，是启动选项或者
+`--` 时进入启动，没有参数时进入启动，其余情形以退出码 2 报错。进入启动之后，`--`
+之前只接受启动选项，`--` 之后的参数原样交给 `claude`。命令表 `COMMANDS` 是分发、
+帮助与补全共用的名字来源。
+"""
+
+import difflib
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import cast
+
+from claudex import __version__, effort, keys, launch, lineup, paths
+from claudex.config import (
+    GENERIC_TYPES,
+    SUBSCRIPTION_TYPES,
+    TIERS,
+    Config,
+    Source,
+    Tier,
+    load_config,
+)
+from claudex.gateway import process, render
+from claudex.gateway.client import GatewayClient
+from claudex.output import (
+    ClaudexError,
+    ConfigError,
+    GatewayError,
+    KeyFileError,
+    UsageError,
+    emit,
+    note,
+    report,
+)
+
+PRIVATE_DIR_MODE = 0o700
+LOGIN_TIMEOUT = 600.0
+UPSTREAM_TIMEOUT = 15.0
+ANTHROPIC_VERSION = "2023-06-01"
+LOGIN_FLAGS: dict[str, list[str]] = {
+    "codex": ["-codex-device-login"],
+    "antigravity": ["-antigravity-login", "-no-browser"],
+}
+# 启动选项：除 --fast 之外都带一个取值
+LAUNCH_OPTIONS: tuple[str, ...] = (
+    "--model",
+    "--fable",
+    "--opus",
+    "--sonnet",
+    "--haiku",
+    "--all",
+    "--fast",
+)
+HELP_ALIASES = ("--help", "-h")
+VERSION_ALIASES = ("--version", "-V")
+LAUNCH_HINT = "要交给 claude 的参数写在 -- 之后，例如 claudex -- --resume"
+
+
+@dataclass(frozen=True)
+class Command:
+    """一个命令：处理函数（参数是命令名之后的参数，返回退出码）与一句说明。"""
+
+    handler: Callable[[list[str]], int]
+    summary: str
+
+
+# -----------------------------------------------------------------------------
+# 参数的小工具
+
+
+def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[str]]:
+    """把参数分成位置参数与开关；出现不认识的开关时是用法错误。"""
+    positional: list[str] = []
+    flags: set[str] = set()
+    for arg in args:
+        if arg.startswith("-"):
+            if arg not in allowed:
+                raise UsageError(
+                    f"不认识的选项 {arg}", f"这个命令接受的选项是 {' '.join(allowed)}"
+                )
+            flags.add(arg)
+        else:
+            positional.append(arg)
+    return positional, flags
+
+
+def _config() -> Config:
+    return load_config(paths.config_file())
+
+
+def _private_dir(path: Path) -> list[Path]:
+    """以 0700 建立目录（含缺失的上级），返回新建的目录。"""
+    created: list[Path] = []
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=PRIVATE_DIR_MODE)
+        directory.chmod(PRIVATE_DIR_MODE)
+        created.append(directory)
+    return created
+
+
+def _source(config: Config, name: str) -> Source:
+    if name not in config.sources:
+        known = "、".join(config.sources) or "（没有）"
+        raise UsageError(f"配置里没有来源 {name!r}", f"已有的来源是 {known}")
+    return config.sources[name]
+
+
+# -----------------------------------------------------------------------------
+# 启动
+
+
+def _launch(args: list[str]) -> int:
+    """解析启动选项，读取配置，进入启动。"""
+    model: str | None = None
+    all_ref: str | None = None
+    fast = False
+    overrides: dict[Tier, str] = {}
+    seen: set[str] = set()
+    rest: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            rest = args[index + 1 :]
+            break
+        if arg not in LAUNCH_OPTIONS:
+            raise UsageError(f"不认识的启动选项 {arg}", LAUNCH_HINT)
+        if arg in seen:
+            raise UsageError(f"启动选项 {arg} 写了不止一次")
+        seen.add(arg)
+        if arg == "--fast":
+            fast = True
+            index += 1
+            continue
+        if index + 1 >= len(args) or args[index + 1] == "--":
+            raise UsageError(f"启动选项 {arg} 缺少取值")
+        value = args[index + 1]
+        if arg == "--model":
+            model = value
+        elif arg == "--all":
+            all_ref = value
+        else:
+            overrides[cast("Tier", arg.removeprefix("--"))] = value
+        index += 2
+    if all_ref is not None and (model is not None or overrides):
+        raise UsageError(
+            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用"
+        )
+    config = _config()
+    selection = launch.resolve_selection(
+        config, model=model, overrides=overrides, all_ref=all_ref
+    )
+    launch.launch(config, selection, fast=fast, claude_args=rest)
+
+
+# -----------------------------------------------------------------------------
+# 命令
+
+
+def _init(args: list[str]) -> int:
+    _flags(args, ())
+    created: list[Path] = []
+    for directory in (paths.config_dir(), paths.data_dir(), paths.auth_dir()):
+        created.extend(_private_dir(directory))
+    created.extend(keys.generate_local_keys())
+    config_file = paths.config_file()
+    if not config_file.exists():
+        template = resources.files("claudex") / "templates" / "claudex.toml"
+        config_file.write_text(template.read_text(encoding="utf-8"), encoding="utf-8")
+        created.append(config_file)
+    for path in created:
+        emit(f"已建立 {path}")
+    if not created:
+        emit("都已存在，没有改动")
+    return 0
+
+
+def _efforts_text(efforts: tuple[str, ...] | None) -> str:
+    if efforts is None:
+        return "档位 未核实"
+    if not efforts:
+        return "档位 不支持"
+    return "档位 " + " ".join(efforts)
+
+
+def _models(args: list[str]) -> int:
+    positional, flags = _flags(args, ("--upstream", "--refresh", "--json"))
+    if len(positional) > 1:
+        raise UsageError("models 至多接受一个来源名")
+    config = _config()
+    source_name = positional[0] if positional else None
+    if source_name is not None:
+        _source(config, source_name)
+    if "--upstream" in flags:
+        if source_name is None:
+            raise UsageError(
+                "--upstream 需要一个来源名", "写成 claudex models <来源名> --upstream"
+            )
+        return _upstream_models(config, source_name, as_json="--json" in flags)
+    status = process.status(config)
+    client = None
+    if status.healthy:
+        client = GatewayClient(
+            config.port, keys.read_client_key(), keys.read_management_key()
+        )
+    found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
+    tier_of: dict[str, list[str]] = {}
+    for tier in TIERS:
+        tier_of.setdefault(config.tiers.refs[tier], []).append(tier)
+    models = [m for m in found.models if source_name in (None, m.source)]
+    if "--json" in flags:
+        payload = {
+            "gateway": "running" if status.healthy else "not_running",
+            "origins": dict(found.origins),
+            "missing": list(found.missing),
+            "models": [
+                {
+                    "ref": m.ref,
+                    "gateway_id": m.gateway_id,
+                    "name": m.name,
+                    "context": m.context,
+                    "efforts": None if m.efforts is None else list(m.efforts),
+                    "rewrites": dict(effort.rewrites(m.efforts)) if m.efforts else {},
+                    "tiers": tier_of.get(m.ref, []),
+                }
+                for m in models
+            ],
+        }
+        emit(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if not status.healthy:
+        note("claudex：网关没有运行，清单只取自缓存，没有与网关核对")
+    layer = {"live": "在线", "cache": "缓存", "none": "没有数据"}
+    for source in config.sources.values():
+        if source_name not in (None, source.name):
+            continue
+        origin = layer[found.origins[source.name]]
+        emit(f"来源 {source.name}（{source.type}，数据：{origin}）")
+        for m in (m for m in models if m.source == source.name):
+            parts = [f"  {m.ref}", m.name]
+            if m.context is not None:
+                parts.append(f"上下文 {m.context}")
+            parts.append(_efforts_text(m.efforts))
+            tiers = tier_of.get(m.ref)
+            if tiers:
+                parts.append("[" + "、".join(f"{t} 档" for t in tiers) + "]")
+            emit("  ".join(parts))
+            if m.efforts:
+                mapping = effort.rewrites(m.efforts)
+                if mapping:
+                    text = " ".join(f"{a}→{b}" for a, b in mapping.items())
+                    emit(f"      换算：{text}")
+    for ref in found.missing:
+        emit(f"[!] {ref} 不在网关的清单里")
+    return 0
+
+
+def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
+    source = config.sources[name]
+    if source.type not in GENERIC_TYPES:
+        raise UsageError(f"--upstream 只用于通用来源，{name!r} 是 {source.type} 类")
+    key = keys.read_source_key(name)
+    if key is None:
+        raise KeyFileError(
+            f"来源 {name!r} 没有 key 文件", f"运行 claudex key set {name}"
+        )
+    base = (
+        render.OPENROUTER_BASE_URL if source.type == "openrouter" else source.base_url
+    )
+    url = f"{str(base).rstrip('/')}/models"
+    headers = (
+        {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
+        if source.type == "anthropic"
+        else {"Authorization": f"Bearer {key}"}
+    )
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT) as response:
+            payload: object = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise GatewayError(f"上游 {url} 返回状态码 {error.code}") from None
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise GatewayError(f"请求上游 {url} 失败：{error}") from None
+    data = (
+        cast("dict[str, object]", payload).get("data")
+        if isinstance(payload, dict)
+        else None
+    )
+    if not isinstance(data, list):
+        raise GatewayError(f"上游 {url} 的应答里没有 data 列表")
+    ids = [
+        str(cast("dict[str, object]", item).get("id"))
+        for item in cast("list[object]", data)
+        if isinstance(item, dict)
+        and isinstance(cast("dict[str, object]", item).get("id"), str)
+    ]
+    if as_json:
+        emit(json.dumps({"source": name, "models": ids}, ensure_ascii=False))
+    else:
+        for model_id in ids:
+            emit(model_id)
+    return 0
+
+
+def _key(args: list[str]) -> int:
+    positional, _flags_found = _flags(args, ())
+    if positional[:1] != ["set"] or len(positional[1:]) != 1:
+        raise UsageError("用法：claudex key set <来源名>，key 从标准输入读入")
+    config = _config()
+    name = positional[1]
+    source = _source(config, name)
+    if source.type not in GENERIC_TYPES:
+        raise UsageError(
+            f"{name!r} 是订阅来源，不用 key",
+            f"订阅来源用 claudex login {name} 登录",
+        )
+    keys.write_source_key(name, sys.stdin.read())
+    emit(f"已写入 {paths.source_key_file(name)}")
+    return 0
+
+
+def _login(args: list[str]) -> int:
+    positional, _flags_found = _flags(args, ())
+    if len(positional) != 1:
+        raise UsageError("用法：claudex login <来源名>")
+    config = _config()
+    name = positional[0]
+    source = _source(config, name)
+    if source.type not in SUBSCRIPTION_TYPES:
+        raise UsageError(
+            f"{name!r} 是通用来源，不用登录", f"通用来源用 claudex key set {name}"
+        )
+    for directory in (paths.data_dir(), paths.auth_dir()):
+        if not directory.is_dir():
+            raise ConfigError(f"数据目录 {directory} 不存在", "运行 claudex init")
+    link = paths.gateway_link()
+    if not link.exists():
+        raise GatewayError(
+            f"网关的二进制 {link} 不存在", "运行 claudex gateway install"
+        )
+    render.sync(config, lineup.static_metadata(config))
+    command = [
+        str(link),
+        "-config",
+        str(paths.gateway_config_file()),
+        *LOGIN_FLAGS[source.type],
+    ]
+    try:
+        result = subprocess.run(command, timeout=LOGIN_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        raise GatewayError(f"登录在 {LOGIN_TIMEOUT:g} 秒之内没有完成") from None
+    if result.returncode != 0:
+        raise GatewayError(f"网关的登录以退出码 {result.returncode} 结束")
+    return 0
+
+
+def _confirm(question: str, flags: set[str]) -> bool:
+    """标准输入是终端并且没有 --yes 时请使用者确认。"""
+    if "--yes" in flags or not sys.stdin.isatty():
+        return True
+    answer = input(f"{question} [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _gateway(args: list[str]) -> int:
+    if not args:
+        raise UsageError("用法：claudex gateway start|stop|restart|status")
+    action, rest = args[0], args[1:]
+    if action == "start":
+        _flags(rest, ())
+        config = _config()
+        running = process.ensure_running(config, lineup.static_metadata(config))
+        state = "已拉起" if running.started else "已在运行"
+        emit(f"网关{state}，端口 {running.port}")
+        return 0
+    if action in ("stop", "restart"):
+        _positional, flags = _flags(rest, ("--yes",))
+        config = _config()
+        if not _confirm("这会切断正在经网关工作的会话，继续吗？", flags):
+            note("claudex：已取消")
+            return 1
+        stopped = process.stop(config)
+        emit("网关已停止" if stopped else "网关没有在运行")
+        if action == "restart":
+            running = process.ensure_running(config, lineup.static_metadata(config))
+            emit(f"网关已拉起，端口 {running.port}")
+        return 0
+    if action == "status":
+        _flags(rest, ())
+        config = _config()
+        status = process.status(config)
+        emit(f"二进制：{status.binary or '没有安装'}")
+        emit(f"版本：{status.version or '未知'}")
+        pid = f"（进程 {status.pid}）" if status.pid is not None else ""
+        emit(f"进程：{'运行中' if status.running else '没有运行'}{pid}")
+        emit(f"端口：{status.port}")
+        emit(f"健康检查：{'通过' if status.healthy else '没有通过'}")
+        return 0
+    raise UsageError(
+        f"gateway 没有子命令 {action}", "子命令是 start、stop、restart、status"
+    )
+
+
+def _completion(args: list[str]) -> int:
+    if args != ["bash"]:
+        raise UsageError("用法：claudex completion bash")
+    script = resources.files("claudex") / "templates" / "completion.bash"
+    sys.stdout.write(script.read_text(encoding="utf-8"))
+    return 0
+
+
+def _version(args: list[str]) -> int:
+    _flags(args, ())
+    emit(f"claudex {__version__}")
+    return 0
+
+
+def _help(args: list[str]) -> int:
+    del args
+    emit("用法：")
+    emit("  claudex [启动选项] [-- <交给 claude 的参数>]")
+    emit("  claudex <命令> [参数]")
+    emit("")
+    emit("启动选项：")
+    emit("  --model <档位名或模型引用>   主模型取这一档或这个模型")
+    emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这一档换成所给的模型")
+    emit("  --all <模型引用>   四档与主模型都取这个模型")
+    emit("  --fast   对 Codex 来源的请求使用 Fast")
+    emit("")
+    emit("命令：")
+    for name, command in COMMANDS.items():
+        emit(f"  {name:<12}{command.summary}")
+    return 0
+
+
+COMMANDS: dict[str, Command] = {
+    "init": Command(_init, "建立配置与数据目录，生成两枚 key，写出起步的配置"),
+    "models": Command(_models, "列出各来源的模型、元数据与推理档位的换算"),
+    "key": Command(_key, "key set <来源名>：从标准输入读入通用来源的 key"),
+    "login": Command(_login, "login <来源名>：订阅来源的登录"),
+    "gateway": Command(_gateway, "gateway start|stop|restart|status：管理网关"),
+    "completion": Command(_completion, "completion bash：输出 bash 的补全脚本"),
+    "version": Command(_version, "显示版本"),
+    "help": Command(_help, "显示用法"),
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """claudex 的入口，返回退出码：0 成功，1 失败，2 用法错误。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if not args:
+            return _launch([])
+        first = args[0]
+        if first in HELP_ALIASES:
+            return _help(args[1:])
+        if first in VERSION_ALIASES:
+            return _version(args[1:])
+        if first in COMMANDS:
+            return COMMANDS[first].handler(args[1:])
+        if first == "--" or first in LAUNCH_OPTIONS:
+            return _launch(args)
+        close = difflib.get_close_matches(first, list(COMMANDS), n=3)
+        similar = f"；相近的命令：{'、'.join(close)}" if close else ""
+        raise UsageError(f"不认识的命令或选项 {first}{similar}", LAUNCH_HINT)
+    except ClaudexError as error:
+        return report(error)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

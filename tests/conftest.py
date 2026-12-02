@@ -6,21 +6,29 @@ HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.jso
 与代理变量。配置目录与数据目录不预先建立，因为它们只由 `claudex init` 建立；状态、
 缓存、网关的两个目录同样不预先建立。
 
+另一个自动生效的夹具 `fake_claude` 把 `CLAUDEX_CLAUDE_BIN` 指向假的 `claude`，使任何
+用例都不会运行真实的 `claude`。
+
 其余的夹具：`main_claude`（伪造的主配置与取快照的函数），`write_config`（写
 `claudex.toml`），`write_keys`（写本机的两枚 key 与上游的 key），`fake_gateway`（装好
-假网关），`fake_services`（进程内的假 HTTP 服务）。
+假网关，用例结束时结束它拉起过的进程），`fake_services`（进程内的假 HTTP 服务），
+`run_claudex`（以子进程运行 claudex 的入口）。
 """
 
 import hashlib
 import json
 import os
+import signal
 import socket
+import subprocess
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from fake_claude import RECORD_ENV
 from fake_gateway import DATA_NAME, LOG_NAME, install
 from fake_services import FakeServices, running_service
 
@@ -235,16 +243,95 @@ def write_keys(roots: Roots) -> Callable[..., dict[str, str]]:
     return write
 
 
+def _alive(pid: int) -> bool:
+    """进程是否还在（不在或者是僵尸都算不在）。"""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return text.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 @pytest.fixture
-def fake_gateway(roots: Roots) -> FakeGateway:
-    """在“网关的各个版本”与“网关的链接”两个目录里装好假网关。"""
+def fake_gateway(roots: Roots) -> Iterator[FakeGateway]:
+    """在“网关的各个版本”与“网关的链接”两个目录里装好假网关。
+
+    用例结束时结束这个假网关拉起过的全部进程（按它的事件记录里的进程号），因为
+    claudex 拉起的网关脱离了测试进程，不会随测试结束。
+    """
     link = install(roots.gateway_versions, roots.bin, FAKE_GATEWAY_VERSION)
-    return FakeGateway(
+    gateway = FakeGateway(
         binary=link,
         version=FAKE_GATEWAY_VERSION,
         data_file=roots.state / DATA_NAME,
         log_file=roots.state / LOG_NAME,
     )
+    yield gateway
+    for entry in gateway.requests():
+        pid = entry.get("pid")
+        if entry.get("event") == "start" and isinstance(pid, int) and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+@dataclass(frozen=True)
+class FakeClaude:
+    """假的 `claude`：可执行脚本的路径与它记下的每一次运行。"""
+
+    path: Path
+    record_file: Path
+
+    def runs(self) -> list[dict[str, object]]:
+        """每一次运行记下的参数、环境变量、当前目录与设置文件的内容。"""
+        if not self.record_file.exists():
+            return []
+        lines = self.record_file.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in lines if line]
+
+
+@pytest.fixture(autouse=True)
+def fake_claude(
+    roots: Roots, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> FakeClaude:
+    """把 `CLAUDEX_CLAUDE_BIN` 指向假的 `claude`。
+
+    使任何用例都不会运行真实的 `claude`。
+    """
+    del roots
+    directory = tmp_path / "fake-claude-bin"
+    directory.mkdir()
+    script = directory / "claude"
+    tests_dir = Path(__file__).resolve().parent
+    script.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(tests_dir)!r})\n"
+        "import fake_claude\nfake_claude.main()\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    record_file = tmp_path / "fake-claude-runs.jsonl"
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(script))
+    monkeypatch.setenv(RECORD_ENV, str(record_file))
+    return FakeClaude(script, record_file)
+
+
+@pytest.fixture
+def run_claudex() -> Callable[..., subprocess.CompletedProcess[str]]:
+    """返回一个函数：以子进程运行 `python -m claudex.cli <参数>`，环境是本用例的环境。
+
+    启动会话的路径最后 `exec` 一个程序，只能在子进程里测；`input` 是标准输入的文本。
+    """
+
+    def run(*args: str, input: str | None = None) -> subprocess.CompletedProcess[str]:  # noqa: A002  与 subprocess.run 的参数同名
+        return subprocess.run(
+            [sys.executable, "-m", "claudex.cli", *args],
+            input=input,
+            stdin=None if input is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    return run
 
 
 @pytest.fixture

@@ -1,0 +1,904 @@
+"""`claudex.launch`：启动设置与记录文件、四档的选择、启动的次序与校验。
+
+生成设置的部分在进程之内测（用例名含 settings）；启动以子进程运行 claudex 的入口，
+网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
+"""
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import (
+    CLIENT_KEY,
+    MANAGEMENT_KEY,
+    FakeClaude,
+    FakeGateway,
+    MainClaude,
+    Roots,
+    free_port,
+)
+from fake_gateway import definition
+
+from claudex import config, launch, paths, view
+from claudex.config import Config, Tier
+from claudex.effort import EffortLevel
+from claudex.lineup import Lineup, Model, Price
+from claudex.output import LaunchError, UsageError
+
+type WriteConfig = Callable[[str], Path]
+type WriteKeys = Callable[..., dict[str, str]]
+type RunClaudex = Callable[..., subprocess.CompletedProcess[str]]
+
+SETTINGS_CONFIG = """
+compact_factor = 0.95
+
+[gateway]
+port = 18600
+
+[sources.sub]
+type = "codex"
+
+[sources.or]
+type = "openrouter"
+models = ["vendor/model-c"]
+
+[sources.plan]
+type = "anthropic"
+base_url = "https://example.invalid/anthropic"
+models = ["model-e"]
+
+[sources.oa]
+type = "openai"
+base_url = "https://example.invalid/v1"
+models = ["model-h", "model-big"]
+
+[tiers]
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "or/vendor/model-c"
+haiku = "plan/model-e"
+"""
+
+
+def _model(
+    ref: str,
+    source_type: str,
+    gateway_id: str,
+    name: str,
+    *,
+    context: int | None = None,
+    efforts: tuple[EffortLevel, ...] | None = None,
+    price: Price | None = None,
+    behaves_as: str | None = None,
+) -> Model:
+    source, upstream = config.parse_ref(ref)
+    return Model(
+        ref=ref,
+        source=source,
+        source_type=source_type,
+        upstream_id=upstream,
+        gateway_id=gateway_id,
+        name=name,
+        context=context,
+        efforts=efforts,
+        price=price,
+        input=None,
+        behaves_as=behaves_as,
+    )
+
+
+LINEUP = Lineup(
+    models=(
+        _model(
+            "sub/model-a",
+            "codex",
+            "model-a",
+            "Model A",
+            context=400000,
+            efforts=("low", "medium", "high", "xhigh"),
+        ),
+        _model("sub/model-b", "codex", "model-b", "Model B", context=120000),
+        _model(
+            "or/vendor/model-c",
+            "openrouter",
+            "or/vendor-model-c",
+            "Vendor C",
+            context=200000,
+            efforts=("low", "high"),
+            price=Price(0.000001, 0.000004, 0.0000001, None),
+        ),
+        _model("plan/model-e", "anthropic", "plan/model-e", "Model E", efforts=()),
+        _model(
+            "oa/model-h",
+            "openai",
+            "oa/model-h",
+            "Model H",
+            context=90000,
+            behaves_as="claude-model-alpha",
+        ),
+        _model("oa/model-big", "openai", "oa/model-big", "Model Big", context=2000000),
+    ),
+    origins={"sub": "live", "or": "live", "plan": "none", "oa": "none"},
+    missing=(),
+)
+
+
+@pytest.fixture
+def cfg(write_config: WriteConfig) -> Config:
+    return config.load_config(write_config(SETTINGS_CONFIG))
+
+
+def _selection(
+    cfg: Config,
+    *,
+    model: str | None = None,
+    overrides: Mapping[Tier, str] | None = None,
+    all_ref: str | None = None,
+) -> launch.Selection:
+    return launch.resolve_selection(
+        cfg, model=model, overrides=overrides or {}, all_ref=all_ref
+    )
+
+
+def _settings(
+    cfg: Config, *, fast: bool = False, model: str | None = None
+) -> dict[str, object]:
+    return launch.build_settings(
+        cfg, _selection(cfg, model=model), LINEUP, fast=fast, renderer=None
+    )
+
+
+def _env(settings: dict[str, object]) -> dict[str, str]:
+    env = settings["env"]
+    assert isinstance(env, dict)
+    return env
+
+
+# --------------------------------------------------------------------------
+# 四档的选择
+
+
+def test_selection_defaults(cfg: Config) -> None:
+    selection = _selection(cfg)
+    assert selection.main == "fable"
+    assert selection.tiers == cfg.tiers.refs
+
+
+def test_selection_model_tier_and_ref(cfg: Config) -> None:
+    assert _selection(cfg, model="opus").main == "opus"
+    chosen = _selection(cfg, model="oa/model-h")
+    assert chosen.main == "oa/model-h"
+    assert chosen.tiers == cfg.tiers.refs
+
+
+def test_selection_overrides_and_all(cfg: Config) -> None:
+    chosen = _selection(cfg, overrides={"opus": "oa/model-h"})
+    assert chosen.tiers["opus"] == "oa/model-h"
+    assert chosen.tiers["fable"] == "sub/model-a"
+    everything = _selection(cfg, all_ref="oa/model-h")
+    assert everything.main == "oa/model-h"
+    assert set(everything.tiers.values()) == {"oa/model-h"}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"model": "nosuch/model-x"},
+        {"overrides": {"opus": "nosuch/model-x"}},
+        {"all_ref": "nosuch/model-x"},
+        {"model": "not-a-ref"},
+        {"all_ref": "oa/model-h", "model": "opus"},
+    ],
+)
+def test_selection_usage_errors(cfg: Config, kwargs: dict[str, Any]) -> None:
+    with pytest.raises(UsageError):
+        _selection(cfg, **kwargs)
+
+
+# --------------------------------------------------------------------------
+# 启动设置（照设计 §6.3 的表逐键）
+
+
+def test_settings_base_url(cfg: Config) -> None:
+    assert _env(_settings(cfg))["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18600"
+
+
+def test_settings_tier_variables(cfg: Config) -> None:
+    env = _env(_settings(cfg))
+    assert env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "model-a"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "model-b"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "or/vendor-model-c"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "plan/model-e"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] == "Vendor C"
+    description = env["ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION"]
+    assert "or" in description
+    assert "openrouter" in description
+
+
+def test_settings_main_is_tier_alias(cfg: Config) -> None:
+    settings = _settings(cfg, model="opus")
+    assert settings["model"] == "opus"
+    assert _env(settings)["ANTHROPIC_DEFAULT_MODEL"] == "opus"
+
+
+def test_settings_main_is_gateway_id(cfg: Config) -> None:
+    settings = _settings(cfg, model="oa/model-h")
+    assert settings["model"] == "oa/model-h"
+    assert _env(settings)["ANTHROPIC_DEFAULT_MODEL"] == "oa/model-h"
+
+
+def test_settings_model_picker(cfg: Config) -> None:
+    picker = _settings(cfg, model="opus")["modelPicker"]
+    assert isinstance(picker, dict)
+    assert picker["replaceBuiltInOptions"] is True
+    rows = picker["options"]
+    assert [row["model"] for row in rows] == [
+        "model-b",
+        "model-a",
+        "or/vendor-model-c",
+        "plan/model-e",
+        "oa/model-h",
+        "oa/model-big",
+    ]
+    assert rows[0]["label"] == "Model B"
+    assert "opus" in rows[0]["description"]
+    assert "codex" in rows[0]["description"]
+    assert "sub" in rows[0]["description"]
+    assert "fable" in rows[1]["description"]
+    behaves = {row["model"]: row.get("behavesAs") for row in rows}
+    assert behaves["oa/model-h"] == "claude-model-alpha"
+    assert behaves["model-a"] is None
+
+
+def test_settings_model_settings(cfg: Config) -> None:
+    model_settings = _settings(cfg)["modelSettings"]
+    assert isinstance(model_settings, dict)
+    assert model_settings["model-a"] == {
+        "autoCompactWindow": 380000,
+        "maxEffortLevel": "xhigh",
+    }
+    assert model_settings["model-b"] == {"autoCompactWindow": 114000}
+    assert model_settings["or/vendor-model-c"] == {
+        "autoCompactWindow": 190000,
+        "maxEffortLevel": "high",
+    }
+    # 档位为空、取不到，或者窗口小于 100000 时不写对应的键
+    assert "plan/model-e" not in model_settings
+    assert "oa/model-h" not in model_settings
+    assert model_settings["oa/model-big"] == {"autoCompactWindow": 1000000}
+
+
+def test_settings_helpers_and_statusline(cfg: Config) -> None:
+    settings = _settings(cfg)
+    helper = settings["apiKeyHelper"]
+    assert isinstance(helper, str)
+    assert helper.endswith("claudex-client-key")
+    assert Path(helper).is_file()
+    status_line = settings["statusLine"]
+    assert isinstance(status_line, dict)
+    assert status_line["type"] == "command"
+    assert sys.executable in status_line["command"]
+    assert status_line["command"].endswith("-m claudex.statusline")
+
+
+def test_settings_main_claude_variables(cfg: Config, main_claude: MainClaude) -> None:
+    env = _env(_settings(cfg))
+    assert env["CLAUDEX_MAIN_CLAUDE_DIR"] == str(main_claude.dir.resolve())
+    assert env["CLAUDEX_MAIN_CLAUDE_JSON"] == str(main_claude.json.resolve())
+
+
+def test_settings_session_file_matches_record(cfg: Config) -> None:
+    selection = _selection(cfg)
+    settings = launch.build_settings(cfg, selection, LINEUP, fast=False, renderer=None)
+    record = launch.build_record(
+        selection, LINEUP, fast=False, renderer=None, extras=cfg.extras
+    )
+    settings_path, record_path = launch.write_session(settings, record)
+    written = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert _env(written)["CLAUDEX_SESSION_FILE"] == str(record_path)
+
+
+def test_settings_without_fast_no_tier_header(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-A: 1\nX-Claudex-Tier: fast")
+    assert "ANTHROPIC_CUSTOM_HEADERS" not in _env(_settings(cfg))
+
+
+def test_settings_fast_headers_from_inherited(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-A: 1\nX-Claudex-Tier: slow")
+    headers = _env(_settings(cfg, fast=True))["ANTHROPIC_CUSTOM_HEADERS"]
+    assert headers == "X-A: 1\nX-Claudex-Tier: fast"
+
+
+def test_settings_fast_headers_from_extra(
+    cfg: Config, roots: Roots, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Inherited: 1")
+    (roots.config / "claude.extra.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": "X-Extra: 2"}}), "utf-8"
+    )
+    headers = _env(_settings(cfg, fast=True))["ANTHROPIC_CUSTOM_HEADERS"]
+    assert headers == "X-Extra: 2\nX-Claudex-Tier: fast"
+
+
+def test_settings_extra_is_base(cfg: Config, roots: Roots) -> None:
+    extra = {
+        "cleanupPeriodDays": 30,
+        "model": "ignored",
+        "env": {"FROM_EXTRA": "1", "ANTHROPIC_BASE_URL": "ignored"},
+    }
+    (roots.config / "claude.extra.json").write_text(json.dumps(extra), "utf-8")
+    settings = _settings(cfg)
+    assert settings["cleanupPeriodDays"] == 30
+    assert settings["model"] == "fable"
+    assert _env(settings)["FROM_EXTRA"] == "1"
+    assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18600"
+
+
+def test_settings_no_available_models_or_overrides(cfg: Config) -> None:
+    settings = _settings(cfg)
+    assert "availableModels" not in settings
+    assert "modelOverrides" not in settings
+
+
+def test_settings_and_record_contain_no_keys(
+    cfg: Config, write_keys: WriteKeys
+) -> None:
+    values = write_keys("or", "plan", "oa")
+    selection = _selection(cfg)
+    settings = launch.build_settings(cfg, selection, LINEUP, fast=True, renderer="r")
+    record = launch.build_record(
+        selection, LINEUP, fast=True, renderer="r", extras=cfg.extras
+    )
+    files = launch.write_session(settings, record)
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for value in values.values():
+            assert value not in text
+
+
+# --------------------------------------------------------------------------
+# 记录文件
+
+
+def test_record_contents(cfg: Config) -> None:
+    record = launch.build_record(
+        _selection(cfg), LINEUP, fast=True, renderer="my-renderer", extras="slots"
+    )
+    assert record["main"] == "model-a"
+    assert record["fast"] is True
+    assert record["renderer"] == "my-renderer"
+    assert record["extras"] == "slots"
+    assert record["models"]["or/vendor-model-c"] == {
+        "name": "Vendor C",
+        "source": "or",
+        "source_type": "openrouter",
+        "context": 200000,
+        "efforts": ["low", "high"],
+        "price": {
+            "input": 0.000001,
+            "output": 0.000004,
+            "cache_read": 0.0000001,
+            "cache_write": None,
+        },
+    }
+    assert record["models"]["sub/model-b" if False else "model-b"]["efforts"] is None
+    assert record["models"]["plan/model-e"]["efforts"] == []
+
+
+def test_record_main_by_ref(cfg: Config) -> None:
+    record = launch.build_record(
+        _selection(cfg, model="oa/model-h"),
+        LINEUP,
+        fast=False,
+        renderer=None,
+        extras="line",
+    )
+    assert record["main"] == "oa/model-h"
+
+
+def _session_inputs(
+    cfg: Config, *, fast: bool = False, renderer: str | None = None
+) -> tuple[dict[str, object], launch.SessionRecord]:
+    selection = _selection(cfg)
+    settings = launch.build_settings(cfg, selection, LINEUP, fast=fast, renderer=None)
+    record = launch.build_record(
+        selection, LINEUP, fast=fast, renderer=renderer, extras="line"
+    )
+    return settings, record
+
+
+def test_write_session_reuses_and_round_trips(cfg: Config) -> None:
+    settings, record = _session_inputs(cfg)
+    first = launch.write_session(settings, record)
+    second = launch.write_session(settings, record)
+    assert first == second
+    assert sorted(p.name for p in paths.sessions_dir().iterdir()) == sorted(
+        p.name for p in first
+    )
+    for path in first:
+        assert path.parent == paths.sessions_dir()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert launch.load_record(first[1]) == record
+    written = json.loads(first[0].read_text(encoding="utf-8"))
+    del _env(written)["CLAUDEX_SESSION_FILE"]
+    assert written == settings
+
+
+def test_write_session_shared_digest(cfg: Config) -> None:
+    settings_path, record_path = launch.write_session(*_session_inputs(cfg))
+    digest = record_path.name.removesuffix(".record.json")
+    assert len(digest) == 16
+    assert record_path.name == f"{digest}.record.json"
+    assert settings_path.name == f"{digest}.settings.json"
+
+
+@pytest.mark.parametrize("change", ["settings", "record"])
+def test_write_session_paths_follow_either_side(cfg: Config, change: str) -> None:
+    first = launch.write_session(*_session_inputs(cfg))
+    if change == "settings":
+        settings, record = _session_inputs(cfg)
+        settings["cleanupPeriodDays"] = 7
+    else:
+        settings, record = _session_inputs(cfg, renderer="other-renderer")
+    second = launch.write_session(settings, record)
+    assert second[0] != first[0]
+    assert second[1] != first[1]
+
+
+def test_settings_path_for(cfg: Config) -> None:
+    settings_path, record_path = launch.write_session(*_session_inputs(cfg))
+    assert launch.settings_path_for(record_path) == settings_path
+
+
+def test_settings_path_for_rejects_other_names(tmp_path: Path) -> None:
+    with pytest.raises(LaunchError):
+        launch.settings_path_for(tmp_path / "record.json")
+
+
+def test_write_session_removes_stale_files(cfg: Config) -> None:
+    sessions = paths.ensure_private_dir(paths.sessions_dir())
+    stale = sessions / "0000000000000000.settings.json"
+    stale.write_text("{}", encoding="utf-8")
+    recent = sessions / "0000000000000000.record.json"
+    recent.write_text("{}", encoding="utf-8")
+    other = sessions / "keep-me.profile.json"
+    other.write_text("{}", encoding="utf-8")
+    old_style = sessions / "keep-me.settings.json"
+    old_style.write_text("{}", encoding="utf-8")
+    old = time.time() - 8 * 86400
+    for path in (stale, other, old_style):
+        os.utime(path, (old, old))
+    selection = _selection(cfg)
+    launch.write_session(
+        launch.build_settings(cfg, selection, LINEUP, fast=False, renderer=None),
+        launch.build_record(
+            selection, LINEUP, fast=False, renderer=None, extras="line"
+        ),
+    )
+    assert not stale.exists()
+    assert recent.exists()
+    # 0.1 留下的文件由诊断处理，这里不动
+    assert other.exists()
+    assert old_style.exists()
+
+
+@pytest.mark.parametrize("text", ["{bad", "[]", '{"main": 1}'])
+def test_load_record_errors(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "record.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(LaunchError):
+        launch.load_record(path)
+
+
+def test_resolve_renderer(
+    cfg: Config, write_config: WriteConfig, main_claude: MainClaude
+) -> None:
+    assert launch.resolve_renderer(cfg) is None
+    settings_file = main_claude.dir / "settings.json"
+    original = settings_file.read_bytes()
+    try:
+        doc = json.loads(original)
+        doc["statusLine"] = {"type": "command", "command": "my-line --x"}
+        settings_file.write_text(json.dumps(doc), encoding="utf-8")
+        assert launch.resolve_renderer(cfg) == "my-line --x"
+        with_renderer = config.load_config(
+            write_config(SETTINGS_CONFIG + '[statusline]\nrenderer = "chosen"\n')
+        )
+        assert launch.resolve_renderer(with_renderer) == "chosen"
+        settings_file.write_text("{bad", encoding="utf-8")
+        assert launch.resolve_renderer(cfg) is None
+    finally:
+        settings_file.write_bytes(original)
+
+
+def test_claude_binary_is_fake(fake_claude: FakeClaude) -> None:
+    assert launch.claude_binary() == fake_claude.path
+
+
+def test_claude_binary_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("CLAUDEX_CLAUDE_BIN")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    with pytest.raises(LaunchError):
+        launch.claude_binary()
+
+
+# --------------------------------------------------------------------------
+# 启动（子进程）
+
+LAUNCH_CONFIG = """
+[gateway]
+port = {port}
+
+[sources.sub]
+type = "codex"
+
+[sources.oa]
+type = "openai"
+base_url = "https://example.invalid/v1"
+models = ["model-h"]
+
+[sources.spare]
+type = "anthropic"
+base_url = "https://example.invalid/anthropic"
+models = ["model-s"]
+
+[tiers]
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "sub/model-a"
+haiku = "oa/model-h"
+"""
+
+
+@pytest.fixture
+def ready(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    main_claude: MainClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> object:
+    """一套可以启动的环境：配置、key、数据目录、假网关的模型定义与继承来的变量。"""
+    write_config(LAUNCH_CONFIG.format(port=free_port()))
+    write_keys("oa")
+    (roots.data / "auth").mkdir(mode=0o700, parents=True)
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [
+                    definition("model-a", context_length=400000),
+                    definition("model-b", context_length=200000),
+                ]
+            }
+        }
+    )
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-inherited-placeholder")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "inherited")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Keep: 1\nX-Claudex-Tier: fast")
+    monkeypatch.setenv("CLAUDEX_SESSION_FILE", "/nonexistent")
+    before = (main_claude.dir / "settings.json").read_bytes()
+    yield None
+    assert (main_claude.dir / "settings.json").read_bytes() == before
+
+
+def _run(run_claudex: RunClaudex, *args: str) -> tuple[int, str, str]:
+    result = run_claudex(*args)
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_launch_execs_claude(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    code, _out, err = _run(run_claudex, "--", "--resume", "--model", "x")
+    assert code == 0, err
+    (run,) = fake_claude.runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert argv[0] == "--settings"
+    assert argv[2:] == ["--resume", "--model", "x"]
+    env = run["env"]
+    assert isinstance(env, dict)
+    assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
+        assert name not in env
+    assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1"
+    for name in paths.ROOT_ENVS:
+        assert env[name] == os.environ[name]
+    settings = run["settings"]
+    assert isinstance(settings, dict)
+    assert settings["model"] == "fable"
+    assert env.get("CLAUDEX_SESSION_FILE") != "/nonexistent"
+    assert settings["env"]["CLAUDEX_SESSION_FILE"].startswith(str(paths.sessions_dir()))
+    assert (view.view_dir() / "CLAUDE.md").is_symlink()
+    del ready
+
+
+def test_launch_fast(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    code, _out, err = _run(run_claudex, "--fast")
+    assert code == 0, err
+    settings = fake_claude.runs()[0]["settings"]
+    assert isinstance(settings, dict)
+    assert (
+        settings["env"]["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1\nX-Claudex-Tier: fast"
+    )
+    assert "Codex" not in err
+    del ready
+
+
+def test_launch_fast_note_when_main_not_codex(
+    ready: object, run_claudex: RunClaudex
+) -> None:
+    code, _out, err = _run(run_claudex, "--fast", "--model", "oa/model-h")
+    assert code == 0, err
+    assert "--fast" in err
+    del ready
+
+
+def _assert_not_started(fake_claude: FakeClaude) -> None:
+    assert fake_claude.runs() == []
+
+
+def _warm(run_claudex: RunClaudex, fake_claude: FakeClaude) -> None:
+    """先成功启动一次，使网关配置已是最新：之后四档的改动不改写网关配置，
+    启动不必等待新的模型出现在清单里（那段等待的时限是真实的 10 秒）。"""
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert len(fake_claude.runs()) == 1
+
+
+def test_launch_tier_missing_from_lineup(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+) -> None:
+    _warm(run_claudex, fake_claude)
+    config_file = roots.config / "claudex.toml"
+    text = config_file.read_text(encoding="utf-8")
+    config_file.write_text(
+        text.replace('opus = "sub/model-b"', 'opus = "sub/model-bb"'), "utf-8"
+    )
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "opus" in err
+    assert "sub/model-bb" in err
+    assert "sub/model-b" in err.replace("sub/model-bb", "")
+    assert "--opus" in err
+    assert len(fake_claude.runs()) == 1
+    del ready
+
+
+def test_launch_waits_for_model_after_rewrite(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+) -> None:
+    _warm(run_claudex, fake_claude)
+    config_file = roots.config / "claudex.toml"
+    text = config_file.read_text(encoding="utf-8")
+    text = text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
+    text = text.replace('haiku = "oa/model-h"', 'haiku = "oa/model-new"')
+    config_file.write_text(text, encoding="utf-8")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    settings = fake_claude.runs()[1]["settings"]
+    assert isinstance(settings, dict)
+    assert settings["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "oa/model-new"
+    del ready
+
+
+def test_launch_model_option_missing_from_lineup(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    _warm(run_claudex, fake_claude)
+    code, _out, err = _run(run_claudex, "--model", "sub/model-zz")
+    assert code == 1
+    assert "sub/model-zz" in err
+    assert "--model" in err
+    assert len(fake_claude.runs()) == 1
+    del ready
+
+
+def test_launch_option_unknown_source(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+) -> None:
+    code, _out, err = _run(run_claudex, "--opus", "nosuch/model-x")
+    assert code == 2
+    assert "nosuch" in err
+    _assert_not_started(fake_claude)
+    assert not paths.gateway_config_file().exists()
+    del ready, roots
+
+
+def test_config_error_before_any_request(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+    write_config: WriteConfig,
+) -> None:
+    write_config(LAUNCH_CONFIG.format(port=free_port()) + "colour = 1\n")
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "colour" in err
+    assert fake_gateway.requests() == []
+    assert not paths.gateway_config_file().exists()
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_missing_key_of_used_source(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+) -> None:
+    (roots.config / "keys" / "oa.key").unlink()
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "claudex key set oa" in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_without_gateway_binary(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    paths.gateway_link().unlink()
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "claudex gateway install" in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_unused_source_without_key_ok(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert len(fake_claude.runs()) == 1
+    del ready
+
+
+@pytest.mark.parametrize("missing", ["data", "auth"])
+def test_launch_without_data_dir(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+    missing: str,
+) -> None:
+    (roots.data / "auth").rmdir()
+    if missing == "data":
+        roots.data.rmdir()
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "claudex init" in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_without_claude_on_path(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("CLAUDEX_CLAUDE_BIN")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert "claude" in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_main_settings_unparsable(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    main_claude: MainClaude,
+) -> None:
+    path = main_claude.dir / "settings.json"
+    original = path.read_bytes()
+    path.write_text("{not json", encoding="utf-8")
+    try:
+        code, _out, err = _run(run_claudex)
+    finally:
+        path.write_bytes(original)
+    assert code == 1
+    assert str(path) in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_main_dir_missing(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "no-claude-config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(missing))
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert str(missing) in err
+    assert not missing.exists()
+    _assert_not_started(fake_claude)
+    del ready
+
+
+PLACEHOLDER = "VISIBLE-PLACEHOLDER-VALUE"
+
+
+def test_launch_notes_for_stranded_and_dropped(
+    ready: object,
+    run_claudex: RunClaudex,
+    main_claude: MainClaude,
+) -> None:
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert "doctor" not in err
+    target = view.view_dir()
+    (target / "CLAUDE.md").unlink()
+    (target / "CLAUDE.md").write_text("view copy\n", encoding="utf-8")
+    doc = json.loads((target / "settings.json").read_text(encoding="utf-8"))
+    doc["permissions"] = PLACEHOLDER
+    (target / "settings.json").write_text(json.dumps(doc), encoding="utf-8")
+    # 使用者在两次启动之间也改了同一个键；用例结束之前改回
+    main_file = main_claude.dir / "settings.json"
+    original = main_file.read_bytes()
+    main_doc = json.loads(original)
+    main_doc["permissions"] = {"allow": [f"{PLACEHOLDER}-MAIN"]}
+    main_file.write_text(json.dumps(main_doc), encoding="utf-8")
+    try:
+        code, _out, err = _run(run_claudex)
+    finally:
+        main_file.write_bytes(original)
+    assert code == 0, err
+    stranded_lines = [line for line in err.splitlines() if "CLAUDE.md" in line]
+    assert stranded_lines
+    assert "permissions" in err
+    assert PLACEHOLDER not in err
+    del ready
+
+
+def test_launch_note_for_reset(ready: object, run_claudex: RunClaudex) -> None:
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    (view.view_dir() / "settings.synced.json").unlink()
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert "doctor" in err
+    del ready
+
+
+def test_launch_keys_not_in_session_files(
+    ready: object, run_claudex: RunClaudex
+) -> None:
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    for path in paths.sessions_dir().iterdir():
+        text = path.read_text(encoding="utf-8")
+        for secret in (CLIENT_KEY, MANAGEMENT_KEY, "sk-test-oa-placeholder"):
+            assert secret not in text
+    del ready

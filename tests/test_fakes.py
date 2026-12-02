@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from conftest import FakeGateway, MainClaude, Roots, free_port
+from conftest import FakeClaude, FakeGateway, MainClaude, Roots, free_port
 from fake_gateway import credential, definition, image_definition, v8_config
 from fake_services import FakeServices
 
@@ -162,7 +162,12 @@ def test_inherited_variables_cleared() -> None:
     assert not [name for name in os.environ if name.startswith("ANTHROPIC_")]
     assert "CLAUDE_CONFIG_DIR" not in os.environ
     claudex_vars = {name for name in os.environ if name.startswith("CLAUDEX_")}
-    assert claudex_vars == set(paths.ROOT_ENVS)
+    assert claudex_vars == {*paths.ROOT_ENVS, "CLAUDEX_CLAUDE_BIN"}
+
+
+def test_claude_is_the_fake(fake_claude: FakeClaude, tmp_path: Path) -> None:
+    assert os.environ["CLAUDEX_CLAUDE_BIN"] == str(fake_claude.path)
+    assert fake_claude.path.is_relative_to(tmp_path)
 
 
 def test_roots_are_temporary(roots: Roots, tmp_path: Path) -> None:
