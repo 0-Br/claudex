@@ -59,7 +59,7 @@ _CLEARED_NAMES = (
 )
 # 伪造的主配置：相对 HOME 的路径与内容；目录以 / 结尾
 _MAIN_CLAUDE: dict[str, str] = {
-    ".claude/CLAUDE.md": "# 伪造的使用者规范\n",
+    ".claude/CLAUDE.md": "# 伪造的使用者 CLAUDE.md\n",
     ".claude/rules/": "",
     ".claude/rules/sample.md": "# 伪造的规则\n",
     ".claude/skills/": "",

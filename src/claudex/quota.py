@@ -563,7 +563,7 @@ def refresh(config: Config) -> QuotaSnapshot:
 def windows_for(
     snapshot: QuotaSnapshot,
     source: str,
-    gateway_id: str,  # noqa: ARG001  接口按计划保留；Codex 的窗口是账户级的，Antigravity 的桶不列模型
+    gateway_id: str,  # noqa: ARG001  各来源的取法共用一个签名；Codex 的窗口是账户级的，Antigravity 的桶不列模型
 ) -> tuple[QuotaWindow, ...]:
     """当前模型可以显示的额度窗口。
 

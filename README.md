@@ -1,6 +1,6 @@
 # claudex
 
-claudex launches Claude Code through a local CLIProxyAPI gateway, so the four model tiers of Claude Code (fable, opus, sonnet, haiku) can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources and maps the four tiers to models; claudex generates the gateway configuration, starts the gateway when needed, fills Claude Code's `/model` picker with every model it can reach, and shows the effective reasoning effort, estimated cost and subscription quota in the status line. claudex sessions share your normal Claude Code configuration (transcripts, rules, skills, hooks, plugins) and never write to your user settings. It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
+claudex launches Claude Code through a local CLIProxyAPI gateway, so the four model tiers of Claude Code (fable, opus, sonnet, haiku) can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources and maps the four tiers to models; claudex generates the gateway configuration, starts the gateway when needed, fills Claude Code's `/model` picker with every model it can reach, and shows the effective reasoning effort, estimated cost and subscription quota in the status line. claudex sessions share your normal Claude Code configuration (transcripts, rules, skills, subagents, hooks, plugins) and never write to your user settings. It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
 
 ## 1. 这是什么
 
@@ -10,7 +10,7 @@ claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回
 - 模型的显示名、上下文长度与支持的推理档位由 claudex 在运行时取得，配置里只写选择。
 - 后端不支持所选的推理档位时，按固定的规则换成不超过它的最高一档，并在状态栏里显示实际使用的档位。
 - 状态栏显示按 OpenRouter 标价折算的费用，以及订阅来源的额度。
-- 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、规则、skill、hook、插件都是同一份；claudex 不改写您的用户设置。
+- 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、`CLAUDE.md` 与规则、skill、subagent、hook、插件都是同一份；claudex 不改写您的用户设置。
 
 本项目处在 0.x 阶段：配置的格式、命令与文件的布局可能在任何一次发布里改变，不承诺向后兼容。
 
@@ -194,7 +194,7 @@ Claude Code 有 `low`、`medium`、`high`、`xhigh`、`max` 五个推理档位�
 
 ## 8. 与普通 Claude 会话的关系
 
-claudex 的会话与您直接运行 `claude` 启动的会话（下称普通会话）共用同一份 Claude 配置：会话记录、规则、skill、岗位定义、hook、插件、输入历史与 `.claude.json` 都是同一份，两种会话可以交替使用，也可以同时运行。
+claudex 的会话与您直接运行 `claude` 启动的会话（以下简称普通会话）共用同一份 Claude 配置：会话记录、`CLAUDE.md` 与规则、skill、subagent、hook、插件、输入历史与 `.claude.json` 都是同一份，两种会话可以交替使用，也可以同时运行。
 
 不共用的只有用户设置这一个文件。原因是 Claude Code 会将会话里的若干选择写入用户设置，例如 `/model` 里按回车选中的模型；在 claudex 的会话里那是网关的模型 id，写入您的用户设置之后，普通会话会以这个模型 id 请求官方的后端。所以 claudex 让自己的会话经一个视图目录读写 Claude 配置：
 
@@ -249,7 +249,7 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 
 ## 11. 状态栏、费用与额度
 
-启动设置的状态栏命令是 claudex 的适配器。适配器将 Claude Code 给状态栏的输入里几个标准的字段改成网关会话的口径，再交给您自己的状态栏程序（下称渲染器）照常渲染；渲染器取 `[statusline]` 的 `renderer`，没有写时取您的用户设置里 `statusLine.command` 的值。渲染器收到的是改写过的输入，其中没有以 claudex 命名的字段，所以渲染器不必知道 claudex。改写的只有这几处：`model.display_name` 换成清单里的显示名；`cost.total_cost_usd` 换成按单价结算的费用；`effort.level` 换成实际的档位；`rate_limits` 去掉，或者在 `extras = "slots"` 时换成订阅来源的额度；`prompt_cache` 里的 `warm`、`ttl`、`expires_at` 去掉，因为它们按 Claude 的缓存时限推算，对别的后端不成立。
+启动设置的状态栏命令是 claudex 的适配器。适配器将 Claude Code 给状态栏的输入里几个标准的字段改成网关会话的口径，再交给您自己的状态栏程序（以下简称渲染器）照常渲染；渲染器取 `[statusline]` 的 `renderer`，没有写时取您的用户设置里 `statusLine.command` 的值。渲染器收到的是改写过的输入，其中没有以 claudex 命名的字段，所以渲染器不必知道 claudex。改写的只有这几处：`model.display_name` 换成清单里的显示名；`cost.total_cost_usd` 换成按单价结算的费用；`effort.level` 换成实际的档位；`rate_limits` 去掉，或者在 `extras = "slots"` 时换成订阅来源的额度；`prompt_cache` 里的 `warm`、`ttl`、`expires_at` 去掉，因为它们按 Claude 的缓存时限推算，对别的后端不成立。
 
 claudex 特有的内容有五项：来源；档位（所选与实际不同、或者没有保证时）；额度；Fast 的标记；费用是估算的口径。显示的办法由 `extras` 决定：
 
@@ -316,7 +316,17 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | 推理档位 | `efforts` 由必填变为可选的例外；不支持所选的档位时按固定的规则换算并显示 | 删去配置里不必要的档位清单 |
 | 状态栏 | 交给渲染器的输入里不再有 `claudex` 对象；特有的内容缺省由附加行显示，`extras = "slots"` 时改经 `slots` 对象交给渲染器 | 渲染器里读取 `claudex` 对象的部分不再起作用；要画在自己的版面里，按第 11 节支持 `slots` |
 
-## 15. 安全与备份
+## 15. 局限、安全与备份
+
+局限：
+
+- 只支持 Linux x86_64 与 CLIProxyAPI v8 的配置布局（第 2 节）。
+- claudex 是个人维护的非官方项目；经网关使用订阅可能与各家的服务条款相抵，风险由您自己承担。
+- 费用是按 OpenRouter 标价折算的估算，不是账单；额度只接入 Codex、Antigravity 与 OpenRouter（第 11 节）。
+- 后端不支持的推理档位按第 7 节的规则换算，订阅来源上的换算没有保证。
+- 与普通会话共用配置带来的几处后果见第 8 节末尾。
+
+安全与备份：
 
 - key 只从权限为 0600 的文件读取，只写入权限为 0600 的网关配置，不进入命令行参数、日志、错误信息、启动设置与缓存。
 - 网关只监听回环地址；claudex 对本机网关的请求不经环境里的代理。
@@ -335,10 +345,10 @@ basedpyright --pythonpath .venv/bin/python
 
 测试全部离线：网关由一个假的可执行程序代替，`claude` 由假的脚本代替，OpenRouter 目录、网关的发布页与各额度接口由本地的假服务代替；全部可写的根与 Claude 配置目录都指向临时目录。设计与实施计划在 `docs/specs/` 与 `docs/plans/`，架构在 `docs/architecture.md`。
 
-## 17. 反馈
+## 17. 反馈与贡献
 
-问题与建议请在 GitHub 上提 issue。
+问题与建议请在 GitHub 的 [issue](https://github.com/0-Br/claudex/issues) 里提出。claudex 目前不接受外部的代码贡献。
 
 ## 18. 许可证
 
-见 [LICENSE](LICENSE)。
+见 [LICENSE](LICENSE)。claudex 由 [0-Br](https://github.com/0-Br) 个人维护。

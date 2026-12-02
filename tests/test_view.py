@@ -346,7 +346,8 @@ def test_existing_main_file_not_overwritten(main_claude: MainClaude) -> None:
     (target / "CLAUDE.md").write_text("view version\n", encoding="utf-8")
     report = view.sync()
     assert report.stranded == (view.Stranded("CLAUDE.md", "file_exists"),)
-    assert (main_claude.dir / "CLAUDE.md").read_text("utf-8") == "# 伪造的使用者规范\n"
+    main_text = (main_claude.dir / "CLAUDE.md").read_text("utf-8")
+    assert main_text == "# 伪造的使用者 CLAUDE.md\n"
     assert (target / "CLAUDE.md").read_text("utf-8") == "view version\n"
 
 
