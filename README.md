@@ -33,7 +33,7 @@ claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回
 ## 3. 安装
 
 ```bash
-uv tool install --managed-python --python 3.14 "claudex @ git+https://github.com/0-Br/claudex@v0.2.0"
+uv tool install --managed-python --python 3.14 "claudex @ git+https://github.com/0-Br/claudex@v0.3.0"
 ```
 
 安装之后，`claudex` 与 `claudex-client-key` 两个命令在 uv tool 的命令目录里（通常是 `~/.local/bin`）。运行依赖只有 PyYAML。升级时换掉 tag，加上 `--reinstall` 重新运行同一条命令。
