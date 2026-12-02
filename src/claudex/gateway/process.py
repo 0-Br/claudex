@@ -75,13 +75,20 @@ class Running:
 
 @dataclass(frozen=True)
 class Status:
-    """网关的现状：进程、端口、二进制、已安装的版本与健康检查。"""
+    """网关的现状：进程、端口、二进制、两个版本与健康检查。
+
+    `installed_version` 是网关的链接所指的版本，即下一次拉起时运行的版本；
+    `running_version` 是正在运行的网关拉起时的版本，取自进程记录，网关不在运行、
+    没有记录或者记录里的不是版本目录里的文件时为 None。两者不同时，安装的新版本
+    要到 `claudex gateway restart` 之后才生效。
+    """
 
     running: bool
     pid: int | None
     port: int
     binary: Path | None
-    version: str | None
+    installed_version: str | None
+    running_version: str | None
     healthy: bool
 
 
@@ -215,11 +222,13 @@ def _locked(timeout: float) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _spawn(link: Path) -> int:
+def _spawn(binary: Path) -> int:
     """经中间进程拉起网关，返回网关的进程号。
 
-    中间进程以状态目录为当前目录、`umask 077`、带 `WRITABLE_PATH` 的环境运行，这些
-    都传给它拉起的网关。启动日志在这里以 0600 建立并截断，中间进程以追加的方式写入。
+    `binary` 是进程记录里写下的版本文件；直接执行它而不经网关的链接，拉起与记录
+    之间链接被改指时，运行的仍是记录里的那一个版本。中间进程以状态目录为当前
+    目录、`umask 077`、带 `WRITABLE_PATH` 的环境运行，这些都传给它拉起的网关。
+    启动日志在这里以 0600 建立并截断，中间进程以追加的方式写入。
     """
     state = paths.ensure_private_dir(paths.state_dir())
     log = paths.gateway_boot_log()
@@ -231,7 +240,7 @@ def _spawn(link: Path) -> int:
                 "-I",
                 "-c",
                 _LAUNCHER,
-                str(link),
+                str(binary),
                 str(paths.gateway_config_file()),
                 str(log),
             ],
@@ -361,7 +370,7 @@ def ensure_running(
                 "或者结束占用这个端口的程序",
             )
         binary = _linked_binary(link)
-        pid = _spawn(link)
+        pid = _spawn(binary)
         _write_record(pid, config.port, binary)
         if not _wait_ready(client, pid, ready_timeout):
             if not _terminate(pid, STOP_TIMEOUT):
@@ -411,18 +420,19 @@ def stop(
 def status(config: Config) -> Status:
     """网关的现状；只读，不拉起，不改动任何文件。
 
-    网关在运行时，版本取进程记录里拉起时的版本文件，因为安装新版本之后、重启之前
-    运行的仍是旧版本；没有运行时取网关的链接现在所指的版本。
+    已安装的版本取网关的链接现在所指的版本目录；运行中的版本取进程记录里拉起时
+    的版本文件，因为安装新版本之后、重启之前运行的仍是旧版本。
     """
     link = paths.gateway_link()
     binary = link if link.exists() else None
-    version = link.readlink().parent.name if link.is_symlink() else None
+    installed = link.readlink().parent.name if link.is_symlink() else None
     record = _read_record()
     pid = None
+    running_version = None
     if record is not None and _is_gateway(record):
         pid = record.pid
         if record.binary != link:
-            version = record.binary.parent.name
+            running_version = record.binary.parent.name
     try:
         healthy = _client(config).healthy()
     except KeyFileError:
@@ -432,6 +442,7 @@ def status(config: Config) -> Status:
         pid=pid,
         port=config.port,
         binary=binary,
-        version=version,
+        installed_version=installed,
+        running_version=running_version,
         healthy=healthy,
     )

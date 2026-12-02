@@ -426,7 +426,17 @@ def _gateway(args: list[str]) -> int:
         config = _config()
         status = process.status(config)
         emit(f"二进制：{status.binary or '没有安装'}")
-        emit(f"版本：{status.version or '未知'}")
+        emit(f"已安装的版本：{status.installed_version or '未知'}")
+        if status.running:
+            emit(f"运行中的版本：{status.running_version or '未知'}")
+        if (
+            status.running_version is not None
+            and status.running_version != status.installed_version
+        ):
+            emit(
+                "运行中的不是已安装的版本；运行 claudex gateway restart 换成已安装的"
+                "版本，这会切断正在经网关工作的会话"
+            )
         pid = f"（进程 {status.pid}）" if status.pid is not None else ""
         emit(f"进程：{'运行中' if status.running else '没有运行'}{pid}")
         emit(f"端口：{status.port}")

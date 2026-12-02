@@ -655,10 +655,19 @@ def test_cost_settlement(
     window = _get(later, "context_window")
     assert isinstance(window, dict)
     cast("dict[str, object]", window)["total_input_tokens"] = 3000
-    # 累计数变了而这次响应的用量没变（例如 subagent 的用量计入了累计）：不再结算
+    # 累计数变了而这次响应的用量没变（累计可能含 subagent 的用量，没有核实）：不再结算
     _run(later, monkeypatch, capsys)
     third = json.loads(session.renderer_input.read_text(encoding="utf-8"))
     assert third["cost"]["total_cost_usd"] == pytest.approx(expected)
+    # 下一次主对话响应的用量不同：加上这一次的费用
+    following = copy.deepcopy(later)
+    usage = _get(following, "context_window", "current_usage")
+    assert isinstance(usage, dict)
+    cast("dict[str, object]", usage)["input_tokens"] = 2000
+    _run(following, monkeypatch, capsys)
+    fourth = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    second_response = 0.002 + 0.0004 + 0.00004 + 0.0001
+    assert fourth["cost"]["total_cost_usd"] == pytest.approx(expected + second_response)
 
 
 def test_cost_absent_until_priced_response(

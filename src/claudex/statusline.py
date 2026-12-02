@@ -89,7 +89,8 @@ def _efforts(model: RecordModel | None) -> tuple[EffortLevel, ...] | None:
     """模型受支持的档位集合；None 表示没有保证。
 
     订阅来源上的空集合同样算没有保证：订阅来源的模型不在网关配置里，没有规则
-    去掉档位，Claude Code 发出的档位会照常到达上游。
+    去掉档位，Claude Code 发出的档位可能到达上游；网关会不会按模型定义夹紧没有
+    核实。
     """
     if model is None or model["efforts"] is None:
         return None
@@ -398,7 +399,8 @@ def _write_state(path: Path, content: dict[str, object]) -> None:
 def _spawn_refresh() -> None:
     """在后台拉起一次额度的刷新，不等待它。
 
-    `-P` 使会话的当前目录不进入 `sys.path`，理由同 `launch.statusline_command`。
+    `-P` 使当前目录（适配器继承来的，没有核实是哪里）不进入 `sys.path`，理由同
+    `launch.statusline_command`。
     """
     subprocess.Popen(
         [sys.executable, "-P", "-m", "claudex.cli", "quota", "--refresh"],

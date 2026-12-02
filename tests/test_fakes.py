@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -13,7 +14,14 @@ import pytest
 import yaml
 
 from claudex import keys, paths
-from conftest import FakeClaude, FakeGateway, MainClaude, Roots, free_port
+from conftest import (
+    FakeClaude,
+    FakeGateway,
+    MainClaude,
+    Roots,
+    free_port,
+    subprocess_env,
+)
 from fake_gateway import credential, definition, image_definition, v8_config
 from fake_services import FakeServices
 
@@ -156,6 +164,42 @@ def running(fake_gateway: FakeGateway, roots: Roots) -> Iterator[tuple[int, Path
 
 # --------------------------------------------------------------------------
 # 隔离的环境与伪造的主配置
+
+
+_FETCH = """\
+import sys
+import urllib.request
+
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=5) as response:
+        sys.stdout.write(str(response.status))
+except OSError as error:
+    sys.stdout.write(type(error).__name__)
+"""
+
+
+def _fetch_in_subprocess(url: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _FETCH, url],
+        env=subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return result.stdout
+
+
+def test_subprocess_env_reaches_local_and_blocks_external(
+    fake_services: FakeServices,
+) -> None:
+    fake_services.openrouter.reply("GET", "/probe", {"ok": True})
+    # 本机的假服务照常可达（不经代理）
+    assert _fetch_in_subprocess(f"{fake_services.openrouter.url}/probe") == "200"
+    # 外部地址经不可达的代理，立即失败，不会联网
+    assert _fetch_in_subprocess("http://example.invalid/") == "URLError"
+    requests = fake_services.openrouter.requests
+    assert [r.path for r in requests] == ["/probe"]
 
 
 def test_inherited_variables_cleared() -> None:

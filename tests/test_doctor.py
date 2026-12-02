@@ -14,7 +14,7 @@ from claudex import cli, doctor, lineup, paths, view
 from claudex.config import load_config
 from claudex.doctor import Finding
 from claudex.gateway import process
-from conftest import FakeGateway, MainClaude, Roots, free_port
+from conftest import FakeGateway, MainClaude, Roots, free_port, install_version
 from fake_gateway import credential, definition
 
 type WriteConfig = Callable[[str], Path]
@@ -204,6 +204,8 @@ def test_generated_files_permission_fixed(
         path.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
     path.chmod(wide)
     assert any(str(path) in f.message for f in _run(ready))
+    # 不带 --fix 时只报告，不改权限
+    assert path.stat().st_mode & 0o777 == wide
     _run(ready, fix=True)
     assert path.stat().st_mode & 0o777 == mode
 
@@ -241,6 +243,19 @@ def test_gateway_binary_missing(ready: Path) -> None:
     findings = _of(_run(ready), "网关")
     assert any(
         f.level == "fail" and "gateway install" in (f.fix or "") for f in findings
+    )
+
+
+def test_installed_v8_not_restarted_points_to_restart(
+    ready: Path, roots: Roots
+) -> None:
+    # 运行着旧的非 v8 网关、已经装好 v8：要的是 restart，不是再 install
+    install_version(roots.gateway_versions, paths.gateway_link(), "8.1.0-test")
+    findings = _of(_run(ready), "网关")
+    assert not any("claudex gateway install" in (f.fix or "") for f in findings)
+    assert any(
+        f.level == "warn" and "claudex gateway restart" in (f.fix or "")
+        for f in findings
     )
 
 
@@ -467,14 +482,15 @@ def test_view_section_reports_unreadable_main_settings(
     original = path.read_bytes()
     path.write_text("{not json\n", encoding="utf-8")
     try:
-        findings = _of(_run(ready), "视图")
+        everything = _run(ready)
     finally:
         path.write_bytes(original)
-    failed = [f for f in findings if f.level == "fail"]
-    assert failed
-    assert all("这一节出错" not in f.message for f in failed)
-    assert all("报告给维护者" not in (f.fix or "") for f in failed)
-    assert any(str(path) in f.message for f in failed)
+    for section in ("视图", "Claude Code"):
+        failed = [f for f in _of(everything, section) if f.level == "fail"]
+        assert failed, section
+        assert all("这一节出错" not in f.message for f in failed), section
+        assert all("报告给维护者" not in (f.fix or "") for f in failed), section
+        assert any(str(path) in f.message for f in failed), section
 
 
 def test_section_error_does_not_stop_others(

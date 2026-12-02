@@ -232,15 +232,21 @@ def _section_keys(ctx: _Context) -> None:
     used = _used_sources(config)
     for source in config.sources.values():
         if source.type in GENERIC_TYPES:
+            # 四档用到的来源 key 不可用时启动中止；没用到的只是不写进网关配置
+            level: Level = "fail" if source.name in used else "warn"
             path = paths.source_key_file(source.name)
-            _check_mode(ctx, section, path, FILE_MODE, "fail")
+            _check_mode(ctx, section, path, FILE_MODE, level)
             try:
                 key = keys.read_source_key(source.name)
             except ClaudexError as error:
-                _add(ctx, section, "fail", error.message, error.fix)
+                unused_note = (
+                    ""
+                    if source.name in used
+                    else f"；四档没有用到来源 {source.name}，它不写进网关配置"
+                )
+                _add(ctx, section, level, error.message + unused_note, error.fix)
                 continue
             if key is None:
-                level: Level = "fail" if source.name in used else "warn"
                 _add(
                     ctx,
                     section,
@@ -317,19 +323,29 @@ def _section_gateway(ctx: _Context) -> None:
             ctx,
             section,
             "ok",
-            f"网关的二进制：{status.binary}，版本 {status.version or '未知'}",
+            f"网关的二进制：{status.binary}，已安装的版本 "
+            f"{status.installed_version or '未知'}",
         )
-        if (
-            status.version is not None
-            and status.version.split(".")[0] != CONFIG_VERSION_MAJOR
-        ):
+        installed = status.installed_version
+        if installed is not None and installed.split(".")[0] != CONFIG_VERSION_MAJOR:
             _add(
                 ctx,
                 section,
                 "warn",
-                f"已安装的网关 {status.version} 不是 v8，claudex 按 v8 的布局生成配置",
+                f"已安装的网关 {installed} 不是 v8，claudex 按 v8 的布局生成配置",
                 "运行 claudex gateway install 安装 v8 的版本",
             )
+    running = status.running_version
+    if running is not None and running != status.installed_version:
+        _add(
+            ctx,
+            section,
+            "warn",
+            f"运行中的网关是 {running}，已安装的是 "
+            f"{status.installed_version or '未知'}",
+            "运行 claudex gateway restart 换成已安装的版本；"
+            "这会切断正在经网关工作的会话",
+        )
     record = paths.gateway_pid_file()
     if record.exists() and status.pid is None:
         if ctx.fix:
@@ -506,6 +522,13 @@ def _section_claude(ctx: _Context) -> None:
         _add(ctx, section, "ok", f"claude：{claude}，版本 {version}")
     if ctx.config is None:
         return
+    if ctx.config.renderer is None:
+        # 渲染器要从主设置里取；主设置读不了时照报错自带的办法报告，不当作没有渲染器
+        try:
+            view.main_settings()
+        except LaunchError as error:
+            _add(ctx, section, "fail", error.message, error.fix)
+            return
     renderer = launch.resolve_renderer(ctx.config)
     if renderer is None:
         _add(ctx, section, "info", "没有状态栏的渲染器，状态栏用 claudex 内置的一行")

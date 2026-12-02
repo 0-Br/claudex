@@ -233,8 +233,9 @@ def _strip_fast_header(headers: str) -> str:
 def statusline_command() -> str:
     """状态栏适配器的命令：安装 claudex 的解释器加 `-P -m claudex.statusline`。
 
-    Claude Code 在会话的工作目录里运行这条命令；`-P` 使当前目录不进入 `sys.path`，
-    项目里名为 `claudex` 的包不会顶替安装的适配器被执行。
+    Claude Code 运行这条命令时的当前目录没有核实，推断是会话的工作目录；`-P` 使
+    当前目录不进入 `sys.path`，不论当前目录是哪里，其中名为 `claudex` 的包都不会
+    顶替安装的适配器被执行。
     """
     return f"{shlex.quote(sys.executable)} -P -m claudex.statusline"
 

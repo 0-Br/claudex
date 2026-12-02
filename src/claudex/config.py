@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Literal, cast, get_args
 
 import yaml
+from yaml.composer import ComposerError
+from yaml.constructor import ConstructorError
+from yaml.parser import ParserError
+from yaml.scanner import ScannerError
 
 from claudex import paths
 from claudex.effort import LEVELS, EffortLevel
@@ -31,6 +35,13 @@ DEFAULT_COMPACT_FACTOR = 0.95
 DEFAULT_PORT = 8317
 DEFAULT_MAIN_TIER: Tier = "fable"
 DEFAULT_EXTRAS: Extras = "line"
+# YAML 报错按异常类别给出的固定说法，不引用文档里的字样
+_YAML_ERROR_KINDS: tuple[tuple[type[yaml.YAMLError], str], ...] = (
+    (ScannerError, "有无法识别的写法，例如缩进、引号或转义"),
+    (ParserError, "结构不合 YAML 的语法"),
+    (ComposerError, "别名或锚点有误；以 * 或 & 起头的取值要加引号"),
+    (ConstructorError, "有无法识别的标签；以 ! 起头的取值要加引号"),
+)
 
 TOP_KEYS = ("compact_factor", "gateway", "sources", "models", "tiers", "statusline")
 GATEWAY_KEYS = ("port",)
@@ -551,19 +562,22 @@ def load_gateway_extra() -> dict[str, object]:
 
 
 def _yaml_error_text(path: Path, error: yaml.YAMLError) -> str:
-    """YAML 的报错只写行列与问题，不用 `str(error)`。
+    """YAML 的报错只写行列与按异常类别给出的固定说法。
 
-    `str(error)` 带出出错的那一行原文，片段里写着上游的 key，key 所在的行写错时
-    key 会进入错误信息。
+    不用 `str(error)` 与 `error.problem`：前者带出出错的那一行原文，后者在别名、
+    标签一类的错误里引用文档里的字样；片段里写着上游的 key，写错在 key 所在的行
+    时 key 会进入错误信息。
     """
     mark = getattr(error, "problem_mark", None)
-    problem = getattr(error, "problem", None)
     if not isinstance(mark, yaml.Mark):
         return f"{path} 不是合法的 YAML"
     where = f"第 {mark.line + 1} 行第 {mark.column + 1} 列"
-    if isinstance(problem, str):
-        return f"{path} 不是合法的 YAML：{where}，{problem}"
-    return f"{path} 不是合法的 YAML：{where}"
+    kind = next(
+        (text for cls, text in _YAML_ERROR_KINDS if isinstance(error, cls)), None
+    )
+    if kind is None:
+        return f"{path} 不是合法的 YAML：{where}"
+    return f"{path} 不是合法的 YAML：{where}，{kind}"
 
 
 def load_claude_extra() -> dict[str, object]:

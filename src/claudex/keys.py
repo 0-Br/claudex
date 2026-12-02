@@ -28,8 +28,16 @@ def _body(text: str) -> str:
     return text.removesuffix("\n")
 
 
-def _read(path: Path, pattern: re.Pattern[str], missing_fix: str | None) -> str | None:
-    """读取一个 key 文件并校验；文件不存在时，`missing_fix` 为 None 则返回 None。"""
+def _read(
+    path: Path,
+    pattern: re.Pattern[str],
+    missing_fix: str | None,
+    rewrite_fix: str = "重新生成或写入这个 key",
+) -> str | None:
+    """读取一个 key 文件并校验；文件不存在时，`missing_fix` 为 None 则返回 None。
+
+    `rewrite_fix` 是文件不是普通文件或者格式不对时给出的办法。
+    """
     try:
         info = path.stat()
     except FileNotFoundError:
@@ -37,7 +45,7 @@ def _read(path: Path, pattern: re.Pattern[str], missing_fix: str | None) -> str 
             return None
         raise KeyFileError(f"key 文件 {path} 不存在", missing_fix) from None
     if not stat.S_ISREG(info.st_mode):
-        raise KeyFileError(f"{path} 不是普通文件", "删去它之后重新生成或写入 key")
+        raise KeyFileError(f"{path} 不是普通文件", f"删去它，然后{rewrite_fix}")
     mode = stat.S_IMODE(info.st_mode)
     if mode != KEY_FILE_MODE:
         raise KeyFileError(
@@ -48,7 +56,7 @@ def _read(path: Path, pattern: re.Pattern[str], missing_fix: str | None) -> str 
     if not pattern.fullmatch(body):
         raise KeyFileError(
             f"key 文件 {path} 的格式不对：应当只有一行 key，至多带一个结尾的换行",
-            "重新生成或写入这个 key",
+            rewrite_fix,
         )
     return body
 
@@ -94,7 +102,12 @@ def read_source_key(name: str) -> str | None:
         文件存在而不是普通文件、权限不是 0600，或者不是一行不含空白的 key。
     """
     _check_source_name(name)
-    return _read(paths.source_key_file(name), _SOURCE_KEY, None)
+    return _read(
+        paths.source_key_file(name),
+        _SOURCE_KEY,
+        None,
+        f"运行 claudex key set {name}，从标准输入重新给出它的 key",
+    )
 
 
 def _require_config_dir() -> None:

@@ -17,7 +17,14 @@ import pytest
 from claudex import __version__, cli, launch, paths
 from claudex.config import Config, Tier, load_config
 from claudex.gateway import process
-from conftest import CLIENT_KEY, FakeClaude, FakeGateway, Roots, free_port
+from conftest import (
+    CLIENT_KEY,
+    FakeClaude,
+    FakeGateway,
+    Roots,
+    free_port,
+    install_version,
+)
 from fake_gateway import definition
 from fake_services import FakeServices
 
@@ -400,6 +407,21 @@ def test_gateway_start_status_stop(
     assert "已停止" in capsys.readouterr().out
     assert cli.main(["gateway", "status"]) == 0
     assert "没有运行" in capsys.readouterr().out
+
+
+def test_gateway_status_after_install_without_restart(
+    gateway_ready: FakeGateway,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    install_version(roots.gateway_versions, paths.gateway_link(), "0.0.2-test")
+    capsys.readouterr()
+    assert cli.main(["gateway", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "已安装的版本：0.0.2-test" in out
+    assert f"运行中的版本：{gateway_ready.version}" in out
+    assert "claudex gateway restart" in out
 
 
 def test_gateway_restart_with_yes(

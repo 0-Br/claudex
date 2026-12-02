@@ -607,6 +607,24 @@ def test_gateway_extra_syntax_error_on_key_line_hides_key(tmp_path: Path) -> Non
     assert "第 5 行" in error.message
 
 
+@pytest.mark.parametrize("prefix", ["*", "!"])
+def test_gateway_extra_alias_or_tag_error_hides_key(
+    tmp_path: Path, prefix: str
+) -> None:
+    # 以 * 起头被读成未定义的别名、以 ! 起头被读成未知的标签，PyYAML 的说明会引用它
+    secret = "VISIBLEPLACEHOLDERKEY123"
+    text = (
+        "api-keys:\n"
+        "  openai-compatibility:\n"
+        "    - name: mine\n"
+        "      api-key-entries:\n"
+        f"        - api-key: {prefix}{secret}\n"
+    )
+    error = _extra_error(tmp_path / "config", text)
+    assert secret not in _full_message(error)
+    assert "第 5 行" in error.message
+
+
 # --------------------------------------------------------------------------
 # claude.extra.json
 

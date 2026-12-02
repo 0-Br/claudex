@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
-from claudex import cli, config, launch, paths, view
+from claudex import cli, config, doctor, launch, paths, view
 from claudex import lineup as lineup_module
 from claudex.config import Config, Tier
 from claudex.effort import EffortLevel
@@ -286,7 +287,7 @@ def test_settings_helpers_and_statusline(cfg: Config) -> None:
     assert isinstance(status_line, dict)
     assert status_line["type"] == "command"
     assert sys.executable in status_line["command"]
-    # -P：不把会话的当前目录放进 sys.path，项目里同名的包不会顶替安装的 claudex
+    # -P：不把当前目录放进 sys.path，当前目录里同名的包不会顶替安装的 claudex
     assert status_line["command"].endswith(" -P -m claudex.statusline")
 
 
@@ -831,18 +832,18 @@ def test_fragment_error_before_any_request(
     del ready
 
 
-@pytest.mark.parametrize("executable", [False, True])
+@pytest.mark.parametrize("present_not_executable", [False, True])
 def test_client_key_helper_checked(
     ready: object,
     fake_gateway: FakeGateway,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    executable: bool,
+    present_not_executable: bool,
 ) -> None:
-    # 不在或不可执行时，会话里的每个请求都取不到 key；启动时就报错
+    # 不在（False）或在而不可执行（True）时，会话里的每个请求都取不到 key；启动时就报错
     helper = tmp_path / "helper-dir" / "claudex-client-key"
-    if executable:
+    if present_not_executable:
         helper.parent.mkdir()
         helper.write_text("#!/bin/sh\n", encoding="utf-8")
         helper.chmod(0o644)
@@ -851,6 +852,59 @@ def test_client_key_helper_checked(
     assert cli.main([]) == 1
     assert str(helper) in capsys.readouterr().err
     assert fake_gateway.requests() == []
+    del ready
+
+
+@pytest.mark.parametrize("broken", ["mode", "format"])
+def test_unused_source_with_bad_key_skipped(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+    broken: str,
+) -> None:
+    # 四档没有用到的来源：不中止启动，从网关配置里略去，由诊断报告并给出改正的命令
+    spare = roots.config / "keys" / "spare.key"
+    if broken == "mode":
+        spare.write_text("sk-test-spare-placeholder\n", encoding="utf-8")
+        spare.chmod(0o644)
+    else:
+        spare.write_text("sk-test spare placeholder\n", encoding="utf-8")
+        spare.chmod(0o600)
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert len(fake_claude.runs()) == 1
+    document = yaml.safe_load(paths.gateway_config_file().read_text(encoding="utf-8"))
+    names = [
+        entry["name"] for group in document["api-keys"].values() for entry in group
+    ]
+    assert "oa" in names
+    assert "spare" not in names
+    findings = [
+        f for f in doctor.run(paths.config_file(), fix=False) if str(spare) in f.message
+    ]
+    assert findings
+    assert all(f.level == "warn" for f in findings)
+    expected = "chmod 600" if broken == "mode" else "claudex key set spare"
+    assert any(expected in (f.fix or "") for f in findings)
+    assert all("placeholder" not in f"{f.message} {f.fix}" for f in findings)
+    del ready
+
+
+def test_used_source_with_bad_key_aborts(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+) -> None:
+    used = roots.config / "keys" / "oa.key"
+    used.chmod(0o644)
+    code, _out, err = _run(run_claudex)
+    assert code == 1
+    assert str(used) in err
+    assert fake_gateway.requests() == []
+    _assert_not_started(fake_claude)
     del ready
 
 

@@ -2,15 +2,15 @@
 
 安装（`install`，由夹具 `fake_gateway` 调用）：“网关的各个版本”目录下以版本命名的
 子目录里放 `cli-proxy-api`，它是指向真实 Python 解释器的链接；“网关的链接”目录里的
-`cli-proxy-api` 指向它。链接目录的上一级放 `pyvenv.cfg` 与 `lib/pythonX.Y/
-site-packages`，使经链接启动的解释器按一个独立的虚拟环境运行；其中的
-`sitecustomize.py` 在解释器初始化时读到原始的命令行，就运行本模块的 `main`
-并直接结束进程。这样 `/proc/<pid>/exe` 与链接解析之后是同一个文件，身份的核对
-照常生效，仓库里也不需要编译器。
+`cli-proxy-api` 指向它。链接目录的上一级与版本目录里各放一份 `pyvenv.cfg` 与
+`lib/pythonX.Y/site-packages`（`make_env`），使经链接启动或直接运行版本目录里的
+文件时，解释器都按一个独立的虚拟环境运行；其中的 `sitecustomize.py` 在解释器
+初始化时读到原始的命令行，就运行本模块的 `main` 并直接结束进程。这样
+`/proc/<pid>/exe` 与链接解析之后是同一个文件，身份的核对照常生效，仓库里也不
+需要编译器。
 
-两条限制：只能经“网关的链接”启动，直接运行版本目录里的文件不会进入虚拟环境；
-命令行的第一个参数必须以 `-c` 起头（例如 `-config <文件>` 写在最前），因为解释器
-先按自己的选项解析命令行，`-a` 一类的开头会被解释器拒绝。
+一条限制：命令行的第一个参数必须以 `-c` 起头（例如 `-config <文件>` 写在最前），
+因为解释器先按自己的选项解析命令行，`-a` 一类的开头会被解释器拒绝。
 
 运行时的行为：
 
@@ -197,10 +197,18 @@ def install(versions_dir: Path, bin_dir: Path, version: str) -> Path:
     executable = versions_dir / version / BINARY_NAME
     executable.parent.mkdir(parents=True, exist_ok=True)
     executable.symlink_to(interpreter)
+    make_env(executable.parent)
     bin_dir.mkdir(parents=True, exist_ok=True)
     link = bin_dir / BINARY_NAME
     link.symlink_to(executable)
-    prefix = bin_dir.parent
+    make_env(bin_dir.parent)
+    return link
+
+
+def make_env(prefix: Path) -> None:
+    """在 `prefix` 放 `pyvenv.cfg` 与 site-packages，使 `prefix` 或它下一级目录里的
+    解释器入口按假网关的虚拟环境运行。"""
+    interpreter = Path(sys.executable).resolve()
     python = f"python{sys.version_info.major}.{sys.version_info.minor}"
     (prefix / "pyvenv.cfg").write_text(
         f"home = {interpreter.parent}\ninclude-system-site-packages = false\n",
@@ -214,7 +222,6 @@ def install(versions_dir: Path, bin_dir: Path, version: str) -> Path:
         encoding="utf-8",
     )
     (site_packages / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
-    return link
 
 
 def fake_hash(secret: str) -> str:

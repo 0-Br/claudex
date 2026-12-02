@@ -22,6 +22,7 @@ from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
 from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
+from fake_gateway import make_env
 from fake_services import FakeServices
 
 type WriteConfig = Callable[[str], Path]
@@ -259,7 +260,13 @@ def _copied_version(roots: Roots, version: str) -> Path:
     shutil.copy2(Path(sys.executable).resolve(), executable)
     with executable.open("ab") as stream:
         stream.write(version.encode("ascii"))
+    make_env(executable.parent)
     return executable
+
+
+def _argv0(pid: int) -> str:
+    """进程的命令行里第一个参数，即实际执行的路径。"""
+    return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
 
 
 def _point_link(target: Path) -> None:
@@ -280,15 +287,26 @@ def test_restart_after_upgrade_runs_new_version(
     first = process.ensure_running(cfg, {})
     assert first.pid is not None
     assert Path(f"/proc/{first.pid}/exe").readlink() == old
+    # 直接执行记下的版本文件，记录与实际进程之间没有链接改指的窗口
+    assert _argv0(first.pid) == str(old)
     _point_link(new)
-    assert process.status(cfg).version == "0.0.1-old"
+    upgraded = process.status(cfg)
+    assert (upgraded.installed_version, upgraded.running_version) == (
+        "0.0.2-new",
+        "0.0.1-old",
+    )
     assert process.stop(cfg) is True
     assert not _alive(first.pid)
+    assert process.status(cfg).running_version is None
     second = process.ensure_running(cfg, {})
     assert second.started is True
     assert second.pid is not None
     assert Path(f"/proc/{second.pid}/exe").readlink() == new
-    assert process.status(cfg).version == "0.0.2-new"
+    restarted = process.status(cfg)
+    assert (restarted.installed_version, restarted.running_version) == (
+        "0.0.2-new",
+        "0.0.2-new",
+    )
 
 
 def test_stop_without_gateway(cfg: Config) -> None:
@@ -302,14 +320,16 @@ def test_status_running(cfg: Config, fake_gateway: FakeGateway) -> None:
     assert current.pid == running.pid
     assert current.port == cfg.port
     assert current.binary == paths.gateway_link()
-    assert current.version == fake_gateway.version
+    assert current.installed_version == fake_gateway.version
+    assert current.running_version == fake_gateway.version
     assert current.healthy is True
 
 
 def test_status_stopped(cfg: Config, fake_gateway: FakeGateway) -> None:
     current = process.status(cfg)
     assert (current.running, current.pid, current.healthy) == (False, None, False)
-    assert current.version == fake_gateway.version
+    assert current.installed_version == fake_gateway.version
+    assert current.running_version is None
 
 
 def test_status_without_binary(
@@ -318,4 +338,8 @@ def test_status_without_binary(
     write_keys()
     cfg = config.load_config(write_config(_config_text(free_port())))
     current = process.status(cfg)
-    assert (current.binary, current.version, current.running) == (None, None, False)
+    assert (current.binary, current.installed_version, current.running) == (
+        None,
+        None,
+        False,
+    )

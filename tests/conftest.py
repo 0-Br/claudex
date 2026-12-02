@@ -31,13 +31,15 @@ from pathlib import Path
 import pytest
 
 from fake_claude import RECORD_ENV
-from fake_gateway import DATA_NAME, LOG_NAME, install
+from fake_gateway import DATA_NAME, LOG_NAME, install, make_env
 from fake_services import FakeServices, running_service
 
 # 伪造的本机 key：一眼可见的占位值，格式合乎要求
 CLIENT_KEY = "a" * 64
 MANAGEMENT_KEY = "b" * 64
 FAKE_GATEWAY_VERSION = "0.0.1-test"
+# 子进程的代理：不可达的本机端口，经它的请求立即失败
+BLOCKED_PROXY = "http://127.0.0.1:9"
 _CLEARED_PREFIXES = ("ANTHROPIC_", "CLAUDEX_")
 _CLEARED_NAMES = (
     "CLAUDE_CONFIG_DIR",
@@ -135,6 +137,34 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+def subprocess_env() -> dict[str, str]:
+    """子进程用的环境：本用例的环境，代理变量指向不可达的本机端口。
+
+    子进程不受 `no_external_urls` 的改指，所以发往外部的请求一律经这个代理而
+    立即失败，不会联网；`NO_PROXY` 只放过本机，使本机的假服务照常可达。
+    """
+    env = dict(os.environ)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[name] = env[name.lower()] = BLOCKED_PROXY
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    return env
+
+
+def install_version(versions_dir: Path, link: Path, version: str) -> Path:
+    """再装一个假网关的版本并把网关的链接改指它，像 `gateway install` 那样。
+
+    新版本的文件同样指向解释器，所以已经在运行的旧版本照样认得出；返回版本文件。
+    """
+    executable = versions_dir / version / link.name
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.symlink_to(Path(sys.executable).resolve())
+    make_env(executable.parent)
+    temporary = link.with_name(f".{link.name}.switch")
+    temporary.symlink_to(executable)
+    temporary.replace(link)
+    return executable
 
 
 def _build_main_claude(home: Path) -> None:
@@ -346,20 +376,13 @@ def run_claudex() -> Callable[..., subprocess.CompletedProcess[str]]:
     """返回一个函数：以子进程运行 `python -m claudex.cli <参数>`，环境是本用例的环境。
 
     启动会话的路径最后 `exec` 一个程序，只能在子进程里测；`input` 是标准输入的文本。
-    子进程不受 `no_external_urls` 的改指，所以代理变量指向不可达的本机端口：发往外部的
-    请求立即失败而不会联网；claudex 对本机网关的请求不经代理，不受影响。
+    环境见 `subprocess_env`。以 `-P` 运行，当前目录里的同名包不会顶替被测的 claudex。
     """
-    blocked = "http://127.0.0.1:9"
 
     def run(*args: str, input: str | None = None) -> subprocess.CompletedProcess[str]:  # noqa: A002  与 subprocess.run 的参数同名
-        env = dict(os.environ)
-        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-            env[name] = env[name.lower()] = blocked
-        env.pop("NO_PROXY", None)
-        env.pop("no_proxy", None)
         return subprocess.run(
-            [sys.executable, "-m", "claudex.cli", *args],
-            env=env,
+            [sys.executable, "-P", "-m", "claudex.cli", *args],
+            env=subprocess_env(),
             input=input,
             stdin=None if input is not None else subprocess.DEVNULL,
             capture_output=True,
