@@ -28,6 +28,7 @@ from claudex.config import (
     load_config,
     load_gateway_extra,
     parse_ref,
+    profile_defaults,
 )
 from claudex.gateway import process, render
 from claudex.gateway.client import GatewayClient
@@ -194,8 +195,24 @@ def _check_mode(
         )
 
 
+def _default_sources(config: Config) -> set[str]:
+    """各 profile 定得出的默认所在的来源：key 有问题时选中这个 profile 的启动中止。"""
+    result: set[str] = set()
+    for name in config.profiles:
+        refs = profile_defaults(config, name).refs.values()
+        result.update(parse_ref(ref)[0] for ref in refs)
+    return result
+
+
 def _used_sources(config: Config) -> set[str]:
-    return {parse_ref(ref)[0] for ref in config.tiers.refs.values()}
+    """全部 profile 的默认与成员所在来源的并集，只用于报告。"""
+    result: set[str] = set()
+    for profile in config.profiles.values():
+        result.update(profile.sources)
+        result.update(
+            parse_ref(ref)[0] for ref in (*profile.models, *profile.defaults.values())
+        )
+    return result | _default_sources(config)
 
 
 def _section_keys(ctx: _Context) -> None:
@@ -229,34 +246,32 @@ def _section_keys(ctx: _Context) -> None:
     if config is None:
         _add(ctx, section, "info", "配置读不到，没有检查来源的 key 与登录")
         return
+    defaults = _default_sources(config)
     used = _used_sources(config)
     for source in config.sources.values():
         if source.type in GENERIC_TYPES:
-            # 四档用到的来源 key 不可用时启动中止；没用到的只是不写进网关配置
-            level: Level = "fail" if source.name in used else "warn"
+            # key 不可用的来源都不写进网关配置；某个 profile 的默认在这个来源上时，
+            # 选中那个 profile 的启动中止，记 fail（profile 设计 1.4）
+            level: Level = "fail" if source.name in defaults else "warn"
+            if source.name in defaults:
+                usage = "，某个 profile 的默认用到它，选中那个 profile 的启动会中止"
+            elif source.name in used:
+                usage = "，只有 profile 里不当默认的成员用到它，它不写进网关配置"
+            else:
+                usage = "，没有 profile 用到它，它不写进网关配置"
             path = paths.source_key_file(source.name)
             _check_mode(ctx, section, path, FILE_MODE, level)
             try:
                 key = keys.read_source_key(source.name)
             except ClaudexError as error:
-                unused_note = (
-                    ""
-                    if source.name in used
-                    else f"；四档没有用到来源 {source.name}，它不写进网关配置"
-                )
-                _add(ctx, section, level, error.message + unused_note, error.fix)
+                _add(ctx, section, level, error.message + "；" + usage[1:], error.fix)
                 continue
             if key is None:
                 _add(
                     ctx,
                     section,
                     level,
-                    f"来源 {source.name} 没有 key 文件"
-                    + (
-                        "，四档用到了它"
-                        if source.name in used
-                        else "，这样的来源不写进网关配置"
-                    ),
+                    f"来源 {source.name} 没有 key 文件{usage}",
                     f"运行 claudex key set {source.name}",
                 )
             else:
@@ -395,7 +410,7 @@ def _section_gateway(ctx: _Context) -> None:
 
 
 # -----------------------------------------------------------------------------
-# 模型与四档
+# 模型与 profile
 
 
 def _section_models(ctx: _Context) -> None:
@@ -459,37 +474,75 @@ def _section_models(ctx: _Context) -> None:
                 )
 
 
-def _section_tiers(ctx: _Context) -> None:
-    section = "四档"
-    config, found = ctx.config, ctx.found
-    if config is None or found is None:
-        _add(ctx, section, "info", "配置或清单取不到，没有检查四档")
-        return
+def _check_profile(
+    ctx: _Context, config: Config, found: lineup.Lineup, name: str
+) -> None:
+    """按 profile 设计 1.2 核对一个 profile 四个级别的默认，以及它们在不在清单里。"""
+    section = "profile"
+    profile = config.profiles[name]
+    option = "" if name == config.default_profile else f"--profile {name} "
+    result = profile_defaults(config, name)
     for tier in TIERS:
-        ref = config.tiers.refs[tier]
+        error = result.unresolved.get(tier)
+        if error is not None:
+            _add(ctx, section, "fail", error.message, error.fix)
+            continue
+        ref = result.refs[tier]
         if found.get(ref) is not None:
-            _add(ctx, section, "ok", f"{tier} 档：{ref}")
+            _add(ctx, section, "ok", f"profile {name} 的 {tier} 级：{ref}")
         elif ctx.client is None:
             _add(
                 ctx,
                 section,
                 "info",
-                f"{tier} 档的 {ref} 不在缓存的清单里；网关没有运行，没有核对",
+                f"profile {name} 的 {tier} 级的 {ref} 不在缓存的清单里；"
+                "网关没有运行，没有核对",
             )
         else:
             _add(
                 ctx,
                 section,
                 "fail",
-                f"{tier} 档的 {ref} 不在清单里",
-                f"改正配置，或者临时替换：claudex --{tier} <模型引用>",
+                f"profile {name} 的 {tier} 级的 {ref} 不在清单里",
+                f"改正配置，或者临时替换：claudex {option}--{tier} <模型引用>",
             )
+        own = result.borrowed.get(tier)
+        if own is not None:
+            _add(
+                ctx,
+                section,
+                "info",
+                f"profile {name} 的 {tier} 级借用 {own} 级的模型 {ref}",
+            )
+    main_ref = result.refs.get(profile.main)
+    main_text = f"：{main_ref}" if main_ref is not None else "，这个级别定不出默认"
     _add(
         ctx,
         section,
         "info",
-        f"主模型取 {config.tiers.main} 档：{config.tiers.refs[config.tiers.main]}",
+        f"profile {name} 的主模型取 {profile.main} 级{main_text}",
     )
+
+
+def _section_profiles(ctx: _Context) -> None:
+    section = "profile"
+    config, found = ctx.config, ctx.found
+    if config is None or found is None:
+        _add(ctx, section, "info", "配置或清单取不到，没有检查 profile")
+        return
+    _add(ctx, section, "info", f"默认的 profile 是 {config.default_profile}")
+    for name in config.profiles:
+        _check_profile(ctx, config, found, name)
+    untiered = [m.ref for m in found.models if launch.model_tier(config, m.ref) is None]
+    if untiered:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"清单里没有级别的模型：{'、'.join(untiered)}；它们可以在 /model 里选，"
+            "不能成为 profile 的默认",
+            '需要它当某个级别的默认时，在 [models."<引用>"] 里写 tier',
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -674,7 +727,7 @@ _SECTIONS: tuple[tuple[str, Callable[[_Context], None]], ...] = (
     ("key 与登录", _section_keys),
     ("网关", _section_gateway),
     ("模型", _section_models),
-    ("四档", _section_tiers),
+    ("profile", _section_profiles),
     ("Claude Code", _section_claude),
     ("视图", _section_view),
 )

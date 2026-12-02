@@ -1,13 +1,16 @@
 """`claudex.toml` 的解析与校验，两份可选片段的读取，模型引用的解析。
 
 这里只做结构的校验与引用的解析，不访问网络。任何一层出现不认识的键、不合规则的
-取值都抛 `ConfigError`，消息写明文件、键的位置与期望；0.1 的键另写明 0.2 的写法。
+取值都抛 `ConfigError`，消息写明文件、键的位置与期望；旧版本的键另写明现在的写法。
+profile 各级别的默认由 `profile_defaults` 按配置确定，定不出不是结构错误，只拦下
+选中这个 profile 的启动（设计 1.1 规则 5、1.2）。
 """
 
+import fnmatch
 import json
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast, get_args
@@ -43,11 +46,20 @@ _YAML_ERROR_KINDS: tuple[tuple[type[yaml.YAMLError], str], ...] = (
     (ConstructorError, "有无法识别的标签；以 ! 起头的取值要加引号"),
 )
 
-TOP_KEYS = ("compact_factor", "gateway", "sources", "models", "tiers", "statusline")
+TOP_KEYS = (
+    "compact_factor",
+    "gateway",
+    "sources",
+    "models",
+    "default_profile",
+    "profiles",
+    "statusline",
+)
 GATEWAY_KEYS = ("port",)
 STATUSLINE_KEYS = ("renderer", "extras")
-MODEL_KEYS = ("context", "efforts", "name", "price", "input", "behaves_as")
-TIER_KEYS = ("main", *TIERS)
+MODEL_KEYS = ("context", "efforts", "name", "price", "input", "behaves_as", "tier")
+PROFILE_KEYS = ("sources", "models", "main", *TIERS)
+UPGRADE_HINT = "0.3 起级别写在 [models] 的 tier 里，见 README 的升级一节"
 SOURCE_KEYS: dict[SourceType, tuple[str, ...]] = {
     "codex": ("type", "models", "exclude"),
     "antigravity": ("type", "models", "exclude"),
@@ -55,15 +67,12 @@ SOURCE_KEYS: dict[SourceType, tuple[str, ...]] = {
     "openai": ("type", "base_url", "models"),
     "anthropic": ("type", "base_url", "models"),
 }
-# 0.1 的顶层键与 0.2 里对应的写法
+# 旧版本的顶层键与现在对应的写法
 OLD_TOP_KEYS = {
-    "default_profile": (
-        "0.2 没有 profile：四档写在 [tiers] 表里（fable、opus、sonnet、haiku，可选的 "
-        "main 指明主模型取哪一档），临时换模型用启动选项 --model、--fable 等"
-    ),
-    "profiles": (
-        "0.2 没有 profile：一份配置只有一张 [tiers] 表（fable、opus、sonnet、haiku，"
-        "可选的 main），临时换模型用启动选项 --model、--fable 等"
+    "tiers": (
+        "改为 [profiles.<名>]：fable、opus、sonnet、haiku 四个级别的键与 main 原样"
+        '搬进去；再给作为默认的模型在 [models."<引用>"] 里写 tier = "<级别>"，'
+        "见 README 的升级一节"
     ),
     "mcp_deny": "0.2 去掉了 mcp_deny：需要时在启动命令的 -- 之后写 claude 自己的选项",
     "compact_window_factor": "0.2 里这个键改名为 compact_factor",
@@ -129,7 +138,7 @@ class Source:
 class ModelOverride:
     """`[models."<引用>"]` 里逐模型的例外，没有写的项为 None。
 
-    `efforts` 是空元组时表示模型不支持推理档位。
+    `efforts` 是空元组时表示模型不支持推理档位；`tier` 是模型的级别。
     """
 
     context: int | None
@@ -138,14 +147,34 @@ class ModelOverride:
     price: str | None
     input: tuple[str, ...] | None
     behaves_as: str | None
+    tier: Tier | None
 
 
 @dataclass(frozen=True)
-class Tiers:
-    """四档各落到的模型引用，以及主模型取哪一档。"""
+class Profile:
+    """一个 profile：成员的三种写法、主模型取哪一个级别、各级别写明的默认。
 
+    `defaults` 只含写明的级别；没有写明的级别由 `profile_defaults` 从成员里确定。
+    """
+
+    name: str
+    sources: tuple[str, ...]
+    models: tuple[str, ...]
     main: Tier
+    defaults: Mapping[Tier, str]
+
+
+@dataclass(frozen=True)
+class ProfileDefaults:
+    """一个 profile 各级别的默认（设计 1.2）。
+
+    `refs` 是定出的级别与模型引用；`borrowed` 是写明的默认里级别与模型自身的级别
+    不同的，值是模型自身的级别；`unresolved` 是定不出的级别与原因。
+    """
+
     refs: Mapping[Tier, str]
+    borrowed: Mapping[Tier, Tier]
+    unresolved: Mapping[Tier, ConfigError]
 
 
 @dataclass(frozen=True)
@@ -156,7 +185,8 @@ class Config:
     port: int
     sources: Mapping[str, Source]
     models: Mapping[str, ModelOverride]
-    tiers: Tiers
+    profiles: Mapping[str, Profile]
+    default_profile: str
     renderer: str | None
     extras: Extras
 
@@ -371,7 +401,9 @@ def _override(
                 "0.1 的键在 0.2 里改了名", f"改写成 {OLD_MODEL_KEYS[key]}"
             )
     _check_keys(table, MODEL_KEYS, where)
-    context = efforts = name = price = input_types = behaves_as = None
+    context = efforts = name = price = input_types = behaves_as = tier = None
+    if "tier" in table:
+        tier = _tier(table["tier"], where / "tier")
     if "context" in table:
         context = _int(table["context"], where / "context", 1, None)
     if "efforts" in table:
@@ -389,30 +421,175 @@ def _override(
         input_types = _text_list(table["input"], where / "input", allow_empty=False)
     if "behaves_as" in table:
         behaves_as = _text(table["behaves_as"], where / "behaves_as")
-    return ModelOverride(context, efforts, name, price, input_types, behaves_as)
+    return ModelOverride(context, efforts, name, price, input_types, behaves_as, tier)
 
 
-def _tiers(value: object, where: _Where, sources: Mapping[str, Source]) -> Tiers:
-    if value is None:
+def _tier(value: object, where: _Where) -> Tier:
+    if value not in TIERS:
+        raise where.fail(f"取值 {value!r} 不是级别名", f"取 {'、'.join(TIERS)} 之一")
+    return cast("Tier", value)
+
+
+def _profile(
+    name: str, value: object, where: _Where, sources: Mapping[str, Source]
+) -> Profile:
+    if not _NAME.fullmatch(name):
         raise where.fail(
-            "缺少四档表",
-            "写一张 [tiers] 表，填写 fable、opus、sonnet、haiku 四档的模型引用",
+            f"profile 名 {name!r} 不合规则", "profile 名只用小写字母、数字与连字符"
         )
     table = _table(value, where)
-    _check_keys(table, TIER_KEYS, where)
-    refs: dict[Tier, str] = {}
-    for tier in TIERS:
-        if tier not in table:
-            raise (where / tier).fail(
-                "四档都必须填写", f'写成 {tier} = "<来源名>/<模型 id>"'
-            )
-        refs[tier] = _ref(table[tier], where / tier, sources)
-    main = table.get("main", DEFAULT_MAIN_TIER)
-    if main not in TIERS:
-        raise (where / "main").fail(
-            f"取值 {main!r} 不是档位名", f"取 {'、'.join(TIERS)} 之一"
+    _check_keys(table, PROFILE_KEYS, where)
+    member_sources: tuple[str, ...] = ()
+    if "sources" in table:
+        member_sources = _text_list(
+            table["sources"], where / "sources", allow_empty=False
         )
-    return Tiers(cast("Tier", main), refs)
+        for index, source in enumerate(member_sources):
+            if source not in sources:
+                known = "、".join(sources) or "（没有）"
+                raise (where / "sources" / index).fail(
+                    f"配置里没有来源 {source!r}", f"已有的来源是 {known}"
+                )
+    models: tuple[str, ...] = ()
+    if "models" in table:
+        models = _text_list(table["models"], where / "models", allow_empty=False)
+        for index, ref in enumerate(models):
+            _ref(ref, where / "models" / index, sources)
+    defaults: dict[Tier, str] = {
+        tier: _ref(table[tier], where / tier, sources)
+        for tier in TIERS
+        if tier in table
+    }
+    main = _tier(table.get("main", DEFAULT_MAIN_TIER), where / "main")
+    if not member_sources and not models and not defaults:
+        raise where.fail(
+            "profile 没有成员",
+            "写 sources（来源名的列表）、models（模型引用的列表），"
+            "或者 fable、opus、sonnet、haiku 中写明默认的级别",
+        )
+    return Profile(name, member_sources, models, main, defaults)
+
+
+def _profiles(
+    value: object, where: _Where, sources: Mapping[str, Source]
+) -> dict[str, Profile]:
+    fix = (
+        "至少写一个 [profiles.<名>]，列出成员（sources、models）"
+        "或者写明 fable、opus、sonnet、haiku 各级别的默认"
+    )
+    if value is None:
+        raise where.fail("缺少 profile", fix)
+    table = _table(value, where)
+    if not table:
+        raise where.fail("没有任何 profile", fix)
+    return {
+        name: _profile(name, entry, where / name, sources)
+        for name, entry in table.items()
+    }
+
+
+def _default_profile(
+    value: object, where: _Where, profiles: Mapping[str, Profile]
+) -> str:
+    names = "、".join(profiles)
+    if value is None:
+        if len(profiles) == 1:
+            return next(iter(profiles))
+        raise where.fail(
+            "有两个以上 profile 时必须写 default_profile",
+            f'在顶层写 default_profile = "<名>"，取 {names} 之一',
+        )
+    name = _text(value, where)
+    if name not in profiles:
+        raise where.fail(f"没有名为 {name!r} 的 profile", f"取 {names} 之一")
+    return name
+
+
+# -----------------------------------------------------------------------------
+# 各级别的默认
+
+
+def is_member(config: Config, profile: Profile, ref: str) -> bool:
+    """按配置判定模型是不是 profile 的成员（设计 1.2 第 2 条），不看清单。
+
+    引用在 `models` 里或者是写明的默认时是成员；来源在 `sources` 里时，还要通过
+    这个来源的 `models` 或 `exclude` 的选择。
+    """
+    if ref in profile.models or ref in profile.defaults.values():
+        return True
+    source_name, upstream = parse_ref(ref)
+    if source_name not in profile.sources:
+        return False
+    source = config.sources[source_name]
+    if source.models is not None:
+        return upstream in source.models
+    return not any(fnmatch.fnmatchcase(upstream, pattern) for pattern in source.exclude)
+
+
+def profile_defaults(
+    config: Config, name: str, *, skip: Collection[Tier] = ()
+) -> ProfileDefaults:
+    """按配置确定一个 profile 各级别的默认，不访问网络（设计 1.2）。
+
+    参数
+    ----------
+    config : Config
+        校验之后的配置。
+    name : str
+        profile 名，必须是配置里已有的。
+    skip : Collection[Tier]
+        不需要确定的级别，例如被启动选项替换的级别。
+
+    返回
+    ----------
+    ProfileDefaults
+        定出的级别、借用与定不出的原因；`skip` 里的级别三者都不出现。
+
+    说明
+    ----------
+    写明的默认取写明的模型，它必须在 `[models]` 里带级别，级别不同时算借用；
+    没有写明的级别取成员里标为这个级别的唯一一个模型，零个或几个都定不出。
+    """
+    profile = config.profiles[name]
+    refs: dict[Tier, str] = {}
+    borrowed: dict[Tier, Tier] = {}
+    unresolved: dict[Tier, ConfigError] = {}
+    for tier in TIERS:
+        if tier in skip:
+            continue
+        written = profile.defaults.get(tier)
+        if written is not None:
+            override = config.models.get(written)
+            own = override.tier if override is not None else None
+            if own is None:
+                unresolved[tier] = ConfigError(
+                    f"profile {name} 的 {tier} 级写明的默认 {written} 没有级别",
+                    f'在 [models."{written}"] 里写 tier = "<级别>"；{UPGRADE_HINT}',
+                )
+                continue
+            refs[tier] = written
+            if own != tier:
+                borrowed[tier] = own
+            continue
+        candidates = [
+            ref
+            for ref, override in config.models.items()
+            if override.tier == tier and is_member(config, profile, ref)
+        ]
+        if len(candidates) == 1:
+            refs[tier] = candidates[0]
+        elif not candidates:
+            unresolved[tier] = ConfigError(
+                f"profile {name} 的成员里没有标为 {tier} 级的模型",
+                f'写明用哪个：在 [profiles.{name}] 里写 {tier} = "<模型引用>"',
+            )
+        else:
+            unresolved[tier] = ConfigError(
+                f"profile {name} 的成员里标为 {tier} 级的模型有几个："
+                + "、".join(candidates),
+                f'写明用哪一个：在 [profiles.{name}] 里写 {tier} = "<模型引用>"',
+            )
+    return ProfileDefaults(refs, borrowed, unresolved)
 
 
 def _compact_factor(value: object, where: _Where) -> float:
@@ -427,7 +604,7 @@ def _parse(data: dict[str, object], file: Path) -> Config:
     root = _Where(file)
     for key in data:
         if key in OLD_TOP_KEYS:
-            raise (root / key).fail("0.1 的键在 0.2 里不再使用", OLD_TOP_KEYS[key])
+            raise (root / key).fail("旧版本的键，现在不再使用", OLD_TOP_KEYS[key])
     _check_keys(data, TOP_KEYS, root)
     compact_factor = DEFAULT_COMPACT_FACTOR
     if "compact_factor" in data:
@@ -460,8 +637,20 @@ def _parse(data: dict[str, object], file: Path) -> Config:
         where = root / "models"
         for ref, entry in _table(data["models"], where).items():
             models[ref] = _override(ref, entry, where / ref, sources)
-    tiers = _tiers(data.get("tiers"), root / "tiers", sources)
-    return Config(compact_factor, port, sources, models, tiers, renderer, extras)
+    profiles = _profiles(data.get("profiles"), root / "profiles", sources)
+    default_profile = _default_profile(
+        data.get("default_profile"), root / "default_profile", profiles
+    )
+    return Config(
+        compact_factor,
+        port,
+        sources,
+        models,
+        profiles,
+        default_profile,
+        renderer,
+        extras,
+    )
 
 
 def load_config(path: Path) -> Config:

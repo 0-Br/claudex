@@ -28,13 +28,13 @@ from fake_services import FakeServices
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
-TIERS = "[tiers]\n" + "".join(
+PROFILE = "[profiles.main]\n" + "".join(
     f'{tier} = "sub/model-a"\n' for tier in ("fable", "opus", "sonnet", "haiku")
 )
 
 
 def _config_text(port: int) -> str:
-    return f'[gateway]\nport = {port}\n[sources.sub]\ntype = "codex"\n' + TIERS
+    return f'[gateway]\nport = {port}\n[sources.sub]\ntype = "codex"\n' + PROFILE
 
 
 def _alive(pid: int) -> bool:

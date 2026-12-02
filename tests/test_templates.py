@@ -1,8 +1,13 @@
 """起步文件、示例与 bash 补全。"""
 
+import os
+import shlex
+import subprocess
 import tomllib
 from importlib import resources
 from pathlib import Path
+
+import pytest
 
 from claudex import cli, config
 from conftest import Roots
@@ -19,7 +24,10 @@ def test_starter_parses(tmp_path: Path) -> None:
     path = tmp_path / "claudex.toml"
     path.write_text(_template("claudex.toml"), encoding="utf-8")
     loaded = config.load_config(path)
-    assert loaded.tiers.refs
+    for name in loaded.profiles:
+        result = config.profile_defaults(loaded, name)
+        assert set(result.refs) == set(config.TIERS), name
+        assert result.unresolved == {}
 
 
 def test_starter_covers_every_key() -> None:
@@ -27,7 +35,8 @@ def test_starter_covers_every_key() -> None:
     assert set(data) == set(config.TOP_KEYS)
     assert set(data["gateway"]) == set(config.GATEWAY_KEYS)
     assert set(data["statusline"]) == set(config.STATUSLINE_KEYS)
-    assert set(data["tiers"]) == set(config.TIER_KEYS)
+    profile_keys = {key for entry in data["profiles"].values() for key in entry}
+    assert profile_keys == set(config.PROFILE_KEYS)
     source_keys = {key for source in data["sources"].values() for key in source}
     assert source_keys == {"type", "models", "exclude", "base_url"}
     source_types = {source["type"] for source in data["sources"].values()}
@@ -65,6 +74,40 @@ def test_completion_knows_commands_and_options() -> None:
     for tier in config.TIERS:
         assert tier in script
     assert "complete -F" in script
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        (["claudex", "--profile", ""], ["daily", "sub"]),
+        (["claudex", "--fast", "--profile", "d"], ["daily"]),
+        (["claudex", "models", "--pro"], ["--profile"]),
+        (["claudex", "--pro"], ["--profile"]),
+    ],
+)
+def test_completion_profile_names(
+    roots: Roots, tmp_path: Path, words: list[str], expected: list[str]
+) -> None:
+    roots.config.mkdir(mode=0o700)
+    (roots.config / "claudex.toml").write_text(_template("claudex.toml"), "utf-8")
+    script = tmp_path / "completion.bash"
+    script.write_text(_template("completion.bash"), encoding="utf-8")
+    driver = (
+        f"source {shlex.quote(str(script))}\n"
+        f"COMP_WORDS=({' '.join(shlex.quote(word) for word in words)})\n"
+        f"COMP_CWORD={len(words) - 1}\n"
+        "_claudex\n"
+        'printf "%s\\n" "${COMPREPLY[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", driver],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "CLAUDEX_CONFIG_DIR": str(roots.config)},
+        timeout=10,
+    )
+    assert result.stdout.split() == expected
 
 
 def test_only_new_templates() -> None:

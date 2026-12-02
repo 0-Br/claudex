@@ -34,7 +34,7 @@ models = ["model-h", "model-k"]
 [models."oa/model-h"]
 efforts = ["low", "high"]
 
-[tiers]
+[profiles.main]
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"

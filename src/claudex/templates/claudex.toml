@@ -4,6 +4,9 @@
 # 自动压缩的窗口取模型上下文长度的多少，取值在 0 到 1 之间（不含 0）。可选，缺省 0.95。
 compact_factor = 0.95
 
+# 不写 --profile 启动时用哪个 profile。有两个以上 profile 时必填，只有一个时可以省略。
+default_profile = "daily"
+
 # 本机网关监听的端口。可选，缺省 8317。
 [gateway]
 port = 8317
@@ -44,13 +47,31 @@ name = "Model C"                # 显示名
 price = "vendor/model-c"        # 计价时借用的 OpenRouter 目录条目
 input = ["text", "image"]       # 接受的输入类型，只用于 openrouter 与 openai 类来源
 behaves_as = "claude-model-id"  # 让 Claude Code 按这个 Claude 型号的规格对待它
+tier = "haiku"                  # 模型的级别：fable、opus、sonnet、haiku 之一
 
-# 四档各落到哪个模型，四档都必须填写；main 指明会话启动时的主模型取哪一档，缺省 fable。
-# 临时换模型用启动选项：--model、--fable、--opus、--sonnet、--haiku、--all。
-[tiers]
-main = "fable"
-fable = "or/vendor/model-d:floor"
+[models."or/vendor/model-d:floor"]
+tier = "fable"
+
+[models."sub/model-b"]
+tier = "opus"
+
+[models."plan/model-e"]
+tier = "sonnet"
+
+# profile 是一组模型，决定 fable、opus、sonnet、haiku 四个级别各自的默认。
+# 成员是 sources 所列来源的模型、models 所列的模型与写明的默认三者的并集。
+# 没有写明的级别取成员里标为这个级别的唯一一个模型；没有或者有几个时报错，
+# 这时在 profile 里写明这个级别用哪个模型。main 指明主模型取哪一个级别，缺省 fable。
+# 启动时用 --profile <名> 选 profile；临时换模型用启动选项：
+# --model、--fable、--opus、--sonnet、--haiku、--all。
+[profiles.daily]
+models = ["or/vendor/model-d:floor", "plan/model-e", "or/vendor/model-c"]
 opus = "sub/model-b"
+
+[profiles.sub]
+sources = ["sub"]
+main = "opus"
+fable = "or/vendor/model-d:floor"
 sonnet = "plan/model-e"
 haiku = "or/vendor/model-c"
 

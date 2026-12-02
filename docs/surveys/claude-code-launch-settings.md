@@ -4,7 +4,7 @@
 
 - §1“要点”：哪些行为已经实测，哪些只有文档，哪些没有核实。
 - §2“读数怎样得到”：实验的形态，读数在什么条件下成立。
-- §3“`/model` 的清单：`modelPicker` 与四档的变量”：选择器里列出哪些行，显示名与说明从哪里来。
+- §3“`/model` 的清单：`modelPicker` 与四个级别的变量”：选择器里列出哪些行，显示名与说明从哪里来。
 - §4“不认识的模型 id、`behavesAs` 与 `modelSettings`”：网关的模型 id 按什么规格对待，怎样按模型设定压缩窗口与推理强度。
 - §5“主模型由谁决定：`model`、`ANTHROPIC_DEFAULT_MODEL` 与 `availableModels`”：几处设置同时出现时会话以哪个模型启动。
 - §6“会话里的选择保存到哪里”：`/model`、`/effort` 的保存写入哪个文件，以及能否关掉这项保存。
@@ -19,7 +19,7 @@
 
 核对：2026-12-01
 
-- `modelPicker` 写在 `--settings` 传入的文件里生效；`replaceBuiltInOptions` 为真时，`/model` 只列出 Default 一行与自己写的各行，每行的 `model` 照字面发给网关（§3“`/model` 的清单：`modelPicker` 与四档的变量”）。
+- `modelPicker` 写在 `--settings` 传入的文件里生效；`replaceBuiltInOptions` 为真时，`/model` 只列出 Default 一行与自己写的各行，每行的 `model` 照字面发给网关（§3“`/model` 的清单：`modelPicker` 与四个级别的变量”）。
 - Claude Code 不认识的模型 id 按 1000000 的窗口对待，五个推理档位照原样发出，单次输出的上限是 32000；行里写入 `behavesAs` 之后改按所写型号的规格对待。`modelSettings` 的键可以直接写成网关的模型 id，`autoCompactWindow` 与 `maxEffortLevel` 照常生效（§4“不认识的模型 id、`behavesAs` 与 `modelSettings`”）。
 - `--settings` 文件里的 `model` 优先于用户设置里的 `model`，用户设置里的 `model` 又优先于环境变量 `ANTHROPIC_DEFAULT_MODEL`；`availableModels` 一旦设置，会把不在其中的选择器行滤掉（§5“主模型由谁决定：`model`、`ANTHROPIC_DEFAULT_MODEL` 与 `availableModels`”）。
 - 文档写明 `/model` 的回车选择写入用户设置的 `model`，没有查到能关掉这次写入的开关（§6“会话里的选择保存到哪里”）。
@@ -34,7 +34,7 @@
 实测的读数取自几组实验，形态相同：一个临时的假主目录（下文写作 `<假主目录>`），其中 `.claude/` 扮演使用者的主配置目录，主目录下另有 `.claude.json`；以 `env -i` 只带必要的环境变量运行 `claude -p --settings <启动设置> --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --permission-prompts none --no-session-persistence`（权限实验另带 `--permission-prompt-tool stdio`）；`ANTHROPIC_BASE_URL` 指向同一进程里的一个假网关，代理变量指向不通的端口，并设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`（实测，2026-11-29 与 2026-12-01，Claude Code 2.1.332；来源 12、13、14、15、16）。
 
 - 选择器与窗口的读法：先经 stream-json 的控制通道发送 `initialize` 请求，读取应答里的模型清单；再发送 `get_context_usage`，读取窗口的 `maxTokens` 与 `autocompactSource`；最后发送一句用户消息，读取假网关收到的请求体（实测，2026-11-29，2.1.332；来源 12）。
-- 启动设置里四档指定为虚构的 id：`ANTHROPIC_DEFAULT_FABLE_MODEL=gw/alpha`、`_OPUS_MODEL=gw/beta`、`_SONNET_MODEL=gw/gamma`、`_HAIKU_MODEL=gw/delta`，各带一个 `_NAME`。下文各节的 `gw/…` 都指这组虚构的 id（实测，2026-11-29，2.1.332；来源 12）。
+- 启动设置里四个级别指定为虚构的 id：`ANTHROPIC_DEFAULT_FABLE_MODEL=gw/alpha`、`_OPUS_MODEL=gw/beta`、`_SONNET_MODEL=gw/gamma`、`_HAIKU_MODEL=gw/delta`，各带一个 `_NAME`。下文各节的 `gw/…` 都指这组虚构的 id（实测，2026-11-29，2.1.332；来源 12）。
 - 全部用例都以退出码 0 结束（实测，2026-11-29 与 2026-12-01，2.1.332；来源 12 至 16）。
 
 读数成立的条件有两条。其一，会话是非交互的，交互界面本身没有看过；文档写明 `-p` 模式下 `/model` 只对当前会话生效，所以保存一类的行为只能在交互会话里核对。其二，客户端不获取远端的特性开关，特性开关打开之后行为是否相同，未核实：缺少一组联网的交互会话读数，需要在真实的会话里核对。
@@ -43,7 +43,7 @@
 
 “文档”指 `code.claude.com/docs/en/` 下各页的原始 Markdown，“变更说明”指 Claude Code 仓库的 `CHANGELOG.md`；两者取得的日期写在各句的括注与文末的来源里。
 
-## 3. `/model` 的清单：`modelPicker` 与四档的变量
+## 3. `/model` 的清单：`modelPicker` 与四个级别的变量
 
 核对：2026-11-29
 
@@ -54,12 +54,12 @@
 - 值是一个对象，`options` 是一组行，每行“with a required `model` and optional `label`, `description`, and `behavesAs`”；行的 `model` “is taken verbatim, so it accepts anything `--model` accepts: an alias …, an Anthropic model ID, or a provider-format ID for … an LLM gateway”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
 - `replaceBuiltInOptions` 为真时，文档写的是“show only these rows, **Default**, and a row for the model the session is already using”，并且“Claude Code hides every other row: the built-in lineup, the rows it adds for `availableModels` entries, the models gateway discovery found, and `ANTHROPIC_CUSTOM_MODEL_OPTION`.”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
 - 实测：`replaceBuiltInOptions` 为真时，清单是 Default 一行加自己写的各行，四个档位不再各占一行；行的 `label` 与 `description` 照写，没有写 `description` 的行显示“Custom model (<id>)”（实测，2026-11-29，2.1.332；来源 12）。
-- 实测：不设 `replaceBuiltInOptions` 时，清单是 Default、四档各一行，再加自己写的行；与某一档同 id 的行不重复出现。完全不写 `modelPicker` 时只有 Default 与四档五行（实测，2026-11-29，2.1.332；来源 12）。
+- 实测：不设 `replaceBuiltInOptions` 时，清单是 Default、四个级别各一行，再加自己写的行；与某个级别同 id 的行不重复出现。完全不写 `modelPicker` 时只有 Default 与四个级别共五行（实测，2026-11-29，2.1.332；来源 12）。
 - 文档还写明 `availableModels` 仍然作用于这些行，并丢弃“a row Claude Code can't serve”；一行都不剩时“Claude Code keeps the built-in lineup”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
 
-### 3.2 四档的变量与显示名
+### 3.2 四个级别的变量与显示名
 
-四个档位的别名 `fable`、`opus`、`sonnet`、`haiku` 分别由 `ANTHROPIC_DEFAULT_FABLE_MODEL`、`_OPUS_MODEL`、`_SONNET_MODEL`、`_HAIKU_MODEL` 决定落到哪个 id；文档写明“Each value must be a full model name, or the equivalent identifier for your API provider.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。设了其中一个变量时，“the `/model` picker shows one row for that model in place of the family's built-in rows”（官方文档，2026-11-29；来源 1）。
+四个级别的别名 `fable`、`opus`、`sonnet`、`haiku` 分别由 `ANTHROPIC_DEFAULT_FABLE_MODEL`、`_OPUS_MODEL`、`_SONNET_MODEL`、`_HAIKU_MODEL` 决定落到哪个 id；文档写明“Each value must be a full model name, or the equivalent identifier for your API provider.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。设了其中一个变量时，“the `/model` picker shows one row for that model in place of the family's built-in rows”（官方文档，2026-11-29；来源 1）。
 
 - `_NAME` 与 `_DESCRIPTION` 在网关之后生效：“The `_NAME` and `_DESCRIPTION` variables also take effect when `ANTHROPIC_BASE_URL` points to an LLM gateway.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。实测中 `_NAME` 成为这一档那一行的显示名；没有设 `_DESCRIPTION` 时说明是“Custom Opus model”一类的缺省文本（实测，2026-11-29，2.1.332；来源 12）。`_DESCRIPTION` 设了之后的显示没有实测，只有文档的记载。
 - `_SUPPORTED_CAPABILITIES` 在网关之后不生效：“They have no effect behind an `ANTHROPIC_BASE_URL` gateway.”（官方文档，llm-gateway-protocol 页，2026-11-29，对照 2.1.332；来源 5）。让网关的 id 取得某个 Claude 型号的能力，文档给的办法是 `modelOverrides` 或选择器行的 `behavesAs`（官方文档，2026-11-29；来源 1、2），见 §4“不认识的模型 id、`behavesAs` 与 `modelSettings`”。
@@ -113,7 +113,7 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 | `{"gw/beta": {"effortLevel": "low"}}` | 缺省的推理强度变成 `low` |
 | `{"gw/beta": {"maxEffortLevel": "medium"}}` | `--effort xhigh` 发出的是 `medium` |
 | `{"gw/beta": {"autoCompactWindow": 150000}}` | `maxTokens` 变成 150000，`autocompactSource` 是 `settings` |
-| 会话经别名 `sonnet` 启动（`model: "sonnet"` 与 `ANTHROPIC_DEFAULT_MODEL=sonnet`），以 sonnet 档的网关 id 为键写入 `autoCompactWindow: 160000` 与 `maxEffortLevel: "medium"` | `--effort xhigh` 发出 `medium`，`maxTokens` 是 160000，来源是 `settings`；经别名选中时以网关 id 为键的条目生效 |
+| 会话经别名 `sonnet` 启动（`model: "sonnet"` 与 `ANTHROPIC_DEFAULT_MODEL=sonnet`），以 sonnet 级的网关 id 为键写入 `autoCompactWindow: 160000` 与 `maxEffortLevel: "medium"` | `--effort xhigh` 发出 `medium`，`maxTokens` 是 160000，来源是 `settings`；经别名选中时以网关 id 为键的条目生效 |
 | 行里带 `behavesAs` 的模型，以它的网关 id 为键写入 `autoCompactWindow: 170000` 与 `maxEffortLevel: "low"` | 两项都生效；带 `behavesAs` 时以网关 id 为键的条目仍然生效 |
 | 用户设置里 `modelSettings.<网关 id>.effortLevel` 为 `low`，`--settings` 文件里同一个键只写 `autoCompactWindow: 160000` | 两者合并生效：发出 `low`，窗口 160000 |
 
@@ -135,7 +135,7 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 
 Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 
-- 不设 `ANTHROPIC_DEFAULT_MODEL` 时，Default 一行解析到 opus 档指定的 id 并加上 `[1m]`（读到 `gw/beta[1m]`），与以 `model: "fable"` 启动的模型不是同一个。
+- 不设 `ANTHROPIC_DEFAULT_MODEL` 时，Default 一行解析到 opus 级指定的 id 并加上 `[1m]`（读到 `gw/beta[1m]`），与以 `model: "fable"` 启动的模型不是同一个。
 - 设置 `ANTHROPIC_DEFAULT_MODEL` 为一个别名或 id、同时不写 `model` 键时，Default 一行指向这个模型，说明里带“Set by ANTHROPIC_DEFAULT_MODEL”，会话启动的模型也是它。
 
 `availableModels` 一旦设置，不在其中的 `modelPicker` 行被滤掉；经 `--model` 选一个不在其中的 id 时，会话换成缺省的模型，没有报错（实测，2026-11-29，2.1.332；来源 12）。不设 `availableModels` 时，清单之外的 id 经 `--model` 照常可用（实测，2026-11-29，2.1.332；来源 12）。文档在 `ANTHROPIC_CUSTOM_MODEL_OPTION` 一节写的是另一种结果：“Otherwise Claude Code filters the custom entry from the picker and rejects a `--model` selection of it like any other excluded model.”（官方文档，2026-11-29，对照 2.1.332；来源 1）；变更说明 2.1.323 又写“Fixed `claude -p` silently using another model in text output when settings block the requested one; it now warns on stderr”（变更说明，2026-11-29；来源 11）。实测使用的是 stream-json 输出，读到的是换成缺省模型而不报错，与文档的“rejects”不一致；交互会话与文本输出下是拒绝、换模型还是警告，未核实，缺少这两种形态的读数。几处设置文件里的 `availableModels` 取并集去重，受管设置里设了就以受管设置为准（官方文档，2026-11-29，原文未摘录；来源 3）。
@@ -238,7 +238,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - `ANTHROPIC_CUSTOM_HEADERS` 里的头随请求带上，格式是 `Name: Value`，多条以换行分隔（官方文档，llm-gateway-connect 页，2026-11-29，原文未摘录；来源 6）。
 - Anthropic Messages 格式的网关会收到 `HEAD /api/hello` 的预热探测，配了 HTTP 代理或客户端证书时跳过（官方文档，llm-gateway-protocol 页，2026-11-29，原文未摘录；来源 5）。
 - `ANTHROPIC_BASE_URL` 指向 `api.anthropic.com` 以外的主机时，Remote Control 一类的功能被关闭：“Whenever `ANTHROPIC_BASE_URL` points at a host other than `api.anthropic.com`, Claude Code turns off features such as Remote Control, whatever the gateway forwards.”（官方文档，feature-availability 页，2026-11-29；来源 7）。
-- 网关的模型发现只保留 id 里含 `claude` 或 `anthropic` 的条目，见 §3.2“四档的变量与显示名”。
+- 网关的模型发现只保留 id 里含 `claude` 或 `anthropic` 的条目，见 §3.2“四个级别的变量与显示名”。
 
 ## 10. 状态栏的输入
 

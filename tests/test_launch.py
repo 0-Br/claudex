@@ -1,4 +1,4 @@
-"""`claudex.launch`：启动设置与记录文件、四档的选择、启动的次序与校验。
+"""`claudex.launch`：启动设置与记录文件、四个级别的选择、启动的次序与校验。
 
 生成设置的部分在进程之内测（用例名含 settings）；启动以子进程运行 claudex 的入口，
 网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
@@ -22,7 +22,7 @@ from claudex import lineup as lineup_module
 from claudex.config import Config, Tier
 from claudex.effort import EffortLevel
 from claudex.lineup import Lineup, Model, Price
-from claudex.output import LaunchError, UsageError
+from claudex.output import ConfigError, LaunchError, UsageError
 from conftest import (
     CLIENT_KEY,
     MANAGEMENT_KEY,
@@ -40,6 +40,7 @@ type RunClaudex = Callable[..., subprocess.CompletedProcess[str]]
 
 SETTINGS_CONFIG = """
 compact_factor = 0.95
+default_profile = "main"
 
 [gateway]
 port = 18600
@@ -61,12 +62,46 @@ type = "openai"
 base_url = "https://example.invalid/v1"
 models = ["model-h", "model-big"]
 
-[tiers]
-fable = "sub/model-a"
-opus = "sub/model-b"
+[models."sub/model-a"]
+tier = "fable"
+
+[models."sub/model-b"]
+tier = "opus"
+
+[models."or/vendor/model-c"]
+tier = "sonnet"
+
+[models."plan/model-e"]
+tier = "haiku"
+
+[models."oa/model-big"]
+tier = "opus"
+
+[profiles.main]
+sources = ["sub"]
+models = ["or/vendor/model-c", "plan/model-e", "oa/model-h"]
+
+# 只有 haiku 级定得出：fable、opus、sonnet 都没有标了级别的成员
+[profiles.lean]
+models = ["oa/model-h"]
+haiku = "plan/model-e"
+
+# 写明的默认都是借用；成员里有不当默认的 fable 级、opus 级、无级别与不在清单里的模型
+[profiles.wide]
+sources = ["oa"]
+models = ["sub/model-a", "or/vendor/model-c", "plan/model-gone"]
+fable = "or/vendor/model-c"
+opus = "plan/model-e"
 sonnet = "or/vendor/model-c"
 haiku = "plan/model-e"
 """
+
+MAIN_TIERS = {
+    "fable": "sub/model-a",
+    "opus": "sub/model-b",
+    "sonnet": "or/vendor/model-c",
+    "haiku": "plan/model-e",
+}
 
 
 def _model(
@@ -140,20 +175,29 @@ def cfg(write_config: WriteConfig) -> Config:
 def _selection(
     cfg: Config,
     *,
+    profile: str | None = None,
     model: str | None = None,
     overrides: Mapping[Tier, str] | None = None,
     all_ref: str | None = None,
 ) -> launch.Selection:
     return launch.resolve_selection(
-        cfg, model=model, overrides=overrides or {}, all_ref=all_ref
+        cfg, profile=profile, model=model, overrides=overrides or {}, all_ref=all_ref
     )
 
 
 def _settings(
-    cfg: Config, *, fast: bool = False, model: str | None = None
+    cfg: Config,
+    *,
+    fast: bool = False,
+    model: str | None = None,
+    profile: str | None = None,
 ) -> dict[str, object]:
     return launch.build_settings(
-        cfg, _selection(cfg, model=model), LINEUP, fast=fast, renderer=None
+        cfg,
+        _selection(cfg, model=model, profile=profile),
+        LINEUP,
+        fast=fast,
+        renderer=None,
     )
 
 
@@ -164,20 +208,31 @@ def _env(settings: dict[str, object]) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------
-# 四档的选择
+# 四个级别的选择
 
 
 def test_selection_defaults(cfg: Config) -> None:
     selection = _selection(cfg)
+    assert selection.profile == "main"
     assert selection.main == "fable"
-    assert selection.tiers == cfg.tiers.refs
+    assert selection.tiers == MAIN_TIERS
 
 
 def test_selection_model_tier_and_ref(cfg: Config) -> None:
     assert _selection(cfg, model="opus").main == "opus"
     chosen = _selection(cfg, model="oa/model-h")
     assert chosen.main == "oa/model-h"
-    assert chosen.tiers == cfg.tiers.refs
+    assert chosen.tiers == MAIN_TIERS
+
+
+def test_selection_model_tier_takes_profile_default(cfg: Config) -> None:
+    """--model <级别名> 取所选 profile 那个级别的默认。"""
+    for profile, expected in (("main", "model-b"), ("wide", "plan/model-e")):
+        selection = _selection(cfg, profile=profile, model="opus")
+        record = launch.build_record(
+            selection, LINEUP, fast=False, renderer=None, extras="line"
+        )
+        assert record["main"] == expected, profile
 
 
 def test_selection_overrides_and_all(cfg: Config) -> None:
@@ -186,7 +241,66 @@ def test_selection_overrides_and_all(cfg: Config) -> None:
     assert chosen.tiers["fable"] == "sub/model-a"
     everything = _selection(cfg, all_ref="oa/model-h")
     assert everything.main == "oa/model-h"
+    assert everything.profile == "main"
     assert set(everything.tiers.values()) == {"oa/model-h"}
+
+
+def test_selection_profile_option(cfg: Config) -> None:
+    wide = _selection(cfg, profile="wide")
+    assert wide.profile == "wide"
+    assert wide.tiers == {
+        "fable": "or/vendor/model-c",
+        "opus": "plan/model-e",
+        "sonnet": "or/vendor/model-c",
+        "haiku": "plan/model-e",
+    }
+
+
+def test_selection_unresolved_profile_aborts(cfg: Config) -> None:
+    with pytest.raises(ConfigError) as caught:
+        _selection(cfg, profile="lean")
+    assert "lean" in caught.value.message
+    assert "fable" in caught.value.message
+
+
+def test_selection_other_profile_unresolved_ok(cfg: Config) -> None:
+    """lean 定不出默认，不影响选中 main 的启动。"""
+    assert _selection(cfg, profile="main").tiers == MAIN_TIERS
+
+
+def test_selection_overridden_tiers_need_no_default(cfg: Config) -> None:
+    chosen = _selection(
+        cfg,
+        profile="lean",
+        overrides={
+            "fable": "oa/model-h",
+            "opus": "sub/model-b",
+            "sonnet": "sub/model-a",
+        },
+        model="haiku",
+    )
+    assert chosen.tiers == {
+        "fable": "oa/model-h",
+        "opus": "sub/model-b",
+        "sonnet": "sub/model-a",
+        "haiku": "plan/model-e",
+    }
+    assert chosen.main == "haiku"
+
+
+def test_selection_all_with_profile(cfg: Config) -> None:
+    """--all 不确定任何默认，可以与 --profile 同用。"""
+    chosen = _selection(cfg, profile="lean", all_ref="oa/model-big")
+    assert chosen.profile == "lean"
+    assert set(chosen.tiers.values()) == {"oa/model-big"}
+    assert chosen.main == "oa/model-big"
+
+
+def test_selection_untiered_option_model(cfg: Config) -> None:
+    """启动选项给出的模型不要求有级别，也不要求是成员。"""
+    chosen = _selection(cfg, overrides={"fable": "oa/model-h"}, model="oa/model-big")
+    assert chosen.tiers["fable"] == "oa/model-h"
+    assert chosen.main == "oa/model-big"
 
 
 @pytest.mark.parametrize(
@@ -197,11 +311,20 @@ def test_selection_overrides_and_all(cfg: Config) -> None:
         {"all_ref": "nosuch/model-x"},
         {"model": "not-a-ref"},
         {"all_ref": "oa/model-h", "model": "opus"},
+        {"profile": "nope"},
     ],
 )
 def test_selection_usage_errors(cfg: Config, kwargs: dict[str, Any]) -> None:
     with pytest.raises(UsageError):
         _selection(cfg, **kwargs)
+
+
+def test_selection_unknown_profile_lists_names(cfg: Config) -> None:
+    with pytest.raises(UsageError) as caught:
+        _selection(cfg, profile="nope")
+    text = f"{caught.value.message} {caught.value.fix}"
+    for name in ("main", "lean", "wide"):
+        assert name in text
 
 
 # --------------------------------------------------------------------------
@@ -253,10 +376,37 @@ def test_settings_model_picker(cfg: Config) -> None:
     assert "opus" in rows[0]["description"]
     assert "codex" in rows[0]["description"]
     assert "sub" in rows[0]["description"]
+    assert "主模型" in rows[0]["description"]
     assert "fable" in rows[1]["description"]
     behaves = {row["model"]: row.get("behavesAs") for row in rows}
     assert behaves["oa/model-h"] == "claude-model-alpha"
     assert behaves["model-a"] is None
+
+
+def test_settings_model_picker_groups_members(cfg: Config) -> None:
+    """主模型、四个级别的默认、按级别分组的其余成员、其余模型；不在清单里的成员不列出。"""
+    picker = _settings(cfg, profile="wide")["modelPicker"]
+    assert isinstance(picker, dict)
+    rows = picker["options"]
+    assert [row["model"] for row in rows] == [
+        "or/vendor-model-c",
+        "plan/model-e",
+        "model-a",
+        "oa/model-big",
+        "oa/model-h",
+        "model-b",
+    ]
+    descriptions = {row["model"]: row["description"] for row in rows}
+    first = descriptions["or/vendor-model-c"]
+    assert "级别 sonnet" in first
+    assert "fable 级的默认" in first
+    assert "sonnet 级的默认" in first
+    assert "主模型" in first
+    assert "opus 级的默认" in descriptions["plan/model-e"]
+    assert "级别 fable" in descriptions["model-a"]
+    assert "默认" not in descriptions["model-a"]
+    assert "级别 无" in descriptions["oa/model-h"]
+    assert "档" not in "".join(descriptions.values())
 
 
 def test_settings_model_settings(cfg: Config) -> None:
@@ -549,6 +699,8 @@ def test_claude_binary_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
 # 启动（子进程）
 
 LAUNCH_CONFIG = """
+default_profile = "main"
+
 [gateway]
 port = {port}
 
@@ -565,10 +717,23 @@ type = "anthropic"
 base_url = "https://example.invalid/anthropic"
 models = ["model-s"]
 
-[tiers]
-fable = "sub/model-a"
-opus = "sub/model-b"
+[models."sub/model-a"]
+tier = "fable"
+
+[models."sub/model-b"]
+tier = "opus"
+
+[models."oa/model-h"]
+tier = "haiku"
+
+# spare 是成员，不当默认：它的 key 有问题不拦启动
+[profiles.main]
+sources = ["sub", "oa", "spare"]
 sonnet = "sub/model-a"
+
+# fable、opus、sonnet 都定不出
+[profiles.side]
+sources = ["spare"]
 haiku = "oa/model-h"
 """
 
@@ -674,7 +839,7 @@ def _assert_not_started(fake_claude: FakeClaude) -> None:
 
 
 def _warm(run_claudex: RunClaudex, fake_claude: FakeClaude) -> None:
-    """先成功启动一次，使网关配置已是最新：之后四档的改动不改写网关配置，
+    """先成功启动一次，使网关配置已是最新：之后级别的改动不改写网关配置，
     启动不必等待新的模型出现在清单里（那段等待的时限是真实的 10 秒）。"""
     code, _out, err = _run(run_claudex)
     assert code == 0, err
@@ -691,7 +856,7 @@ def test_launch_tier_missing_from_lineup(
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     config_file.write_text(
-        text.replace('opus = "sub/model-b"', 'opus = "sub/model-bb"'), "utf-8"
+        text.replace('[models."sub/model-b"]', '[models."sub/model-bb"]'), "utf-8"
     )
     code, _out, err = _run(run_claudex)
     assert code == 1
@@ -713,6 +878,7 @@ def test_launch_waits_for_model_after_rewrite(
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     text = text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
+    text = text.replace('[models."oa/model-h"]', '[models."oa/model-new"]')
     text = text.replace('haiku = "oa/model-h"', 'haiku = "oa/model-new"')
     config_file.write_text(text, encoding="utf-8")
     code, _out, err = _run(run_claudex)
@@ -744,6 +910,54 @@ def test_launch_option_unknown_source(
     _assert_not_started(fake_claude)
     assert not paths.gateway_config_file().exists()
     del ready, roots
+
+
+def test_launch_unresolved_profile_aborts_before_requests(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    code, _out, err = _run(run_claudex, "--profile", "side")
+    assert code == 1
+    assert "side" in err
+    assert "fable" in err
+    assert fake_gateway.requests() == []
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_profile_with_all(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    code, _out, err = _run(run_claudex, "--profile", "side", "--all", "sub/model-b")
+    assert code == 0, err
+    settings = fake_claude.runs()[0]["settings"]
+    assert isinstance(settings, dict)
+    assert settings["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "model-b"
+    del ready
+
+
+def test_launch_unknown_profile(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    code, _out, err = _run(run_claudex, "--profile", "nope")
+    assert code == 2
+    assert "main" in err
+    assert "side" in err
+    _assert_not_started(fake_claude)
+    del ready
+
+
+def test_launch_option_source_without_key_aborts(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """启动选项给出的模型所在来源缺少 key 时中止（spare 作为成员时不中止）。"""
+    code, _out, err = _run(run_claudex, "--sonnet", "spare/model-s")
+    assert code == 1
+    assert "claudex key set spare" in err
+    _assert_not_started(fake_claude)
+    del ready
 
 
 def test_config_error_before_any_request(
@@ -863,7 +1077,8 @@ def test_unused_source_with_bad_key_skipped(
     roots: Roots,
     broken: str,
 ) -> None:
-    # 四档没有用到的来源：不中止启动，从网关配置里略去，由诊断报告并给出改正的命令
+    # 这次启动没有用到的来源（spare 只是 profile 的成员）：不中止启动，从网关配置里
+    # 略去，由诊断以 warn 报告并给出改正的命令
     spare = roots.config / "keys" / "spare.key"
     if broken == "mode":
         spare.write_text("fake-key-spare-placeholder\n", encoding="utf-8")
