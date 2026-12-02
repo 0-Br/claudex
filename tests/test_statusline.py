@@ -1,762 +1,738 @@
-"""claudex.statusline：JSON 改写、`claudex` 对象、费用结算、额度、底层渲染器与后台刷新。
+"""`claudex.statusline`：状态栏适配器（设计 §10.1、§10.2）。
 
-快照与额度缓存在隔离的 state 目录里现场构造；底层渲染器是写在 `tmp_path` 下的 shell
-脚本；后台刷新经 monkeypatch 替换 `claudex.statusline.spawn_refresh`，不真的起子进程。
-`TMPDIR` 由 conftest 指到本用例的临时目录。
+输入照 Claude Code 状态栏的字段表构造；渲染器是临时目录里的一条 shell 命令，把收到
+的 JSON 记下来再打印一行。后台的额度刷新换成记录调用的替身。
 """
 
+import copy
 import io
 import json
 import os
-import stat
-import sys
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from claudex import jsonio, paths, render, statusline
-from claudex.render import ModelSnapshot, PricingSnapshot, ProfileSnapshot
+from claudex import launch, paths, quota, statusline
+from claudex.launch import SessionRecord
+from claudex.quota import Bucket, QuotaSnapshot, QuotaWindow, SourceQuota
+from claudex.statusline import Extra
 
-NOW = 1_800_000_000
-PRICE_C: PricingSnapshot = {
-    "prompt": 0.000002,
-    "completion": 0.00001,
-    "input_cache_read": 0.0000002,
-    "input_cache_write": 0.0000025,
-}
-PRICE_A: PricingSnapshot = {
-    "prompt": 0.000001,
-    "completion": 0.000004,
-    "input_cache_read": None,
-    "input_cache_write": None,
-}
-CLAUDEX_KEYS = {
-    "profile",
-    "source",
-    "source_type",
-    "cost_estimated",
-    "fast",
-    "quota_label",
-    "markers",
-}
-
-
-def _model(
-    ref: str,
-    source_type: str,
-    gateway_id: str,
-    *,
-    context: int,
-    efforts: list[str] | None = None,
-    dynamic: bool = False,
-    display: str | None = None,
-    pricing: PricingSnapshot | None = None,
-) -> ModelSnapshot:
-    source, _, model_id = ref.partition("/")
-    return {
-        "ref": ref,
-        "source": source,
-        "source_type": source_type,
-        "model_id": model_id,
-        "gateway_id": gateway_id,
-        "claude_id": gateway_id + ("[1m]" if context > 200_000 else ""),
-        "openrouter": None,
-        "context": context,
-        "efforts": efforts,
-        "dynamic_allowed": dynamic,
-        "display": display or model_id,
-        "pricing": pricing,
-        "estimated": source_type != "openrouter",
-    }
-
-
-def _profile() -> ProfileSnapshot:
-    models = [
-        _model(
-            "or/vendor/model-c",
-            "openrouter",
-            "or/vendor-model-c",
-            context=400000,
-            efforts=["low", "medium", "high"],
-            display="Vendor: Model C",
-            pricing=PRICE_C,
-        ),
-        _model(
-            "sub/model-a",
-            "codex",
-            "model-a",
-            context=272000,
-            efforts=["low", "medium", "high", "xhigh"],
-            pricing=PRICE_A,
-        ),
-        _model("plan/model-f", "anthropic", "plan/model-f", context=128000),
-        _model(
-            "ag/gemini-x",
-            "antigravity",
-            "gemini-x",
-            context=1048576,
-            efforts=["low", "high"],
-            dynamic=True,
-        ),
-        _model("ag/model-z", "antigravity", "model-z", context=128000),
-    ]
-    return {
-        "schema": 1,
-        "profile": "daily",
-        "tiers": {
-            "fable": "or/vendor/model-c",
-            "opus": "sub/model-a",
-            "sonnet": "plan/model-f",
-            "haiku": "ag/gemini-x",
-        },
-        "models": {model["ref"]: model for model in models},
-        "compact_window": 121600,
-    }
-
-
-def _write_snapshot(profile: ProfileSnapshot | None = None) -> Path:
-    directory = paths.sessions_dir()
-    profile_file = directory / "daily-aaaaaaaaaaaa.profile.json"
-    jsonio.write_json_atomic(profile_file, profile or _profile())
-    jsonio.write_json_atomic(directory / "daily-aaaaaaaaaaaa.settings.json", {})
-    return profile_file
+NOW = int(time.time())
 
 
 def _payload(
-    model_id: str = "claude-fable-5",
-    *,
-    api_ms: int = 0,
-    native_cost: float | None = None,
-    usage: dict[str, int] | None = None,
-    total_in: int = 1000,
-    total_out: int = 100,
-    effort: str | None = None,
-    session: str = "s1",
+    model_id: str = "model-a", level: str | None = "high"
 ) -> dict[str, object]:
-    cost: dict[str, object] = {"total_api_duration_ms": api_ms}
-    if native_cost is not None:
-        cost["total_cost_usd"] = native_cost
     payload: dict[str, object] = {
-        "session_id": session,
-        "model": {"id": model_id, "display_name": "Opus 5"},
-        "cost": cost,
-        "context_window": {
-            "context_window_size": 200000,
-            "total_input_tokens": total_in,
-            "total_output_tokens": total_out,
-            "current_usage": usage,
+        "session_id": "session-1",
+        "transcript_path": "/nonexistent/transcript.jsonl",
+        "cwd": "/work",
+        "version": "9.9.9",
+        "model": {"id": model_id, "display_name": "Original Name"},
+        "workspace": {"current_dir": "/work", "project_dir": "/work", "added_dirs": []},
+        "output_style": {"name": "default"},
+        "cost": {
+            "total_cost_usd": 1.23,
+            "total_duration_ms": 1000,
+            "total_api_duration_ms": 500,
+            "total_lines_added": 1,
+            "total_lines_removed": 0,
         },
-        "rate_limits": {"five_hour": {"used_percentage": 1.0, "resets_at": 1}},
-        "prompt_cache": {"ttl": "5m", "expires_at": 1, "warm": True},
+        "context_window": {
+            "total_input_tokens": 1000,
+            "total_output_tokens": 200,
+            "context_window_size": 200000,
+            "used_percentage": 1,
+            "remaining_percentage": 99,
+            "current_usage": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 400,
+            },
+        },
+        "exceeds_200k_tokens": False,
+        "fast_mode": False,
+        "thinking": {"enabled": True},
+        "rate_limits": {
+            "five_hour": {"used_percentage": 50, "resets_at": NOW + 100},
+            "seven_day": {"used_percentage": 20, "resets_at": NOW + 1000},
+        },
+        "prompt_cache": {
+            "warm": True,
+            "caching_observed": True,
+            "ttl": "5m",
+            "expires_at": NOW + 300,
+            "requests": 3,
+            "misses": 1,
+            "hit_ratio": 0.66,
+            "miss_causes": {"cold_start": 1},
+        },
     }
-    if effort is not None:
-        payload["effort"] = {"level": effort}
+    if level is not None:
+        payload["effort"] = {"level": level}
     return payload
 
 
-def _usage(inp: int, out: int, read: int = 0, write: int = 0) -> dict[str, int]:
+def _record(
+    *, extras: str = "line", renderer: str | None = None, fast: bool = False
+) -> SessionRecord:
+    price = {
+        "input": 0.000001,
+        "output": 0.000002,
+        "cache_read": 0.0000001,
+        "cache_write": None,
+    }
     return {
-        "input_tokens": inp,
-        "output_tokens": out,
-        "cache_read_input_tokens": read,
-        "cache_creation_input_tokens": write,
+        "main": "model-a",
+        "fast": fast,
+        "renderer": renderer,
+        "extras": extras,
+        "models": {
+            "model-a": {
+                "name": "Model A",
+                "source": "sub",
+                "source_type": "codex",
+                "context": 400000,
+                "efforts": ["low", "high"],
+                "price": None,
+            },
+            "or/vendor-model-c": {
+                "name": "Vendor C",
+                "source": "or",
+                "source_type": "openrouter",
+                "context": 200000,
+                "efforts": ["low", "high"],
+                "price": price,
+            },
+            "oa/model-h": {
+                "name": "Model H",
+                "source": "oa",
+                "source_type": "openai",
+                "context": None,
+                "efforts": None,
+                "price": price,
+            },
+            "plan/model-e": {
+                "name": "Model E",
+                "source": "plan",
+                "source_type": "anthropic",
+                "context": None,
+                "efforts": [],
+                "price": None,
+            },
+        },
     }
 
 
-def _prepare(
-    payload: dict[str, object],
-    state: dict[str, object] | None = None,
-    *,
-    quota: dict[str, object] | None = None,
-    fast: bool = False,
-    profile: ProfileSnapshot | None = None,
-) -> dict[str, object]:
-    return statusline.prepare(
-        payload,
-        profile if profile is not None else _profile(),
-        quota,
-        state if state is not None else statusline.empty_state(),
+def _window(
+    label: str, fraction: float, span: int | None, resets: int | None = None
+) -> QuotaWindow:
+    return QuotaWindow(label, fraction, resets, span)
+
+
+def _snapshot(*windows: QuotaWindow, balance: float | None = None) -> QuotaSnapshot:
+    return QuotaSnapshot(
+        {
+            "sub": SourceQuota("sub", "codex", read_at=NOW, windows=windows),
+            "or": SourceQuota("or", "openrouter", read_at=NOW, balance=balance),
+        },
         NOW,
-        fast=fast,
     )
 
 
-def _claudex(result: dict[str, object]) -> dict[str, object]:
-    obj = result["claudex"]
-    assert isinstance(obj, dict)
-    return obj
+# --------------------------------------------------------------------------
+# rewrite：标准字段只改设计列出的几处
 
 
-def _markers(result: dict[str, object]) -> list[object]:
-    markers = _claudex(result)["markers"]
-    assert isinstance(markers, list)
-    return markers
+def _differences(before: object, after: object, path: str = "") -> set[str]:
+    if isinstance(before, dict) and isinstance(after, dict):
+        keys = set(before) | set(after)
+        out: set[str] = set()
+        for key in keys:
+            out |= _differences(
+                before.get(key, "<absent>"), after.get(key, "<absent>"), f"{path}.{key}"
+            )
+        return out
+    return set() if before == after else {path}
 
 
-def _cost(result: dict[str, object]) -> object:
+def test_rewrite_changes_only_listed_fields() -> None:
+    payload = _payload("or/vendor-model-c", level="medium")
+    original = copy.deepcopy(payload)
+    result = statusline.rewrite(payload, _record(), 0.5)
+    assert payload == original
+    assert _differences(original, result) == {
+        ".model.display_name",
+        ".cost.total_cost_usd",
+        ".effort.level",
+        ".rate_limits",
+        ".prompt_cache.warm",
+        ".prompt_cache.ttl",
+        ".prompt_cache.expires_at",
+    }
+    assert "claudex" not in result
+    assert _get(result, "prompt_cache", "hit_ratio") == 0.66
+    assert _get(result, "model", "display_name") == "Vendor C"
+    assert _get(result, "cost", "total_cost_usd") == 0.5
+
+
+def _get(document: object, *keys: str) -> object:
+    """沿键路径取值，途中不是映射时断言失败。"""
+    current = document
+    for key in keys:
+        assert isinstance(current, dict)
+        current = cast("dict[str, object]", current)[key]
+    return current
+
+
+def test_rewrite_without_cost_drops_field() -> None:
+    result = statusline.rewrite(_payload(), _record(), None)
     cost = result["cost"]
     assert isinstance(cost, dict)
-    return cost.get("total_cost_usd")
-
-
-# -----------------------------------------------------------------------------
-# 改写与 claudex 对象
-
-
-def test_claudex_object_has_exactly_the_frozen_fields() -> None:
-    result = _prepare(_payload())
-    assert _claudex(result) == {
-        "profile": "daily",
-        "source": "or",
-        "source_type": "openrouter",
-        "cost_estimated": False,
-        "fast": False,
-        "quota_label": "or",
-        "markers": ["or n/a (no quota data)"],
-    }
-    assert set(_claudex(result)) == CLAUDEX_KEYS
-
-
-def test_prompt_cache_and_native_fields_are_removed() -> None:
-    result = _prepare(_payload(native_cost=3.5))
-    assert "prompt_cache" not in result
-    assert "rate_limits" not in result
-    assert _cost(result) is None
-
-
-def test_no_profile_only_sanitizes() -> None:
-    result = statusline.prepare(
-        _payload(native_cost=1.0), None, None, statusline.empty_state(), NOW, fast=True
-    )
-    assert "prompt_cache" not in result
-    assert "rate_limits" not in result
-    assert _cost(result) is None
-    assert _claudex(result) == {
-        "profile": None,
-        "source": None,
-        "source_type": None,
-        "cost_estimated": False,
-        "fast": False,
-        "quota_label": None,
-        "markers": ["profile unavailable"],
-    }
-
-
-def test_display_name_comes_from_snapshot() -> None:
-    result = _prepare(_payload("claude-fable-5"))
-    model = result["model"]
-    assert isinstance(model, dict)
-    assert model["display_name"] == "Vendor: Model C"
+    assert "total_cost_usd" not in cost
+    assert cost["total_duration_ms"] == 1000
 
 
 @pytest.mark.parametrize(
-    ("model_id", "effort", "expected"),
+    ("model_id", "asked", "level", "actual", "assured"),
     [
-        ("claude-opus-5", "xhigh", "xhigh"),
-        ("claude-fable-5", "xhigh", "high"),
-        ("claude-haiku-4-5", "auto", "auto"),
-        ("claude-haiku-4-5", "medium", "low"),
-        ("claude-sonnet-5", "high", None),
+        # 通用来源上换算之后不同：由网关的改写规则保证
+        ("or/vendor-model-c", "medium", "low", "low", True),
+        # 订阅来源上换算之后不同：要靠网关自己的夹紧，没有保证
+        ("model-a", "medium", "low", "low", False),
+        # 相同
+        ("model-a", "high", "high", "high", True),
+        # 取不到档位集合：保持原值，没有保证
+        ("oa/model-h", "xhigh", "xhigh", "xhigh", False),
     ],
 )
-def test_effort_uses_generator_clamp(
-    model_id: str, effort: str, expected: str | None
+def test_effort_cases(
+    model_id: str, asked: str, level: str, actual: str, assured: bool
 ) -> None:
-    result = _prepare(_payload(model_id, effort=effort))
-    if expected is None:
-        assert "effort" not in result
-    else:
-        assert result["effort"] == {"level": expected}
+    payload = _payload(model_id, level=asked)
+    result = statusline.rewrite(payload, _record(), None)
+    assert result["effort"] == {"level": level}
+    info = statusline.extra(payload, _record(), None, cost_estimated=False)
+    assert (info.effort_asked, info.effort_actual, info.effort_assured) == (
+        asked,
+        actual,
+        assured,
+    )
+
+
+def test_effort_above_highest_on_subscription_is_assured() -> None:
+    payload = _payload("model-a", level="max")
+    info = statusline.extra(payload, _record(), None, cost_estimated=False)
+    assert (info.effort_actual, info.effort_assured) == ("high", True)
+
+
+def test_effort_removed_when_unsupported() -> None:
+    payload = _payload("plan/model-e", level="high")
+    assert "effort" not in statusline.rewrite(payload, _record(), None)
+    info = statusline.extra(payload, _record(), None, cost_estimated=False)
+    assert info.effort_actual is None
+    assert statusline.format_extra(info) == "claudex plan（anthropic）"
+
+
+def test_effort_kept_without_assurance_on_subscription_without_efforts() -> None:
+    # 订阅来源的模型不在网关配置里，efforts = [] 拦不住档位：照原值显示并加问号
+    record = _record()
+    record["models"]["model-z"] = {
+        "name": "Model Z",
+        "source": "sub",
+        "source_type": "codex",
+        "context": None,
+        "efforts": [],
+        "price": None,
+    }
+    payload = _payload("model-z", level="high")
+    assert statusline.rewrite(payload, record, None)["effort"] == {"level": "high"}
+    info = statusline.extra(payload, record, None, cost_estimated=False)
+    assert (info.effort_actual, info.effort_assured) == ("high", False)
+    assert statusline.format_extra(info) == "claudex sub（codex） · high?"
+
+
+def test_model_id_with_one_million_suffix() -> None:
+    # Claude Code 可能给 id 加上 [1m]；查记录之前去掉
+    payload = _payload("or/vendor-model-c[1m]", level="high")
+    result = statusline.rewrite(payload, _record(), None)
+    assert _get(result, "model", "display_name") == "Vendor C"
+    info = statusline.extra(payload, _record(), None, cost_estimated=False)
+    assert info.source == "or"
+
+
+# --------------------------------------------------------------------------
+# Extra 的三组字段
+
+
+def test_extra_quota_fields() -> None:
+    snapshot = _snapshot(_window("5h", 0.5, 18000), balance=3.0)
+    sub = statusline.extra(
+        _payload("model-a"), _record(), snapshot, cost_estimated=False
+    )
+    assert sub.windows == (_window("5h", 0.5, 18000),)
+    assert sub.balance is None
+    orouter = statusline.extra(
+        _payload("or/vendor-model-c"), _record(), snapshot, cost_estimated=False
+    )
+    assert (orouter.windows, orouter.balance) == ((), 3.0)
+    generic = statusline.extra(
+        _payload("oa/model-h"), _record(), snapshot, cost_estimated=False
+    )
+    assert (generic.windows, generic.balance) == ((), None)
+    none = statusline.extra(_payload("model-a"), _record(), None, cost_estimated=False)
+    assert (none.windows, none.balance) == ((), None)
+
+
+def test_extra_fast_field() -> None:
+    record = _record(fast=True)
+    assert statusline.extra(
+        _payload("model-a"), record, None, cost_estimated=False
+    ).fast
+    assert not statusline.extra(
+        _payload("oa/model-h"), record, None, cost_estimated=False
+    ).fast
+    assert not statusline.extra(
+        _payload("model-a"), _record(), None, cost_estimated=False
+    ).fast
+
+
+def test_extra_cost_field() -> None:
+    assert statusline.extra(
+        _payload(), _record(), None, cost_estimated=True
+    ).cost_estimated
+    assert not statusline.extra(
+        _payload(), _record(), None, cost_estimated=False
+    ).cost_estimated
+
+
+def test_format_extra_line() -> None:
+    plain = statusline.extra(
+        _payload("model-a", level="high"), _record(), None, cost_estimated=False
+    )
+    assert statusline.format_extra(plain) == "claudex sub（codex）"
+    rich = Extra(
+        source="sub",
+        source_type="codex",
+        effort_asked="medium",
+        effort_actual="low",
+        effort_assured=False,
+        windows=(_window("5h", 0.5, 18000),),
+        balance=None,
+        fast=True,
+        cost_estimated=True,
+    )
+    text = statusline.format_extra(rich)
+    assert text.startswith("claudex ")
+    for part in ("sub（codex）", "medium→low?", "5h 50%", "Fast", "费用为估算"):
+        assert part in text
+    assert "\n" not in text
+
+
+# --------------------------------------------------------------------------
+# 槽位
+
+
+_BASE_EXTRA = Extra(
+    source="sub",
+    source_type="codex",
+    effort_asked="high",
+    effort_actual="high",
+    effort_assured=True,
+    windows=(),
+    balance=None,
+    fast=False,
+    cost_estimated=False,
+)
+
+
+def _extra(**overrides: object) -> Extra:
+    return replace(_BASE_EXTRA, **overrides)
+
+
+def test_slots_minimal() -> None:
+    assert statusline.to_slots(_extra()) == {"after_limits": ["sub（codex）"]}
 
 
 @pytest.mark.parametrize(
-    ("model_id", "ref"),
+    ("overrides", "marker"),
     [
-        ("fable", "or/vendor/model-c"),
-        ("claude-fable-5-1", "or/vendor/model-c"),
-        ("claude-haiku-4-5-20251001", "ag/gemini-x"),
-        ("model-a[1m]", "sub/model-a"),
-        ("model-a", "sub/model-a"),
-        ("or/vendor-model-c[1M]", "or/vendor/model-c"),
-        ("model-z", "ag/model-z"),
-    ],
-)
-def test_find_model_accepts_every_id_form(model_id: str, ref: str) -> None:
-    found = statusline.find_model(_profile(), model_id)
-    assert found is not None
-    assert found["ref"] == ref
-
-
-def test_unknown_model_leaves_source_empty() -> None:
-    result = _prepare(_payload("claude-something-else"))
-    obj = _claudex(result)
-    assert obj["source"] is None
-    assert obj["quota_label"] is None
-
-
-def test_context_denominator_uses_compact_window() -> None:
-    result = _prepare(_payload(total_in=60800))
-    window = result["context_window"]
-    assert isinstance(window, dict)
-    assert window["context_window_size"] == 121600
-    assert window["used_percentage"] == pytest.approx(50.0)
-    assert window["remaining_percentage"] == pytest.approx(50.0)
-
-
-# -----------------------------------------------------------------------------
-# 费用结算
-
-
-def test_native_cost_increase_settles_once() -> None:
-    state = statusline.empty_state()
-    usage = _usage(1000, 200, read=5000, write=400)
-    first = _prepare(_payload(api_ms=100, native_cost=0.5, usage=usage), state)
-    expected = 1000 * 0.000002 + 200 * 0.00001 + 5000 * 0.0000002 + 400 * 0.0000025
-    assert _cost(first) == pytest.approx(expected)
-    again = _prepare(_payload(api_ms=100, native_cost=0.5, usage=usage), state)
-    assert _cost(again) == pytest.approx(expected)
-    assert state["settled_events"] == 1
-
-
-def test_native_cost_increase_without_new_usage_does_not_resettle() -> None:
-    # subagent 与后台调用推高会话级原生费用，主对话最近一次 usage 不变
-    state = statusline.empty_state()
-    usage = _usage(1000, 200, read=5000, write=400)
-    for native_cost in (0.5, 0.7, 0.9):
-        _prepare(_payload(api_ms=100, native_cost=native_cost, usage=usage), state)
-    assert state["settled_events"] == 1
-
-
-def test_second_response_accumulates() -> None:
-    state = statusline.empty_state()
-    _prepare(_payload(api_ms=100, native_cost=0.5, usage=_usage(1000, 0)), state)
-    result = _prepare(
-        _payload(api_ms=250, native_cost=0.9, usage=_usage(0, 100)), state
-    )
-    assert _cost(result) == pytest.approx(1000 * 0.000002 + 100 * 0.00001)
-
-
-def test_clear_resets_cost() -> None:
-    state = statusline.empty_state()
-    _prepare(_payload(api_ms=100, native_cost=0.5, usage=_usage(1000, 0)), state)
-    cleared = _prepare(
-        _payload(api_ms=0, native_cost=0.0, usage=_usage(1000, 0), total_in=0), state
-    )
-    assert _cost(cleared) is None
-    after = _prepare(
-        _payload(api_ms=50, native_cost=0.1, usage=_usage(0, 10), total_in=10), state
-    )
-    assert _cost(after) == pytest.approx(10 * 0.00001)
-
-
-def test_fallback_without_native_cost_settles_on_new_usage() -> None:
-    state = statusline.empty_state()
-    first = _prepare(_payload(api_ms=100, usage=_usage(1000, 0)), state)
-    assert _cost(first) == pytest.approx(1000 * 0.000002)
-    repeat = _prepare(_payload(api_ms=100, usage=_usage(1000, 0)), state)
-    assert _cost(repeat) == pytest.approx(1000 * 0.000002)
-    failed_retry = _prepare(_payload(api_ms=180, usage=_usage(1000, 0)), state)
-    assert _cost(failed_retry) == pytest.approx(1000 * 0.000002)
-    second = _prepare(_payload(api_ms=300, usage=_usage(0, 50)), state)
-    assert _cost(second) == pytest.approx(1000 * 0.000002 + 50 * 0.00001)
-
-
-def test_fallback_clear_resets_cost() -> None:
-    state = statusline.empty_state()
-    _prepare(
-        _payload(api_ms=100, usage=_usage(1000, 0), total_in=5000, total_out=500),
-        state,
-    )
-    cleared = _prepare(
-        _payload(api_ms=0, usage=_usage(1000, 0), total_in=0, total_out=0), state
-    )
-    assert _cost(cleared) is None
-    assert state["settled_events"] == 0
-
-
-def test_estimated_cost_for_non_openrouter_model() -> None:
-    state = statusline.empty_state()
-    result = _prepare(
-        _payload("claude-opus-5", api_ms=100, native_cost=0.1, usage=_usage(1000, 0)),
-        state,
-    )
-    assert _cost(result) == pytest.approx(1000 * 0.000001)
-    assert _claudex(result)["cost_estimated"] is True
-    assert statusline.builtin_line(result).count("≈$0.00") == 1
-
-
-def test_openrouter_cost_is_not_estimated() -> None:
-    result = _prepare(_payload(api_ms=100, native_cost=0.1, usage=_usage(1000, 0)))
-    assert _claudex(result)["cost_estimated"] is False
-
-
-def test_unpriced_response_is_not_counted() -> None:
-    state = statusline.empty_state()
-    result = _prepare(
-        _payload("claude-sonnet-5", api_ms=100, native_cost=0.1, usage=_usage(1000, 0)),
-        state,
-    )
-    assert _cost(result) is None
-    mixed = _prepare(
-        _payload("claude-fable-5", api_ms=200, native_cost=0.2, usage=_usage(0, 10)),
-        state,
-    )
-    assert _cost(mixed) == pytest.approx(10 * 0.00001)
-    assert "cost partial" in _markers(mixed)
-
-
-# -----------------------------------------------------------------------------
-# 额度
-
-
-def _quota(source: str, record: dict[str, object]) -> dict[str, object]:
-    return {"schema": 1, "sources": {source: record}}
-
-
-def _record(
-    data: dict[str, object], *, age: int = 10, ok: bool = True, **extra: object
-) -> dict[str, object]:
-    return {"updated_at": NOW - age, "ok": ok, "error": None, "data": data, **extra}
-
-
-CODEX_DATA: dict[str, object] = {
-    "windows": {
-        "five_hour": {"used_percentage": 12.0, "resets_at": NOW + 3 * 3600 + 300},
-        "seven_day": {
-            "used_percentage": 62.0,
-            "resets_at": NOW + 2 * 86400 + 16 * 3600,
-        },
-    }
-}
-
-
-def test_codex_windows_become_rate_limits_and_marker() -> None:
-    result = _prepare(
-        _payload("claude-opus-5"), quota=_quota("sub", _record(CODEX_DATA))
-    )
-    assert result["rate_limits"] == {
-        "five_hour": {"used_percentage": 12.0, "resets_at": NOW + 3 * 3600 + 300},
-        "seven_day": {
-            "used_percentage": 62.0,
-            "resets_at": NOW + 2 * 86400 + 16 * 3600,
-        },
-    }
-    obj = _claudex(result)
-    assert obj["quota_label"] == "sub"
-    assert obj["markers"] == ["sub 5h 12% 3h05m 7d 62% 2d16h"]
-
-
-def test_stale_quota_is_marked() -> None:
-    result = _prepare(
-        _payload("claude-opus-5"),
-        quota=_quota("sub", _record(CODEX_DATA, age=300, ok=False, error="upstream")),
-    )
-    assert "rate_limits" in result
-    assert _claudex(result)["markers"] == ["sub 5h 12% 3h05m 7d 62% 2d16h?"]
-
-
-def test_antigravity_buckets_by_family() -> None:
-    data: dict[str, object] = {
-        "buckets": [
-            {"id": "gemini-pro", "remaining_fraction": 0.75, "reset_at": NOW + 3600},
-            {"id": "gemini-flash", "remaining_fraction": 0.5, "reset_at": NOW + 4000},
-            {
-                "id": "3p-claude",
-                "remaining_fraction": 0.1,
-                "reset_at": NOW + 3 * 86400,
-                "window_seconds": 604800,
-            },
-        ]
-    }
-    quota = _quota("ag", _record(data))
-    gemini = _prepare(_payload("claude-haiku-4-5"), quota=quota)
-    assert gemini["rate_limits"] == {
-        "five_hour": {"used_percentage": 50.0, "resets_at": NOW + 4000}
-    }
-    other = _prepare(_payload("model-z"), quota=quota)
-    assert other["rate_limits"] == {
-        "seven_day": {
-            "used_percentage": pytest.approx(90.0),
-            "resets_at": NOW + 3 * 86400,
-        }
-    }
-
-
-def test_openrouter_balance_marker_without_rate_limits() -> None:
-    quota = _quota("or", _record({"total_credits": 20.0, "total_usage": 7.66}))
-    result = _prepare(_payload(), quota=quota)
-    assert "rate_limits" not in result
-    assert _claudex(result)["markers"] == ["or $12.34 left"]
-
-
-def test_old_openrouter_balance_is_not_shown() -> None:
-    quota = _quota("or", _record({"total_credits": 20.0, "total_usage": 1.0}, age=700))
-    result = _prepare(_payload(), quota=quota)
-    assert _claudex(result)["markers"] == ["or n/a (stale)"]
-
-
-def test_generic_source_without_quota_type_has_no_label() -> None:
-    result = _prepare(_payload("claude-sonnet-5"))
-    obj = _claudex(result)
-    assert obj["quota_label"] is None
-    assert obj["markers"] == []
-
-
-def test_cooldown_marker_for_current_model() -> None:
-    cooldowns = [
-        {
-            "scope": "model",
-            "model_key": "other",
-            "reason": "quota",
-            "retry_at": NOW + 900,
-        },
-        {
-            "scope": "model",
-            "model_key": "model-a",
-            "reason": "quota",
-            "retry_at": NOW + 600,
-        },
-        {"scope": "credential", "reason": "unauthorized", "retry_at": NOW - 5},
-    ]
-    quota = _quota("sub", _record(CODEX_DATA, cooldowns=cooldowns))
-    markers = _claudex(_prepare(_payload("claude-opus-5"), quota=quota))["markers"]
-    assert markers == ["sub 5h 12% 3h05m 7d 62% 2d16h", "cooldown model quota 10:00"]
-
-
-def test_quota_cache_with_wrong_schema_is_ignored() -> None:
-    jsonio.write_json_atomic(paths.quota_file(), {"schema": 99, "sources": {}})
-    assert statusline.load_quota() is None
-    jsonio.write_json_atomic(paths.quota_file(), _quota("sub", _record(CODEX_DATA)))
-    assert statusline.load_quota() == _quota("sub", _record(CODEX_DATA))
-
-
-# -----------------------------------------------------------------------------
-# Fast
-
-
-def test_fast_on_codex_model() -> None:
-    result = _prepare(_payload("claude-opus-5"), fast=True)
-    assert _claudex(result)["fast"] is True
-    assert "fast ×2.5 not in ≈" in _markers(result)
-    assert statusline.builtin_line(result).startswith("model-a ↯fast")
-
-
-def test_fast_ignored_on_non_codex_model() -> None:
-    result = _prepare(_payload(), fast=True)
-    assert _claudex(result)["fast"] is False
-    assert "fast ×2.5 not in ≈" not in _markers(result)
-
-
-# -----------------------------------------------------------------------------
-# 底层渲染器
-
-
-def _script(tmp_path: Path, body: str) -> str:
-    script = tmp_path / "renderer.sh"
-    script.write_text(body, encoding="utf-8")
-    return f"sh {script}"
-
-
-def _rendered_payload() -> dict[str, object]:
-    return _prepare(_payload(api_ms=100, native_cost=0.1, usage=_usage(1000, 0)))
-
-
-def test_renderer_output_passes_through(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    seen = tmp_path / "seen.json"
-    command = _script(
-        tmp_path, f"cat > {seen}\nprintf 'line1\\nline2'\necho warn >&2\n"
-    )
-    payload = _rendered_payload()
-    assert statusline.run_renderer(command, payload) == "line1\nline2"
-    assert json.loads(seen.read_text(encoding="utf-8")) == payload
-    assert capsys.readouterr().err == "warn\n"
-
-
-@pytest.mark.parametrize(
-    ("body", "reason"),
-    [
-        ("exit 3\n", "退出码 3"),
-        ("true\n", "没有输出"),
-        ("sleep 5\n", "未结束"),
-    ],
-)
-def test_renderer_failures_fall_back_with_reason(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    body: str,
-    reason: str,
-) -> None:
-    monkeypatch.setattr(statusline, "RENDERER_TIMEOUT_SECONDS", 0.3)
-    payload = _rendered_payload()
-    output = statusline.run_renderer(_script(tmp_path, body), payload)
-    assert output == statusline.builtin_line(payload)
-    assert reason in capsys.readouterr().err
-
-
-def test_recursive_renderer_is_not_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    marker = tmp_path / "ran"
-    command = f"touch {marker}; python -m claudex.statusline"
-    payload = _rendered_payload()
-    assert statusline.run_renderer(command, payload) == statusline.builtin_line(payload)
-    assert not marker.exists()
-    assert "claudex.statusline" in capsys.readouterr().err
-
-
-def test_unconfigured_renderer_is_silent(capsys: pytest.CaptureFixture[str]) -> None:
-    payload = _rendered_payload()
-    assert statusline.run_renderer(None, payload) == statusline.builtin_line(payload)
-    assert statusline.run_renderer("", payload) == statusline.builtin_line(payload)
-    assert capsys.readouterr().err == ""
-
-
-def test_builtin_line_content() -> None:
-    quota = _quota("or", _record({"total_credits": 20.0, "total_usage": 7.66}))
-    payload = _prepare(
-        _payload(
-            api_ms=100, native_cost=0.1, usage=_usage(100000, 1000), effort="high"
+        ({"effort_asked": "medium", "effort_actual": "low"}, "medium→low"),
+        ({"effort_assured": False}, "high?"),
+        (
+            {"effort_asked": "medium", "effort_actual": "low", "effort_assured": False},
+            "medium→low?",
         ),
-        quota=quota,
-    )
-    assert statusline.builtin_line(payload) == (
-        "Vendor: Model C · high · $0.21 · or $12.34 left"
-    )
+    ],
+)
+def test_slots_effort_marker(overrides: dict[str, object], marker: str) -> None:
+    slots = statusline.to_slots(_extra(**overrides))
+    assert slots["after_model"] == [marker]
 
 
-# -----------------------------------------------------------------------------
-# 后台刷新
+def test_slots_fast_and_cost_prefix() -> None:
+    slots = statusline.to_slots(_extra(fast=True, cost_estimated=True))
+    assert slots["after_model"] == ["Fast"]
+    assert slots["cost_prefix"] == "≈"
+
+
+def test_slots_windows_and_balance() -> None:
+    windows = (
+        _window("5h", 0.5, 18000, NOW + 100),
+        _window("7d", 0.2, 604800),
+        _window("5h-b", 0.1, 17000),
+        _window("1d", 0.3, 86400),
+        _window("x", 0.4, None),
+    )
+    slots = statusline.to_slots(_extra(windows=windows))
+    assert slots["limits_label"] == "sub（codex）"
+    assert slots["after_limits"] == ["5h-b 10%", "1d 30%", "x 40%"]
+    balance = statusline.to_slots(
+        _extra(source="or", source_type="openrouter", balance=12.5)
+    )
+    assert balance["after_limits"] == ["or（openrouter）", "余额 $12.50"]
+
+
+def test_slots_no_window_fits() -> None:
+    slots = statusline.to_slots(_extra(windows=(_window("1d", 0.3, 86400),)))
+    assert "limits_label" not in slots
+    assert slots["after_limits"] == ["sub（codex）", "1d 30%"]
+
+
+def test_rewrite_rate_limits_from_windows() -> None:
+    windows = (
+        _window("5h", 0.5, 18000, NOW + 100),
+        _window("5h-b", 0.1, 17000),
+        _window("7d", 0.2, 600000),
+        _window("1d", 0.3, 86400),
+    )
+    result = statusline.rewrite(_payload(), _record(), None, limits=windows)
+    assert result["rate_limits"] == {
+        "five_hour": {"used_percentage": 50.0, "resets_at": NOW + 100},
+        "seven_day": {"used_percentage": 20.0},
+    }
+
+
+def test_antigravity_groups_share_positions() -> None:
+    record = _record()
+    record["models"]["model-g"] = {
+        "name": "Model G",
+        "source": "ag",
+        "source_type": "antigravity",
+        "context": None,
+        "efforts": ["low", "high"],
+        "price": None,
+    }
+    buckets = (
+        Bucket(_window("Family A 7d", 0.1, 604800), "Family A"),
+        Bucket(_window("Family A 5h", 0.25, 18000), "Family A"),
+        Bucket(_window("Family B 7d", 0.4, 604800), "Family B"),
+        Bucket(_window("Family B 5h", 0.8, 18000), "Family B"),
+    )
+    snapshot = QuotaSnapshot(
+        {"ag": SourceQuota("ag", "antigravity", read_at=NOW, buckets=buckets)}, NOW
+    )
+    payload = _payload("model-g", level="high")
+    info = statusline.extra(payload, record, snapshot, cost_estimated=False)
+    assert [w.label for w in info.windows] == [b.window.label for b in buckets]
+    result = statusline.rewrite(payload, record, None, limits=info.windows)
+    assert result["rate_limits"] == {
+        "five_hour": {"used_percentage": 80.0},
+        "seven_day": {"used_percentage": 40.0},
+    }
+    slots = statusline.to_slots(info)
+    assert slots["limits_label"] == "ag（antigravity）"
+    assert slots["after_limits"] == ["Family A 7d 10%", "Family A 5h 25%"]
+    line = statusline.format_extra(info)
+    for label in (
+        "Family A 7d 10%",
+        "Family A 5h 25%",
+        "Family B 7d 40%",
+        "Family B 5h 80%",
+    ):
+        assert label in line
+
+
+def test_rewrite_rate_limits_none_fit() -> None:
+    result = statusline.rewrite(
+        _payload(), _record(), None, limits=(_window("1d", 0.3, 86400),)
+    )
+    assert "rate_limits" not in result
+
+
+# --------------------------------------------------------------------------
+# main：渲染器、两种 extras、内置的一行、刷新与费用
+
+
+@dataclass
+class Session:
+    """一个用例的环境：渲染器记下输入的文件，后台刷新被拉起的次数。"""
+
+    renderer_input: Path
+    spawned: list[str] = field(default_factory=list)
 
 
 @pytest.fixture
-def spawned(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
-    calls: list[tuple[str, ...]] = []
+def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Session:
+    """把后台的额度刷新换成记录调用的替身。"""
+    result = Session(tmp_path / "renderer-input.json")
     monkeypatch.setattr(
-        statusline, "spawn_refresh", lambda command: calls.append(tuple(command))
+        statusline, "_spawn_refresh", lambda: result.spawned.append("x")
     )
-    return calls
+    return result
 
 
-def test_refresh_spawns_quota_module(spawned: list[tuple[str, ...]]) -> None:
-    assert statusline.maybe_spawn_refresh(NOW) is True
-    assert spawned == [(sys.executable, "-P", "-m", "claudex.quota")]
-    assert jsonio.read_json_object(paths.refresh_file()) == {"spawned_at": NOW}
+def _write_session(
+    record: SessionRecord, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    settings_path, record_path = launch.write_session({"env": {}}, record)
+    monkeypatch.setenv("CLAUDEX_SESSION_FILE", str(record_path))
+    return settings_path, record_path
 
 
-def test_refresh_is_throttled_for_sixty_seconds(spawned: list[tuple[str, ...]]) -> None:
-    statusline.maybe_spawn_refresh(NOW)
-    assert statusline.maybe_spawn_refresh(NOW + 59) is False
-    assert statusline.maybe_spawn_refresh(NOW + 60) is True
-    assert len(spawned) == 2
-
-
-def test_refresh_respects_attempt_record_and_keeps_its_keys(
-    spawned: list[tuple[str, ...]],
-) -> None:
-    jsonio.write_json_atomic(
-        paths.refresh_file(), {"attempted_at": NOW - 30, "result": "ok"}
-    )
-    assert statusline.maybe_spawn_refresh(NOW) is False
-    assert statusline.maybe_spawn_refresh(NOW + 30) is True
-    assert jsonio.read_json_object(paths.refresh_file()) == {
-        "attempted_at": NOW - 30,
-        "result": "ok",
-        "spawned_at": NOW + 30,
-    }
-
-
-def test_no_refresh_env_disables_spawn(
-    spawned: list[tuple[str, ...]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("CLAUDEX_NO_REFRESH", "1")
-    assert statusline.maybe_spawn_refresh(NOW) is False
-    assert spawned == []
-    assert not paths.refresh_file().exists()
-
-
-# -----------------------------------------------------------------------------
-# 入口
-
-
-def _run_main(
+def _run(
+    payload: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    payload: dict[str, object],
 ) -> tuple[str, str]:
-    monkeypatch.setenv("CLAUDEX_NO_REFRESH", "1")
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     assert statusline.main() == 0
     captured = capsys.readouterr()
     return captured.out, captured.err
 
 
-def test_main_refreshes_snapshot_mtime(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    profile_file = _write_snapshot()
-    settings_file = profile_file.with_name("daily-aaaaaaaaaaaa.settings.json")
-    old = 1_000_000_000
-    for path in (profile_file, settings_file):
-        os.utime(path, (old, old))
-    monkeypatch.setenv("CLAUDEX_PROFILE_FILE", str(profile_file))
-    out, err = _run_main(monkeypatch, capsys, _payload())
-    assert out.startswith("Vendor: Model C")
-    assert err == ""
-    assert profile_file.stat().st_mtime > old
-    assert settings_file.stat().st_mtime > old
-    assert render.prune_snapshots() == []
+def _renderer(session: Session, text: str = "RENDERED") -> str:
+    return f"cat > {session.renderer_input}; printf '{text}'"
 
 
-def test_main_writes_session_state_in_tmpdir(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("CLAUDEX_PROFILE_FILE", str(_write_snapshot()))
-    _run_main(
-        monkeypatch,
-        capsys,
-        _payload(api_ms=100, native_cost=0.1, usage=_usage(1000, 0), session="abc"),
-    )
-    state_file = statusline.state_path("abc")
-    assert state_file.parent == Path(os.environ["TMPDIR"])
-    assert state_file.name.startswith("claudex-sl-")
-    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
-    assert statusline.load_state(state_file)["settled_events"] == 1
-
-
-def test_main_with_unreadable_profile_warns(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    missing = paths.sessions_dir() / "daily-ffffffffffff.profile.json"
-    monkeypatch.setenv("CLAUDEX_PROFILE_FILE", str(missing))
-    out, err = _run_main(monkeypatch, capsys, _payload())
-    assert "profile unreadable" in err
-    assert "profile unavailable" in out
-
-
-def test_main_uses_configured_renderer(
-    tmp_path: Path,
+def test_line_mode_output(
+    session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("CLAUDEX_PROFILE_FILE", str(_write_snapshot()))
-    seen = tmp_path / "seen.json"
-    monkeypatch.setenv(
-        "CLAUDEX_STATUSLINE_COMMAND", _script(tmp_path, f"cat > {seen}\nprintf ok\n")
+    _write_session(_record(renderer=_renderer(session)), monkeypatch)
+    out, _err = _run(_payload(), monkeypatch, capsys)
+    assert out == "RENDERED\nclaudex sub（codex）"
+    given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert "rate_limits" not in given
+    assert "slots" not in given
+    assert "claudex" not in given
+
+
+def test_slots_mode_output(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(renderer=_renderer(session), extras="slots"), monkeypatch)
+    snapshot = _snapshot(
+        _window("5h", 0.5, 18000, NOW + 100), _window("7d", 0.2, 604800)
     )
-    out, _err = _run_main(monkeypatch, capsys, _payload())
-    assert out == "ok"
-    received = json.loads(seen.read_text(encoding="utf-8"))
-    assert set(received["claudex"]) == CLAUDEX_KEYS
-    assert "prompt_cache" not in received
+    monkeypatch.setattr(quota, "load_cache", lambda: snapshot)
+    out, _err = _run(_payload(), monkeypatch, capsys)
+    assert out == "RENDERED"
+    given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert given["rate_limits"] == {
+        "five_hour": {"used_percentage": 50.0, "resets_at": NOW + 100},
+        "seven_day": {"used_percentage": 20.0},
+    }
+    assert given["slots"]["limits_label"] == "sub（codex）"
+    assert "claudex" not in given
 
 
-def test_load_profile_snapshot_rejects_bad_structure(tmp_path: Path) -> None:
-    broken = dict(_profile())
-    broken["tiers"] = {"fable": "missing/ref"}
-    path = tmp_path / "x.profile.json"
-    path.write_text(json.dumps(broken), encoding="utf-8")
-    with pytest.raises(ValueError, match="tiers"):
-        statusline.load_profile_snapshot(path)
+def test_slots_mode_non_subscription_has_no_rate_limits(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(renderer=_renderer(session), extras="slots"), monkeypatch)
+    monkeypatch.setattr(
+        quota, "load_cache", lambda: _snapshot(_window("5h", 0.5, 18000))
+    )
+    _run(_payload("oa/model-h"), monkeypatch, capsys)
+    given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert "rate_limits" not in given
+    assert given["slots"]["after_limits"] == ["oa（openai）"]
+
+
+@pytest.mark.parametrize("extras", ["line", "slots"])
+@pytest.mark.parametrize("case", ["fail", "timeout", "empty", "none"])
+def test_fallback_line(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extras: str,
+    case: str,
+) -> None:
+    renderers = {"fail": "exit 3", "timeout": "sleep 5", "empty": "true", "none": None}
+    monkeypatch.setattr(statusline, "RENDERER_TIMEOUT", 0.3)
+    _write_session(_record(renderer=renderers[case], extras=extras), monkeypatch)
+    out, err = _run(_payload(), monkeypatch, capsys)
+    first, second = out.split("\n")
+    assert "Model A" in first
+    assert second == "claudex sub（codex）"
+    if case != "none":
+        assert "渲染器" in err
+
+
+def test_refresh_spawned_when_cache_old(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(), monkeypatch)
+    old = QuotaSnapshot({}, NOW - 120)
+    monkeypatch.setattr(quota, "load_cache", lambda: old)
+    _run(_payload(), monkeypatch, capsys)
+    assert session.spawned == ["x"]
+    _run(_payload(), monkeypatch, capsys)
+    assert session.spawned == ["x"]
+    del session
+
+
+def test_spawn_refresh_ignores_current_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[list[str]] = []
+
+    def fake_popen(argv: list[str], **_options: object) -> None:
+        spawned.append(argv)
+
+    monkeypatch.setattr(statusline.subprocess, "Popen", fake_popen)
+    statusline._spawn_refresh()
+    (argv,) = spawned
+    # -P：不把当前目录放进 sys.path，项目里同名的包不会顶替安装的 claudex
+    assert argv[1:4] == ["-P", "-m", "claudex.cli"]
+
+
+def test_no_refresh_when_cache_fresh(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(), monkeypatch)
+    monkeypatch.setattr(quota, "load_cache", lambda: QuotaSnapshot({}, NOW))
+    _run(_payload(), monkeypatch, capsys)
+    assert session.spawned == []
+    del session
+
+
+def test_mtimes_refreshed(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings_path, record_path = _write_session(_record(), monkeypatch)
+    old = time.time() - 3 * 86400
+    for path in (settings_path, record_path):
+        os.utime(path, (old, old))
+    _run(_payload(), monkeypatch, capsys)
+    for path in (settings_path, record_path):
+        assert path.stat().st_mtime > old + 86400
+    del session
+
+
+def test_cost_settlement(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(renderer=_renderer(session)), monkeypatch)
+    payload = _payload("or/vendor-model-c")
+    _run(payload, monkeypatch, capsys)
+    first = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    # 1000×1e-6 + 200×2e-6 + 400×1e-7 + 100×1e-6（缓存写没有单价时按输入单价）
+    expected = 0.001 + 0.0004 + 0.00004 + 0.0001
+    assert first["cost"]["total_cost_usd"] == pytest.approx(expected)
+    _run(payload, monkeypatch, capsys)
+    again = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert again["cost"]["total_cost_usd"] == pytest.approx(expected)
+    later = copy.deepcopy(payload)
+    window = _get(later, "context_window")
+    assert isinstance(window, dict)
+    cast("dict[str, object]", window)["total_input_tokens"] = 3000
+    # 累计数变了而这次响应的用量没变（累计可能含 subagent 的用量，没有核实）：不再结算
+    _run(later, monkeypatch, capsys)
+    third = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert third["cost"]["total_cost_usd"] == pytest.approx(expected)
+    # 下一次主对话响应的用量不同：加上这一次的费用
+    following = copy.deepcopy(later)
+    usage = _get(following, "context_window", "current_usage")
+    assert isinstance(usage, dict)
+    cast("dict[str, object]", usage)["input_tokens"] = 2000
+    _run(following, monkeypatch, capsys)
+    fourth = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    second_response = 0.002 + 0.0004 + 0.00004 + 0.0001
+    assert fourth["cost"]["total_cost_usd"] == pytest.approx(expected + second_response)
+
+
+def test_cost_absent_until_priced_response(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(renderer=_renderer(session)), monkeypatch)
+    payload = _payload("model-a")
+    _run(payload, monkeypatch, capsys)
+    given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert "total_cost_usd" not in given["cost"]
+
+
+def test_cost_estimated_marker(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(renderer=_renderer(session)), monkeypatch)
+    # openrouter 类来源上的费用是按实际计价条目算的，不是估算
+    exact, _err = _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
+    assert "费用为估算" not in exact
+    # openai 类来源借用目录的单价，是按标价折算的估算；此后整个会话都标为估算
+    estimated, _err = _run(_payload("oa/model-h", level=None), monkeypatch, capsys)
+    assert "费用为估算" in estimated
+
+
+def test_without_record_still_prints(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("CLAUDEX_SESSION_FILE", raising=False)
+    out, err = _run(_payload(), monkeypatch, capsys)
+    assert "Original Name" in out
+    assert err
+    del session
+
+
+def test_settlement_state_mtime_refreshed(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(), monkeypatch)
+    payload = _payload("or/vendor-model-c")
+    _run(payload, monkeypatch, capsys)
+    (state,) = [p for p in paths.sessions_dir().iterdir() if p.name.startswith("cost-")]
+    old = time.time() - 3 * 86400
+    os.utime(state, (old, old))
+    # 同一次响应再运行一次：不计费，但结算文件的修改时间照样刷新
+    _run(payload, monkeypatch, capsys)
+    assert state.stat().st_mtime > old + 86400
+    del session
+
+
+def test_settlement_state_location(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_session(_record(), monkeypatch)
+    _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
+    states = [p for p in paths.sessions_dir().iterdir() if p.name.startswith("cost-")]
+    assert len(states) == 1
+    assert states[0].stat().st_mode & 0o777 == 0o600
+    del session

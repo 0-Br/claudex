@@ -1,0 +1,9 @@
+{
+  "cleanupPeriodDays": 30,
+  "permissions": {
+    "deny": ["Read(./.env)"]
+  },
+  "env": {
+    "EXAMPLE_VARIABLE": "1"
+  }
+}

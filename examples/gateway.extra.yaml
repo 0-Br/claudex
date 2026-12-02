@@ -1,0 +1,32 @@
+# 网关自己的设置，使用 CLIProxyAPI v8 的布局，并入 claudex 生成的网关配置。
+# 监听、客户端的 key、管理密钥、OAuth 凭据目录、缓存库与 claudex 的来源由 claudex 生成，
+# 这里不能写；api-keys 与 requests.payload 之下的列表里，这里的项排在生成的项之前。
+
+observability:
+  logs:
+    debug: false
+    logging-to-file: true
+
+routing:
+  strategy: round-robin
+
+# 一个 claudex 之外的通用来源，名字不能与 claudex 的来源同名
+api-keys:
+  openai-compatibility:
+    - name: extra-source
+      prefix: extra-source
+      base-url: https://example.invalid/v1
+      keys:
+        - api-key: replace-with-your-key
+      models:
+        - name: model-z
+          alias: model-z
+
+requests:
+  payload:
+    override:
+      - models:
+          - name: "extra-source/*"
+            protocol: openai
+        params:
+          temperature: 0.2

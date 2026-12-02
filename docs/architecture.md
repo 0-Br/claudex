@@ -1,73 +1,105 @@
 # claudex 架构
 
-claudex 系统设计的现行事实。
+本文件记载 claudex 0.2 的系统设计：它是什么、按哪些原则设计、由哪些模块组成、启动时按什么次序工作、数据放在哪里，以及 claudex 与 Claude Code、网关各自承担什么。设计的全文与理由见 `docs/specs/2026-12-01-rewrite-design.md`。
 
 ## 项目定位
 
-claudex 以专用 settings 启动 Claude Code，让它的四个模型档位（fable、opus、sonnet、haiku）各自落到用户选定的后端。后端经本机回环地址上的 CLIProxyAPI 网关接入，分两类：网关以 OAuth 反代的订阅通道（Codex、Antigravity），以及网关按 OpenAI 或 Anthropic 兼容格式转发的通用接口（OpenRouter 与任意兼容端点）。
+claudex 以一份专用的启动设置运行 Claude Code，将模型请求经本机回环地址上的 CLIProxyAPI 网关转到使用者选定的后端：订阅来源（`codex`、`antigravity`，经网关的 OAuth 通道）与通用来源（`openrouter`、`openai`、`anthropic`，经 key）。一份 `claudex.toml` 写明来源与四档表（`[tiers]` 里 fable、opus、sonnet、haiku 四档各落到哪个模型的那张表）；claudex 生成网关的配置、按需拉起网关、取得模型的清单与元数据、写出启动设置，再运行 `claude`。
 
-能力边界：claudex 生成网关配置、管理网关进程与受管升级、为每次启动生成会话快照、提供状态栏适配器与后台刷新；它不实现协议转换（由网关完成），不带状态栏渲染器本身（交给用户配置的底层渲染器，没有时出一行简版），只支持 Linux x86_64 上的 Claude Code。
+能力的边界：
+
+- 只管启动与配置，不代理请求：协议转换、凭据的轮换与冷却都在网关里。
+- 只支持 Linux x86_64 与 CLIProxyAPI v8 的配置布局。
+- 不改写使用者的 Claude 用户设置；与普通的 Claude Code 会话共用其余的全部配置。
+- 费用是按 OpenRouter 标价折算的估算，不是账单；额度只接入 Codex、Antigravity 与 OpenRouter 三种来源。
 
 ## 核心设计原则
 
-- **单一配置**：用户只维护 `claudex.toml`、不含 key 的 `gateway.base.yaml` 与 `settings.base.json`；网关的来源段、key 与会话 settings 都由 claudex 派生。接入或移除一个来源只改一处，因为多处手写同一份事实迟早不一致。
-- **只列要用的模型**：每个来源显式列出挑中的模型，没列的不进网关配置、不进模型选择器。订阅通道在网关里仍提供全部模型，挑选只在 claudex 一侧生效。
-- **元数据自动取，出错即报**：context、档位与显示名按“显式配置、网关模型定义或 OpenRouter 目录、模型 id”的顺序取；网关定义每次启动在线取，取不到就报错退出，不做离线降级，也不做多候选的自动回退。问题应当在出现时就被看见并修掉，而不是被悄悄绕开。
-- **不提醒过期**：没有复核日期与过期告警。只有真问题才报：引用的模型不在网关里、订阅模型不在网关定义里、slug 不在目录里、配置错误。
-- **不可变快照**：每次启动生成按内容摘要命名的快照，会话只读启动时那一份；配置之后的改动不影响已开着的会话，不需要会话中途的一致性检查。
-- **统一计价**：费用一律按 OpenRouter 目录的标价计，含缓存读写；非 OpenRouter 来源显示等价花费并标 ≈。不维护各来源自己的价格表。
-- **凭据只在文件里**：key 只从 0600 的文件读，只写进 0600 的 `gateway.yaml`；不进命令行参数、日志、错误信息、快照与状态文件。本机对网关的请求不走环境代理。
-- **结构化的状态栏契约**：适配器把 claudex 口径的信息放进状态栏 JSON 的 `claudex` 对象，交给底层渲染器；不解析、不改写渲染器的输出。
+- **配置只写选择**。模型的显示名、上下文长度、推理档位与单价由 claudex 在运行时从网关与 OpenRouter 目录取得，配置里只写来源、四档与少数例外；代码里不出现任何具体的模型名与网关的版本号，所以上游上架或改名模型时 claudex 不必发布新版本。
+- **结构错误当场拦下，上游的变化只拦截本次**。配置文件的结构错误（语法、不认识的键、不合规则的取值）在任何网络请求之前报错并指出位置；上游变化造成的失效只拦截这一次启动用到的四档，其余的由诊断命令报告。
+- **命令行严格**。只在完全识别输入时才启动会话，交给 `claude` 的参数只写在 `--` 之后，使一个拼错的词不会被当作提示词启动一个会话。
+- **与普通会话共用，不改使用者的设置**。会话经视图目录读写 Claude 配置：除用户设置之外都是链接，用户设置由 claudex 持有，叠加 claudex 一侧的改动；claudex 任何时候都不写入使用者 Claude 配置目录里的用户设置 `settings.json`。使用者自己的状态栏程序（渲染器）也不必知道 claudex：适配器只改几个标准字段，特有的内容另起一行或经通用的显示槽位给出。
+- **推理档位的换算可见**。只有一条规则（不超过所选档位的最高受支持档位），只有一个函数实现这条规则，网关规则、启动设置、`models` 的列表与状态栏都经这个函数取得；实际的档位总是显示出来，没有保证时标明。
+- **凭据只在文件里**。key 只从 0600 的文件读取，只写入 0600 的网关配置，不进入命令行参数、日志、错误信息、启动设置与缓存。
+- **能交给上游的交给上游**。见“与上游能力的分工”一节；Claude Code 或网关提供了等价的能力时，claudex 的对应部分退场。
 
 ## 技术栈
 
-- Python 3.14，只依赖 PyYAML（钉死版本），其余标准库。
-- 启动器是 bash，因为它要在 `exec claude` 之前管理网关进程（flock、PID 身份核对、端口与健康检查），这部分只实现一份，Python 侧需要启停网关时也调它。
-- 打包用 hatchling；启动器与 `claudex-client-key` 作为 shared-scripts 装进 uv tool 环境的 `bin/`，日常按 git tag 安装为 uv tool。
-- 开发工具：pytest（版本由 `uv.lock` 钉住）、ruff、basedpyright（standard 档）。ruff 与 basedpyright 不进项目环境，需要另行安装；仓库不带 ruff 的规则配置，维护者用自己的全局配置检查。
-- 不选：PyPI 发布；把状态栏渲染器并入本包；Python 实现的启动器。
+- Python 3.12 起，运行依赖只有 PyYAML；标准库完成 HTTP、文件锁、进程与 TOML 的解析。
+- 以 uv tool 按 git tag 安装，提供 `claudex` 与 `claudex-client-key` 两个入口。
+- 测试使用 pytest，全部离线：网关、`claude`、OpenRouter 与额度接口都由本地的假程序或假服务代替。
+
+不选的方案：bash 启动器（0.1 的形态，解析配置与生成设置都要在 Python 与 shell 之间来回）；换用现成的同类工具（不支持四档表与视图目录这两项核心的需求，claudex 吸收了其中命令分发、在线的模型目录与分节诊断的做法）；为 claudex 另建一份独立的 Claude 配置目录（会话记录、规则与插件都会分成两份，与“体验一致”的要求相抵）。
 
 ## 模块
 
 | 模块 | 职责 |
 | --- | --- |
-| `bin/claudex` | 解析启动参数、`gateway start` 与 `stop`、按启动次序调 Python 内部子命令、`exec claude`；其余子命令转给 `claudex.cli` |
-| `bin/claudex-client-key` | 输出下游 key 一行，供派生 settings 的 `apiKeyHelper` 与其他本机工具调用 |
-| `paths.py` | 配置根、state 根与全部文件路径，调用时求值 |
-| `jsonio.py` | JSON 的原子写入与读取 |
-| `config.py` | `claudex.toml` 的解析、校验与模型引用解析 |
-| `gateway.py` | 生成与就地覆写 `gateway.yaml`、读 key、查询网关、等待模型注册 |
-| `catalog.py` | OpenRouter 目录缓存、元数据取值、计价 |
-| `render.py` | 会话快照与派生 settings、快照清理、preflight |
-| `statusline.py` | 状态栏适配器 |
-| `quota.py` | 后台刷新程序：订阅额度、OpenRouter 余额、目录与网关新版记录 |
-| `upgrade.py` | 网关的受管升级与受管重启、发布变更摘要 |
-| `probe.py` | 来源探测 |
-| `cli.py` | 全部 Python 子命令与启动器用的内部子命令 |
-| `templates/` | `init` 写出的起步文件与 bash 补全脚本 |
+| `cli` | 命令分发、参数解析、退出码；命令表 `COMMANDS` 与启动选项表 |
+| `config` | `claudex.toml` 与两份片段（`gateway.extra.yaml` 与 `claude.extra.json`）的解析与校验，模型引用的解析 |
+| `paths` | 六个可写的根目录与全部文件路径，用到时求值 |
+| `keys` | key 文件的生成、读取、权限与格式校验；`claudex-client-key` 的入口 |
+| `effort` | 推理档位的名字、归一与换算，换算只有 `resolve` 一个函数 |
+| `lineup` | 模型的清单与元数据：网关的模型定义、OpenRouter 目录、配置里的例外，带缓存 |
+| `gateway.client` | 对本机网关的 HTTP 请求，包括管理接口；不经代理，带超时 |
+| `gateway.render` | 生成网关配置，按输入的摘要判定是否重写，临时文件加改名写入 |
+| `gateway.process` | 网关进程的拉起、停止、身份核对与健康检查 |
+| `gateway.install` | 网关二进制的下载、校验与版本切换 |
+| `view` | 使用者 Claude 配置的定位，视图目录的同步：链接、并入与用户设置的叠加 |
+| `launch` | 启动的校验、启动设置与会话记录的生成、`exec claude` |
+| `doctor` | 分节的诊断与修复 |
+| `quota` | 订阅额度与余额的读取与缓存 |
+| `statusline` | 状态栏适配器与费用结算 |
+| `probe` | 对一个模型的能力探测 |
+| `output` | 异常的基类与面向使用者的输出 |
+
+依赖的方向：`cli` 在最上层；`launch` 与 `doctor` 使用 `view`、`lineup` 与 `gateway`；`gateway` 与 `lineup` 使用 `config`、`keys` 与 `effort`；`paths` 与 `output` 在最下层，不依赖其他模块。
 
 ## 启动次序
 
-启动会话，以及 `login`、`probe`、`upgrade`、`gateway start`、`gateway restart` 这些用到网关的入口，都按同一次序：
+1. 解析参数：遇到无法识别的词时，以退出码 2 结束。
+2. 读取并校验 `claudex.toml` 与两份片段；这时还没有任何网络请求。
+3. 确定这次的四档与主模型：四档表加上启动选项的替换。
+4. 获取不依赖网关的元数据：配置里的例外与 OpenRouter 目录（在线或缓存）。
+5. 准备网关：配置的输入有变化时重新生成，网关尚未运行时拉起，等到健康检查通过。
+6. 获取 `/v1/models` 与模型定义，得到清单与全部元数据。
+7. 核对这次的四档都在清单里。
+8. 同步视图目录，写出启动设置与会话记录，整理环境变量，`exec claude --settings <文件>`。
 
-1. 生成 `gateway.yaml`：内容不变不重写；有变时先写临时文件并回读校验，再就地覆写原文件。网关对配置文件的监视挂在文件的 inode 上，替换文件会撤掉监视，就地覆写则触发它的热加载（有 150 毫秒去抖）。
-2. 确保网关在跑：没在跑就以 `-config <state>/gateway.yaml` 拉起，环境里设 `WRITABLE_PATH=<state 目录>`，让网关日志与失败快照落在 state 的 `logs/`（网关没有日志目录的配置项）。
-3. 这次改写了配置且网关原本就在跑时，轮询 `/v1/models`，直到本次配置里的全部通用来源模型都出现；等不到就报错并提示受管重启，不自动重启。
-4. 启动会话时最后渲染快照：在线取订阅通道的模型定义与网关模型列表，生成 `sessions/<profile>-<摘要>.profile.json` 与 `.settings.json`，然后 `exec claude --settings <快照>`。
+会话里运行的状态栏命令是 `python -P -m claudex.statusline`：它读取会话记录，改写输入里的标准字段，调用使用者的渲染器，按 `extras` 另画一行或填写显示槽位；额度缓存过期时在后台拉起一次 `claudex quota --refresh`。
 
-## 数据落点
+## 数据的位置
 
-- 配置根 `~/.config/claudex/`（`CLAUDEX_CONFIG_DIR`）：用户的三份配置、两枚本地 key、`keys/` 下的上游 key。
-- state 根 `~/.local/state/claudex/`（`CLAUDEX_STATE_DIR`）：生成的 `gateway.yaml`、网关进程记录与启动锁、网关日志、会话快照、目录缓存、额度缓存与刷新记录、网关新版记录、受管升级记录与锁。
-- 固定位置：OAuth 凭据 `~/.local/share/claudex/auth/`；网关二进制 `~/.local/bin/cli-proxy-api`，它是指向 `~/.local/lib/cliproxyapi/<版本>/` 的 symlink，由受管升级切换。
-- 会话内的费用结算状态在 `$TMPDIR`。
+| 根目录 | 缺省 | 内容 |
+| --- | --- | --- |
+| 配置目录 | `~/.config/claudex/` | `claudex.toml`、两份片段、key 文件 |
+| 数据目录 | `~/.local/share/claudex/` | 网关的 OAuth 凭据目录 `auth/` |
+| 状态目录 | `~/.local/state/claudex/` | 网关配置与摘要、进程记录与锁、网关日志、`sessions/` 下的启动设置、会话记录与费用结算状态、额度缓存、视图目录的根 `claude-view/` |
+| 缓存目录 | `~/.cache/claudex/` | 网关模型定义与 OpenRouter 目录的缓存 |
+| 网关的各个版本 | `~/.local/lib/cliproxyapi/` | 每个版本都有一个子目录 |
+| 网关的链接 | `~/.local/bin/` | `cli-proxy-api` |
 
-逐文件的清单与权限见 README 第 11 节。
+每个根目录各有一个 `CLAUDEX_*_DIR` 环境变量，前四个根目录另外读取 `XDG_*_HOME`。配置目录与数据目录只由 `claudex init` 建立，其余按需建立，目录的权限为 0700，含凭据的文件为 0600。视图目录与状态目录里的内容都可以由使用者的配置与 claudex 的配置重建；使用者的 Claude 配置目录由 Claude Code 管理，claudex 不建立它，只将视图目录里 Claude Code 新建的条目并入其中。
 
-## 状态栏与后台刷新
+## 与上游能力的分工
 
-状态栏适配器每次刷新时读会话快照（并刷新快照的修改时间，使运行中会话的快照不被清理），按响应结算费用，读额度缓存，改写状态栏 JSON 后交给底层渲染器；渲染器缺失或失败时输出内置简版。它按 60 秒节流、以不等待的方式抢 `refresh.lock` 拉起 `claudex.quota`；刷新程序整个运行期持有这把锁，所以同一时刻只有一个刷新在跑，`refresh.json` 的读改写不会互相覆盖。
+| 事项 | 谁承担 | 说明 |
+| --- | --- | --- |
+| 协议转换、OAuth、凭据的轮换与冷却 | 网关 | claudex 只生成配置 |
+| `/model` 的清单 | Claude Code 的 `modelPicker` | claudex 只写这个键 |
+| 按模型的压缩窗口与推理强度上限 | Claude Code 的 `modelSettings` | claudex 只写取值 |
+| 推理档位的改写 | 网关的 `requests.payload` 规则 | 通用来源的规则由 claudex 生成；订阅来源由网关按模型定义换算 |
+| 模型的选择不写入使用者的设置 | Claude Code 的 `CLAUDE_CONFIG_DIR` | claudex 建立并同步视图目录，其余的配置以链接共用 |
+| 状态栏的渲染 | 使用者的渲染器 | claudex 只改几个标准字段；特有的内容另起一行，或者经通用的显示槽位交给渲染器 |
+| 模型的清单与定义 | 网关的管理接口 | claudex 只读取并缓存 |
+| 网关的版本 | 使用者 | claudex 提供安装命令，不自动升级 |
+| 费用的估算 | claudex | Claude Code 的原生费用对第三方模型没有意义 |
+| 订阅额度的汇总 | claudex | 网关没有统一的额度接口 |
 
-## 受管升级
+## 改动时要守住的约束
 
-升级与重启由 fork 出的、脱离当前会话的 worker 执行：核对旧服务身份，调 `claudex gateway stop` 停旧，升级时切换 `~/.local/bin/cli-proxy-api`，调 `claudex gateway start` 起新（它在网关不健康时非零退出），再核对新服务身份；任一步失败回退到旧二进制与旧服务，停旧之后的任何异常都落 failed 并回滚。发布包按官方 `checksums.txt` 校验，归档成员做路径穿越与 symlink 检查。同一时刻只允许一次 rollout。
+- 不写使用者的用户设置；对使用者 Claude 配置目录的写入只有“将视图目录里不是链接的条目并入其中”一种，并且不覆盖已有的内容。
+- key 不进入命令行参数、日志、错误信息、启动设置、会话记录与缓存；涉及 key 的测试断言这一点。
+- 网关配置以临时文件加改名写入，是否重写按输入的摘要判定，不比较文件的内容。
+- 推理档位的换算只经 `effort.resolve`。
+- 测试不联网、不读写真实的根目录与 Claude 配置、不运行真实的 `claude`。

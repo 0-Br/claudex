@@ -1,45 +1,72 @@
-"""起步文件：包内 `templates/` 与仓库 `examples/` 逐字相同，且模板本身能通过校验。"""
+"""起步文件、示例与 bash 补全。"""
 
-import json
 import tomllib
 from importlib import resources
 from pathlib import Path
 
-import pytest
+from claudex import cli, config
+from conftest import Roots
 
-from claudex import config, gateway
-
-EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
-STARTER_FILES = ("claudex.toml", "gateway.base.yaml", "settings.base.json")
+REPO = Path(__file__).resolve().parent.parent
+EXAMPLES = REPO / "examples"
 
 
-def _template_text(name: str) -> str:
+def _template(name: str) -> str:
     return (resources.files("claudex") / "templates" / name).read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("name", STARTER_FILES)
-def test_example_matches_packaged_template(name: str) -> None:
-    assert (EXAMPLES_DIR / name).read_text(encoding="utf-8") == _template_text(name)
+def test_starter_parses(tmp_path: Path) -> None:
+    path = tmp_path / "claudex.toml"
+    path.write_text(_template("claudex.toml"), encoding="utf-8")
+    loaded = config.load_config(path)
+    assert loaded.tiers.refs
 
 
-def test_examples_dir_holds_only_starter_files() -> None:
-    assert sorted(p.name for p in EXAMPLES_DIR.iterdir()) == sorted(STARTER_FILES)
+def test_starter_covers_every_key() -> None:
+    data = tomllib.loads(_template("claudex.toml"))
+    assert set(data) == set(config.TOP_KEYS)
+    assert set(data["gateway"]) == set(config.GATEWAY_KEYS)
+    assert set(data["statusline"]) == set(config.STATUSLINE_KEYS)
+    assert set(data["tiers"]) == set(config.TIER_KEYS)
+    source_keys = {key for source in data["sources"].values() for key in source}
+    assert source_keys == {"type", "models", "exclude", "base_url"}
+    source_types = {source["type"] for source in data["sources"].values()}
+    assert source_types == set(config.SOURCE_KEYS)
+    model_keys = {key for entry in data["models"].values() for key in entry}
+    assert model_keys == set(config.MODEL_KEYS)
 
 
-def test_claudex_toml_template_parses() -> None:
-    parsed = config.parse_config(tomllib.loads(_template_text("claudex.toml")))
-    assert parsed.default_profile in parsed.profiles
-    # 起步配置缺省不屏蔽任何 MCP，示例写成注释
-    assert parsed.mcp_deny == ()
+def test_example_matches_starter() -> None:
+    assert (EXAMPLES / "claudex.toml").read_text(encoding="utf-8") == _template(
+        "claudex.toml"
+    )
 
 
-def test_gateway_base_template_passes_forbidden_key_check(tmp_path: Path) -> None:
-    base_file = tmp_path / "gateway.base.yaml"
-    base_file.write_text(_template_text("gateway.base.yaml"), encoding="utf-8")
-    base = gateway.load_gateway_base(base_file)
-    assert not set(base) & set(gateway.FORBIDDEN_BASE_KEYS)
-    assert base["disable-image-generation"] == "chat"
+def test_gateway_extra_example_valid(roots: Roots) -> None:
+    roots.config.mkdir(mode=0o700)
+    text = (EXAMPLES / "gateway.extra.yaml").read_text(encoding="utf-8")
+    (roots.config / "gateway.extra.yaml").write_text(text, encoding="utf-8")
+    assert config.load_gateway_extra()
 
 
-def test_settings_base_template_is_plain_json() -> None:
-    assert isinstance(json.loads(_template_text("settings.base.json")), dict)
+def test_claude_extra_example_valid(roots: Roots) -> None:
+    roots.config.mkdir(mode=0o700)
+    text = (EXAMPLES / "claude.extra.json").read_text(encoding="utf-8")
+    (roots.config / "claude.extra.json").write_text(text, encoding="utf-8")
+    assert config.load_claude_extra()
+
+
+def test_completion_knows_commands_and_options() -> None:
+    script = _template("completion.bash")
+    for name in cli.COMMANDS:
+        assert name in script, name
+    for option in cli.LAUNCH_OPTIONS:
+        assert option in script, option
+    for tier in config.TIERS:
+        assert tier in script
+    assert "complete -F" in script
+
+
+def test_only_new_templates() -> None:
+    names = {p.name for p in (REPO / "src" / "claudex" / "templates").iterdir()}
+    assert names == {"claudex.toml", "completion.bash"}
