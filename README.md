@@ -338,11 +338,18 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 
 | 内容 | 变化 | 升级之后要做的事 |
 | --- | --- | --- |
-| `claudex.toml` | `[tiers]` 换成 `[profiles.<名>]`；`[models]` 新增 `tier`；顶层新增 `default_profile` | 分两步。第一步，把 `[tiers]` 改写成一个 profile，例如 `[profiles.default]`，四个级别的键与 `main` 原样搬进去。第二步，给这四个模型在 `[models."<引用>"]` 里各写 `tier`（模型的级别与所在的键不同时算借用，照常运行）。之后要改由成员自动取得默认，先用 `sources` 或 `models` 列出成员，再删去写明的键。只做第一步时，启动报“写明的默认没有级别” |
+| `claudex.toml` | `[tiers]` 换成 `[profiles.<名>]`；`[models]` 新增 `tier`；顶层新增 `default_profile` | 按表下的两步改写 |
 | 启动的写法 | 新增 `--profile <名>`；`--all` 可以与 `--profile` 同用 | 无 |
 | `claudex models --json` | 每个模型的 `tiers` 改为 `defaults`（它是哪几个级别的默认），新增 `tier` 与 `borrowed`；顶层新增 `profile` 与 `unresolved` | 读取这份输出的脚本改用新的键 |
 | `claudex doctor` | “四档”一节改为“profile”，逐个 profile 核对 | 无 |
 | 启动设置、会话记录、网关配置、状态栏的输入 | 不变 | 无 |
+
+改写 `claudex.toml` 的两步：
+
+1. 把 `[tiers]` 改写成一个 profile，例如 `[profiles.default]`，四个级别的键与 `main` 原样搬进去。
+2. 给这四个模型在 `[models."<引用>"]` 里各写 `tier`。模型的级别与所在的键不同时算借用，照常运行。只做第一步时，启动报“写明的默认没有级别”。
+
+之后要改由成员自动取得默认，先用 `sources` 或 `models` 列出成员，再删去写明的键。
 
 ### 14.2 从 0.1 升级
 

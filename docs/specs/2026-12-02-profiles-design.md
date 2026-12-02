@@ -1,4 +1,4 @@
-# claudex 的 profile：设计与执行计划
+# claudex 的 profile：设计
 
 - 日期：2026-12-02。
 - 说明：claudex 0.2 的四档表改为“模型带级别、profile 是一组模型、四个级别各有默认”的设计，发布 0.3.0；以 `docs/specs/2026-12-01-rewrite-design.md` 为底，只写改变的部分。
@@ -80,60 +80,3 @@ haiku = "or/vendor/model-c"
 ### 1.6 版本与兼容
 
 不兼容：0.2.0 的 `[tiers]` 报错，升 0.3.0。附注 tag 的“兼容”一节写明两步：把 `[tiers]` 改写成一个 profile（四个级别的键与 `main` 原样搬进去）；然后给这四个模型在 `[models."<引用>"]` 里各写 `tier`（模型的级别与所在的键不同时算借用，照常运行）；之后要改由成员自动取得默认，先用 `sources` 或 `models` 列出成员，再删去写明的键。`claudex models --json` 每个模型的 `tiers` 改名为 `defaults`，新增 `tier`、`borrowed`，顶层新增 `profile` 与 `unresolved`。启动设置、会话记录、网关配置与状态栏的输入格式不变。
-
-## 2. 执行计划
-
-- 目标：按第 1 节在 claudex 里实现 profile，发布 0.3.0。
-- 方法概述：配置层加 `tier`、`[profiles]` 与 `default_profile`，去掉 `[tiers]`；启动在取清单之前按 1.2 从配置定出各级别的默认（只对没有被替换的级别），之后的核对、轮询与 key 检查沿用现行的做法，范围按 1.4；网关配置的生成去掉“用到的来源”一支；命令、诊断、补全与文档随之改，面向使用者的文字按 1.0 换名词。
-- Spec：本文件第 1 节；未改动的部分以 `docs/specs/2026-12-01-rewrite-design.md` 为准。
-- 范围外：见头部。
-- 分支：`feat-profiles`（claudex 的 worktree）。
-- 批次：1。
-- 两栏：照默认的划分。
-
-### Global Constraints
-
-- 级别名只有 `fable`、`opus`、`sonnet`、`haiku`；没有级别的模型不能成为 profile 的默认；claudex 不推断级别（1.1 规则 1，1.2）。
-- 各级别的默认只依据配置确定，在取清单之前完成；定不出时报错，不替使用者挑（1.2）。
-- 结构错误在任何网络请求之前报出；所选 profile 之外的问题不拦启动（1.1 规则 5，1.4）。
-- 中止的范围只到这一次的四个级别、主模型与启动选项给出的模型（1.4）。
-- 网关配置的内容与所选的 profile 无关（1.4 第 3 条）。
-- “级别”与“档位”分开使用（1.0）。
-- 命令行照旧严格：不认识的参数一律报错，交给 `claude` 的参数只在 `--` 之后（原设计 §8.1）。
-- 源码与测试里不出现具体的模型名；测试全部离线（`AGENTS.md`“本项目特有的约定”）。
-- 本批的改动作为一个提交（T1 至 T4 互相依赖，分开时中间状态不能运行）；“发布 0.3.0”是合并之后在主分支上的另一个提交，不在本批。
-
-### 文件结构
-
-| 文件 | 动作 | 职责与改法 | 消费者 |
-| --- | --- | --- | --- |
-| `src/claudex/config.py` | 修改 | `ModelOverride` 加 `tier`；`Tiers` 换成 `Profile`（`name`、`sources`、`models`、`main`、各级别写明的默认）；`Config` 去掉 `tiers`，加 `profiles` 与 `default_profile`；`[tiers]` 的报错；`OLD_TOP_KEYS` 去掉 `profiles`、`default_profile`；按 1.2 从配置确定默认的函数（结果或者是各级别的引用，或者是逐个级别的原因） | `launch.py`、`doctor.py`、`cli.py`、`tests/test_config.py` |
-| `src/claudex/launch.py` | 修改 | `resolve_selection` 加 profile 名参数，按 1.3 只对没有被替换的级别调用 1.2 的函数；`_picker` 的次序与行的说明；`_used_refs` 照旧含主模型、四个级别与启动选项给出的模型 | `cli.py`、`tests/test_launch.py` |
-| `src/claudex/gateway/render.py` | 修改 | `_generated` 去掉 `used`：key 的权限或格式不对的来源一律略去并记进略去的清单；签名不变，`process`、`probe`、`cli`、`doctor` 的调用方不改 | `tests/test_gateway_render.py` |
-| `src/claudex/cli.py` | 修改 | `LAUNCH_OPTIONS` 加 `--profile`，解析时校验名字；`_help` 的启动选项文本；`models` 加级别列、“定不出”的标注与 `--profile` | `tests/test_cli.py`、补全脚本 |
-| `src/claudex/doctor.py` | 修改 | “四档”一节改为“profile”（1.5）；列出无级别的模型；`_used_sources` 改为全部 profile 的默认与成员所在来源的并集，只用于报告 | `tests/test_doctor.py` |
-| 其余带“档”字样的面向使用者的文字 | 修改 | 按 1.0 换名词，推理档位的说法不动 | 对应的测试 |
-| `src/claudex/templates/claudex.toml`、`examples/claudex.toml` | 修改 | 换成 profile 的写法与注释，两份逐字相同，能通过 1.1 与 1.2 | `tests/test_templates.py` |
-| `src/claudex/templates/completion.bash` | 修改 | 补 `--profile` 与 profile 名 | shellcheck、shfmt |
-| `tests/` 下受影响的测试与夹具 | 修改 | 夹具里的 `[tiers]` 改为 profile；`tests/test_config.py` 第 196 至 197 行以 `[profiles.x]` 当作旧写法的用例改为新含义；新增 1.1 至 1.5 各条的用例 | 全量测试 |
-| `README.md` | 修改 | 英文简介，第 1、4、5、6、7、9、10、14 节；第 14 节加“从 0.2 升级”，并把“从 0.1 升级”一表里讲 `[tiers]` 与“`--profile` 去掉”的两行改为 0.3 的说法 | 读者 |
-| `docs/architecture.md` | 修改 | 第 19、32 行与配置、启动次序里四档的描述，名词按 1.0 | 维护者 |
-| `docs/decisions.md` | 修改 | 追加“恢复 profile，级别标在模型上”，写明推翻 0.2 条目里“配置里没有 profile”的选择，写出本文件的入口 | 维护者 |
-| `docs/iteration.md` | 修改 | 路线图加“会话中途切换 profile”，判据“不重启就能把四个级别整体换到另一个 profile” | 维护者 |
-| `docs/specs/2026-12-02-profiles-design.md` | 新建 | 本文件 | decisions 的入口 |
-
-### 批次依赖图
-
-| 批次 | 内容 | 依赖 | 改动面 | 可并行性 |
-| --- | --- | --- | --- | --- |
-| P1 | T1 至 T5 | 无 | 上表全部 | 单批 |
-
-一批完成：配置、启动、命令与文档互相依赖，分开提交之间的中间状态不能运行；回退以这一批为单位。
-
-### 任务
-
-- [ ] **T1 配置**：修改 `src/claudex/config.py`、两份起步配置与 `tests/test_config.py`，按 1.1 与 1.2。Interfaces：Produces=`Profile`（`name: str`、`sources: tuple[str, ...]`、`models: tuple[str, ...]`、`main: Tier`、`defaults: Mapping[Tier, str]`），`Config.profiles: Mapping[str, Profile]`、`Config.default_profile: str`、`ModelOverride.tier: Tier | None`，以及按 1.2 确定一个 profile 各级别默认的函数（输入配置、profile 名与不需要确定的级别，输出各级别的引用或者定不出的原因）。验证：用例覆盖 1.1 规则 1 至 5（含 `[tiers]` 的报错写明新写法、`OLD_TOP_KEYS` 的改动）与 1.2 第 1、2 条的每一种结果（写明、借用、写明的默认没有级别、恰好一个、零个、几个、来源的 `exclude` 过滤候选）；起步配置能解析并能按 1.2 定出默认，两份逐字相同。
-- [ ] **T2 启动与网关配置**：修改 `src/claudex/launch.py`、`src/claudex/gateway/render.py` 与对应测试，按 1.3、1.4、1.5 第 1 条。Interfaces：Consumes=T1。验证：先写失败的用例：所选 profile 定不出默认时中止、其余 profile 定不出时不中止；被 `--<级别>` 替换的级别不要求默认；`--all` 时不确定任何默认，`--all` 与 `--profile` 同用可以启动；启动选项给出的没有级别的模型可以用；`--model <级别名>` 取所选 profile 那个级别的默认；key 的中止范围按 1.4（成员所在来源的 key 问题不中止，启动选项给出的模型所在来源的 key 问题中止）；网关配置的内容与所选 profile 无关、key 有问题的来源记进略去的清单；刚改写配置时的轮询以这一次用到的模型为等待对象；`/model` 的次序与不在清单里的成员不列出。改完全部通过。
-- [ ] **T3 命令与诊断**：修改 `src/claudex/cli.py`、`src/claudex/doctor.py`、`src/claudex/templates/completion.bash` 与对应测试，按 1.3、1.5。Interfaces：Consumes=T1、T2。验证：`--profile` 不存在时退出码 2 并列出 profile 名；`models` 的级别列、借用与“定不出”的标注、`--profile`；`doctor` 的 profile 一节（定不出与不在清单里为 fail，借用为 info）与无级别模型；`help` 的启动选项含 `--profile`；补全在 `--profile` 之后给出 profile 名（在临时的配置目录里运行补全函数核对一次，或者写成用例）；shellcheck 与 shfmt 为零。
-- [ ] **T4 文档与名词**：按文件结构一表修改 README、`docs/architecture.md`、`docs/decisions.md`、`docs/iteration.md`，源码里面向使用者的文字按 1.0 换名词，把本文件存为 `docs/specs/2026-12-02-profiles-design.md`。验证：README 里的命令与 `claudex help` 一致；在仓库里检索 `[tiers]`、`四档`、`档`（逐处判断是不是推理档位）、`four tiers`、“`--profile` 去掉”的说法，把每一处命中逐条列进执行笔记并写明处置，留下的只能是 0.2 的设计文档、decisions 的旧条目、升级一节里讲旧写法的句子与推理档位；标点扫描为零。
-- [ ] **T5 全量验证**：在 worktree 根目录运行全量测试（`-rs` 无输出）、`ruff check .`、`ruff format --check .`、`basedpyright --pythonpath .venv/bin/python`、补全脚本的 shellcheck 与 shfmt，全部为零。
