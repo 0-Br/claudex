@@ -409,6 +409,26 @@ def test_settings_model_picker_groups_members(cfg: Config) -> None:
     assert "档" not in "".join(descriptions.values())
 
 
+def _descriptions(cfg: Config, selection: launch.Selection) -> dict[str, str]:
+    settings = launch.build_settings(cfg, selection, LINEUP, fast=False, renderer=None)
+    picker = settings["modelPicker"]
+    assert isinstance(picker, dict)
+    return {row["model"]: row["description"] for row in picker["options"]}
+
+
+def test_settings_model_picker_marks_replacements(cfg: Config) -> None:
+    """启动选项替换进来的模型写成这一次的替换，不写成 profile 的默认。"""
+    descriptions = _descriptions(cfg, _selection(cfg, overrides={"opus": "oa/model-h"}))
+    assert "这一次的 opus 级" in descriptions["oa/model-h"]
+    assert "opus 级的默认" not in descriptions["oa/model-h"]
+    assert "fable 级的默认" in descriptions["model-a"]
+    everything = _descriptions(cfg, _selection(cfg, all_ref="oa/model-big"))
+    big = everything["oa/model-big"]
+    assert "这一次的 fable 级" in big
+    assert "这一次的 haiku 级" in big
+    assert "默认" not in big
+
+
 def test_settings_model_settings(cfg: Config) -> None:
     model_settings = _settings(cfg)["modelSettings"]
     assert isinstance(model_settings, dict)
@@ -1106,15 +1126,21 @@ def test_unused_source_with_bad_key_skipped(
     del ready
 
 
+@pytest.mark.parametrize("broken", ["mode", "format"])
 def test_used_source_with_bad_key_aborts(
     ready: object,
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     fake_gateway: FakeGateway,
     roots: Roots,
+    broken: str,
 ) -> None:
+    """haiku 级的默认在来源 oa 上：key 的权限或格式不对时，在网关拉起之前中止。"""
     used = roots.config / "keys" / "oa.key"
-    used.chmod(0o644)
+    if broken == "mode":
+        used.chmod(0o644)
+    else:
+        used.write_text("fake-key oa placeholder\n", encoding="utf-8")
     code, _out, err = _run(run_claudex)
     assert code == 1
     assert str(used) in err

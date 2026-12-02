@@ -224,11 +224,14 @@ def _efforts_text(efforts: tuple[str, ...] | None) -> str:
 
 
 def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
-    """从参数里取出 `option <取值>`，返回其余的参数与取值；没有这个选项时为 None。"""
+    """从参数里取出 `option <取值>`，返回其余的参数与取值；没有这个选项时为 None。
+
+    与启动选项一样，下一个词一律当作取值，即使它以 `-` 开头。
+    """
     if option not in args:
         return args, None
     index = args.index(option)
-    if index + 1 >= len(args) or args[index + 1].startswith("-"):
+    if index + 1 >= len(args):
         raise UsageError(f"选项 {option} 缺少取值")
     rest = args[:index] + args[index + 2 :]
     if option in rest:
@@ -255,7 +258,7 @@ def _profile_marks(
 
 def _models(args: list[str]) -> int:
     args, profile = _take_value(args, "--profile")
-    positional, flags = _flags(args, ("--upstream", "--refresh", "--json", "--profile"))
+    positional, flags = _flags(args, ("--upstream", "--refresh", "--json"))
     if len(positional) > 1:
         raise UsageError("models 至多接受一个来源名")
     config = _config()
@@ -661,11 +664,11 @@ COMMANDS: dict[str, Command] = {
     "init": Command(_init, "建立配置与数据目录，生成两枚 key，写出起步的配置"),
     "models": Command(
         _models,
-        "models [来源名] [--profile <名>]：列出各来源的模型、级别、"
-        "profile 的默认与推理档位的换算",
+        "models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]："
+        "列出各来源的模型、级别、profile 的默认与推理档位的换算",
     ),
     "doctor": Command(_doctor, "doctor [--fix] [--json]：分节的诊断与修复"),
-    "quota": Command(_quota, "订阅额度与余额"),
+    "quota": Command(_quota, "quota [--refresh] [--json]：订阅额度与余额"),
     "probe": Command(_probe, "probe <模型引用>…：探测模型的能力"),
     "key": Command(_key, "key set <来源名>：从标准输入读入通用来源的 key"),
     "login": Command(_login, "login <来源名>：订阅来源的登录"),

@@ -77,12 +77,14 @@ class Selection:
     """这次启动的 profile、四个级别与主模型。`main` 是级别名，或者一个模型引用。
 
     `profile` 决定 `/model` 里先列哪些成员；带 `--all` 时它仍是所选或默认的 profile，
-    但四个级别不取它的默认。
+    但四个级别不取它的默认。`replaced` 是被启动选项替换的级别，`/model` 里把这些
+    级别的模型写成这一次的替换，不写成 profile 的默认。
     """
 
     profile: str
     main: Tier | str
     tiers: Mapping[Tier, str]
+    replaced: frozenset[Tier] = frozenset()
 
 
 class RecordModel(TypedDict):
@@ -171,7 +173,7 @@ def resolve_selection(
         )
     if all_ref is not None:
         ref = _option_ref(config, all_ref, "--all")
-        return Selection(name, ref, dict.fromkeys(TIERS, ref))
+        return Selection(name, ref, dict.fromkeys(TIERS, ref), frozenset(TIERS))
     replaced: dict[Tier, str] = {
         tier: _option_ref(config, ref, f"--{tier}") for tier, ref in overrides.items()
     }
@@ -186,7 +188,7 @@ def resolve_selection(
         tier: replaced[tier] if tier in replaced else defaults.refs[tier]
         for tier in TIERS
     }
-    return Selection(name, cast("Tier | str", main), tiers)
+    return Selection(name, cast("Tier | str", main), tiers, frozenset(replaced))
 
 
 def _main_ref(selection: Selection) -> str:
@@ -221,7 +223,11 @@ def model_tier(config: Config, ref: str) -> Tier | None:
 def _labels(config: Config, selection: Selection, ref: str) -> list[str]:
     tier = model_tier(config, ref)
     labels = [f"级别 {tier or '无'}"]
-    labels.extend(f"{t} 级的默认" for t in TIERS if selection.tiers[t] == ref)
+    labels.extend(
+        f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级的默认"
+        for t in TIERS
+        if selection.tiers[t] == ref
+    )
     if _main_ref(selection) == ref:
         labels.append("主模型")
     return labels

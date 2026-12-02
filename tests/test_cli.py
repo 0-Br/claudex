@@ -585,6 +585,56 @@ def test_models_profile_option_marks_unresolved(
     assert cli.main(["models", "--profile"]) == 2
 
 
+DASH_PROFILE = """
+[profiles.-x]
+models = ["oa/model-h"]
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "sub/model-a"
+"""
+
+
+def test_profile_value_starting_with_dash(
+    gateway_ready: FakeGateway,
+    launched: LaunchCall,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """models 与启动的 --profile 都把下一个词当作取值，即使它以 - 开头。"""
+    config_file = paths.config_file()
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + DASH_PROFILE, encoding="utf-8"
+    )
+    capsys.readouterr()
+    assert cli.main(["models", "--profile", "-x"]) == 0
+    assert "profile -x" in capsys.readouterr().out
+    cli.main(["--profile", "-x"])
+    assert launched.calls[0][0].profile == "-x"
+    del gateway_ready
+
+
+def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    """README 第 9 节写了参数的命令，help 里那一行以同样的用法起头。"""
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+        encoding="utf-8"
+    )
+    section = readme.split("## 9. 命令", 1)[1].split("\n## ", 1)[0]
+    assert cli.main(["help"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    checked = 0
+    for row in section.splitlines():
+        cells = row.split(" | ")
+        first = cells[0].removeprefix("| ")
+        if not (first.startswith("`claudex ") and first.count("`") == 2):
+            continue
+        name, _, args = first.strip("`").removeprefix("claudex ").partition(" ")
+        if not args:
+            continue
+        line = next(item for item in lines if item.startswith(f"  {name} "))
+        assert line.split(None, 1)[1].startswith(f"{name} {args}："), (name, line)
+        checked += 1
+    assert checked >= 7
+
+
 def test_models_json(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:

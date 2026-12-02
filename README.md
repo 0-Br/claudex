@@ -68,7 +68,7 @@ opus = "or/vendor/model-d"
 haiku = "or/vendor/model-c"
 ```
 
-fable 级与 sonnet 级各有一个标了这个级别的成员，自动取它；opus 级与 haiku 级没有，写明用哪个。
+fable 级与 sonnet 级各有一个标了这个级别的成员，自动取它；opus 级与 haiku 级没有，写明用哪个。写明的这两个模型自身的级别是 fable 与 sonnet，与所在的级别不同，所以算借用：照常运行，`claudex models` 与 `claudex doctor` 会把它们标为借用。
 
 写入 key，然后启动：
 
@@ -208,7 +208,7 @@ claudex 只在完全识别输入时才启动会话：第一个参数是命令名
 
 启动的次序：读取并校验配置与两份片段；按所选的 profile 与启动选项确定四个级别与主模型（第 5.2 节）；按需生成网关配置，网关没有运行时拉起它；取得模型的清单与元数据；核对这一次用到的模型在清单里；同步视图目录（第 8 节）；写出启动设置，然后运行 `claude`。
 
-`/model` 只列清单里的模型，次序是：主模型；四个级别的默认；所选 profile 的其余成员，按 fable、opus、sonnet、haiku、无级别分组；其余模型按来源排列。每一行都写明显示名、来源、来源类型、模型的级别，以及它是哪个级别的默认、是不是主模型。成员不在清单里时不列出，也不拦启动，除非它是这一次用到的模型。只写 `--all` 时，`/model` 按默认的 profile 分组。会话里在 `/model` 里切换照常生效，但按回车保存的选择不会带到下一次启动：主模型每次都由 profile 与启动选项决定。
+`/model` 只列清单里的模型，次序是：主模型；四个级别的默认；所选 profile 的其余成员，按 fable、opus、sonnet、haiku、无级别分组；其余模型按来源排列。每一行都写明显示名、来源、来源类型、模型的级别，以及它是哪个级别的默认、是不是主模型；被启动选项换进来的模型写成这一次的替换，例如“这一次的 opus 级”。成员不在清单里时不列出，也不拦启动，除非它是这一次用到的模型。只写 `--all` 时，`/model` 按默认的 profile 分组。会话里在 `/model` 里切换照常生效，但按回车保存的选择不会带到下一次启动：主模型每次都由 profile 与启动选项决定。
 
 下面几种情形中止启动，报错写明原因与解决的办法：配置的结构错误；所选的 profile 有一个级别定不出默认（被启动选项替换的级别不算）；这一次的四个级别、主模型或启动选项给出的模型不在清单里（列出相近的模型与临时替换的写法）；这些模型所在的通用来源缺少 key 文件，或者 key 文件的权限、格式不对；数据目录不存在；您的 Claude 配置目录不存在，或者您的用户设置有内容而不能解析；网关的二进制不存在、端口被别的程序占用、正在运行的网关所用的端口与配置不同，或者网关在限定的时间内没有就绪；`claude` 不在 `PATH` 上，或者 `claudex-client-key` 找不到。其余的问题不拦启动，由 `claudex doctor` 报告，例如其他 profile 定不出默认、profile 里不当默认的成员所在来源的 key 有问题、借用与没有级别的模型。
 
@@ -338,7 +338,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 
 | 内容 | 变化 | 升级之后要做的事 |
 | --- | --- | --- |
-| `claudex.toml` | `[tiers]` 换成 `[profiles.<名>]`；`[models]` 新增 `tier`；顶层新增 `default_profile` | 把 `[tiers]` 改写成一个 profile，例如 `[profiles.default]`，四个级别的键与 `main` 原样搬进去；再给作为默认的模型在 `[models."<引用>"]` 里写 `tier`，或者在 profile 里逐个级别写明。写明的默认没有级别时，启动报“写明的默认没有级别” |
+| `claudex.toml` | `[tiers]` 换成 `[profiles.<名>]`；`[models]` 新增 `tier`；顶层新增 `default_profile` | 分两步。第一步，把 `[tiers]` 改写成一个 profile，例如 `[profiles.default]`，四个级别的键与 `main` 原样搬进去。第二步，给这四个模型在 `[models."<引用>"]` 里各写 `tier`（模型的级别与所在的键不同时算借用，照常运行）；或者删去写明的键，改由成员里唯一标了这个级别的模型自动成为默认。只做第一步时，启动报“写明的默认没有级别” |
 | 启动的写法 | 新增 `--profile <名>`；`--all` 可以与 `--profile` 同用 | 无 |
 | `claudex models --json` | 每个模型的 `tiers` 改为 `defaults`（它是哪几个级别的默认），新增 `tier` 与 `borrowed`；顶层新增 `profile` 与 `unresolved` | 读取这份输出的脚本改用新的键 |
 | `claudex doctor` | “四档”一节改为“profile”，逐个 profile 核对 | 无 |
@@ -353,7 +353,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | `claudex.toml` | 格式更换：`default_profile` 与 `profiles` 保留，含义不变，但各个级别的默认改为按模型的级别确定（第 5.2 节）；模型不再逐个手写元数据 | 按第 5 节重写；旧的键报错并写明新的写法。只用字符串列表与四个级别的键写成的 0.1 profile 能被读入，启动时报“写明的默认没有级别”，给这些模型写上 `tier` 即可 |
 | `gateway.base.yaml`、`settings.base.json` | 改为可选的 `gateway.extra.yaml`（v8 布局）与 `claude.extra.json`；Fast 的规则改由 claudex 生成 | 改名并改写，删去其中 Fast 的规则；不需要的可以不建 |
 | key 文件与 OAuth 凭据 | 不变 | 无 |
-| 状态目录里的快照、缓存与升级记录 | 0.2 不读取 | `claudex doctor --fix` 删去 |
+| 状态目录里的快照、缓存与升级记录 | 0.2 起不读取 | `claudex doctor --fix` 删去 |
 | 命令 | `status`、`preflight`、`profiles`、`update`、`upgrade` 去掉；新增 `doctor`、`models`、`quota`、`gateway install` 与 `gateway status`；`probe <来源名>` 改为 `models <来源名> --upstream` | 改用新的命令 |
 | 启动的写法 | `@profile` 去掉，选 profile 用 `--profile <名>`；换模型使用 `--model`、`--fable` 等四个与 `--all`；交给 `claude` 的参数只在 `--` 之后透传 | `claudex @名` 写成 `claudex --profile 名`；`claudex --resume` 写成 `claudex -- --resume` |
 | `mcp_deny` 与 `--with-mcp` | 去掉 | 需要时在 `--` 之后写 `claude` 自己的选项 |

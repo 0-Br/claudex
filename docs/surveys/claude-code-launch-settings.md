@@ -53,7 +53,7 @@
 
 - 值是一个对象，`options` 是一组行，每行“with a required `model` and optional `label`, `description`, and `behavesAs`”；行的 `model` “is taken verbatim, so it accepts anything `--model` accepts: an alias …, an Anthropic model ID, or a provider-format ID for … an LLM gateway”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
 - `replaceBuiltInOptions` 为真时，文档写的是“show only these rows, **Default**, and a row for the model the session is already using”，并且“Claude Code hides every other row: the built-in lineup, the rows it adds for `availableModels` entries, the models gateway discovery found, and `ANTHROPIC_CUSTOM_MODEL_OPTION`.”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
-- 实测：`replaceBuiltInOptions` 为真时，清单是 Default 一行加自己写的各行，四个档位不再各占一行；行的 `label` 与 `description` 照写，没有写 `description` 的行显示“Custom model (<id>)”（实测，2026-11-29，2.1.332；来源 12）。
+- 实测：`replaceBuiltInOptions` 为真时，清单是 Default 一行加自己写的各行，四个级别不再各占一行；行的 `label` 与 `description` 照写，没有写 `description` 的行显示“Custom model (<id>)”（实测，2026-11-29，2.1.332；来源 12）。
 - 实测：不设 `replaceBuiltInOptions` 时，清单是 Default、四个级别各一行，再加自己写的行；与某个级别同 id 的行不重复出现。完全不写 `modelPicker` 时只有 Default 与四个级别共五行（实测，2026-11-29，2.1.332；来源 12）。
 - 文档还写明 `availableModels` 仍然作用于这些行，并丢弃“a row Claude Code can't serve”；一行都不剩时“Claude Code keeps the built-in lineup”（官方文档，2026-11-29，对照 2.1.332；来源 2）。
 
@@ -61,7 +61,7 @@
 
 四个级别的别名 `fable`、`opus`、`sonnet`、`haiku` 分别由 `ANTHROPIC_DEFAULT_FABLE_MODEL`、`_OPUS_MODEL`、`_SONNET_MODEL`、`_HAIKU_MODEL` 决定落到哪个 id；文档写明“Each value must be a full model name, or the equivalent identifier for your API provider.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。设了其中一个变量时，“the `/model` picker shows one row for that model in place of the family's built-in rows”（官方文档，2026-11-29；来源 1）。
 
-- `_NAME` 与 `_DESCRIPTION` 在网关之后生效：“The `_NAME` and `_DESCRIPTION` variables also take effect when `ANTHROPIC_BASE_URL` points to an LLM gateway.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。实测中 `_NAME` 成为这一档那一行的显示名；没有设 `_DESCRIPTION` 时说明是“Custom Opus model”一类的缺省文本（实测，2026-11-29，2.1.332；来源 12）。`_DESCRIPTION` 设了之后的显示没有实测，只有文档的记载。
+- `_NAME` 与 `_DESCRIPTION` 在网关之后生效：“The `_NAME` and `_DESCRIPTION` variables also take effect when `ANTHROPIC_BASE_URL` points to an LLM gateway.”（官方文档，2026-11-29，对照 2.1.332；来源 1）。实测中 `_NAME` 成为这个级别那一行的显示名；没有设 `_DESCRIPTION` 时说明是“Custom Opus model”一类的缺省文本（实测，2026-11-29，2.1.332；来源 12）。`_DESCRIPTION` 设了之后的显示没有实测，只有文档的记载。
 - `_SUPPORTED_CAPABILITIES` 在网关之后不生效：“They have no effect behind an `ANTHROPIC_BASE_URL` gateway.”（官方文档，llm-gateway-protocol 页，2026-11-29，对照 2.1.332；来源 5）。让网关的 id 取得某个 Claude 型号的能力，文档给的办法是 `modelOverrides` 或选择器行的 `behavesAs`（官方文档，2026-11-29；来源 1、2），见 §4“不认识的模型 id、`behavesAs` 与 `modelSettings`”。
 - 网关的模型发现（`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`）请求网关的 `GET /v1/models?limit=1000`，但只保留 id 里含 `claude` 或 `anthropic` 的条目，原文“Claude Code keeps an entry when its `id` contains `claude` or `anthropic` anywhere in the string, matched case-insensitively, and ignores the rest.”（官方文档，llm-gateway-protocol 页，2026-11-29，对照 2.1.332；来源 5）。所以 id 里没有这两个词的第三方模型，不能靠模型发现进入 `/model`。
 
