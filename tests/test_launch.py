@@ -596,9 +596,9 @@ def ready(
             }
         }
     )
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-inherited-placeholder")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key-inherited-placeholder")
     monkeypatch.setenv("ANTHROPIC_MODEL", "inherited")
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-test-inherited-token-placeholder")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "fake-key-inherited-token-placeholder")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid/inherited")
     monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "123")
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Keep: 1\nX-Claudex-Tier: fast")
@@ -866,10 +866,10 @@ def test_unused_source_with_bad_key_skipped(
     # 四档没有用到的来源：不中止启动，从网关配置里略去，由诊断报告并给出改正的命令
     spare = roots.config / "keys" / "spare.key"
     if broken == "mode":
-        spare.write_text("sk-test-spare-placeholder\n", encoding="utf-8")
+        spare.write_text("fake-key-spare-placeholder\n", encoding="utf-8")
         spare.chmod(0o644)
     else:
-        spare.write_text("sk-test spare placeholder\n", encoding="utf-8")
+        spare.write_text("fake-key spare placeholder\n", encoding="utf-8")
         spare.chmod(0o600)
     code, _out, err = _run(run_claudex)
     assert code == 0, err
@@ -1063,6 +1063,6 @@ def test_launch_keys_not_in_session_files(
     assert code == 0, err
     for path in paths.sessions_dir().iterdir():
         text = path.read_text(encoding="utf-8")
-        for secret in (CLIENT_KEY, MANAGEMENT_KEY, "sk-test-oa-placeholder"):
+        for secret in (CLIENT_KEY, MANAGEMENT_KEY, "fake-oa-key"):
             assert secret not in text
     del ready

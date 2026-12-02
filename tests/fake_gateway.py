@@ -169,7 +169,7 @@ def v8_config(
                 "name": name,
                 "prefix": name,
                 "base-url": "https://example.invalid/v1",
-                "keys": [{"api-key": f"sk-test-{name}-placeholder"}],
+                "keys": [{"api-key": f"fake-{name}-key"}],
                 "models": [
                     {"name": model, "alias": model.replace("/", "-")}
                     for model in models

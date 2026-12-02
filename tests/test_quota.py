@@ -248,7 +248,7 @@ def test_openrouter_balance(env: Config, fake_services: FakeServices) -> None:
     assert quota.balance_for(snapshot, "or") == pytest.approx(12.5)
     assert quota.balance_for(snapshot, "sub") is None
     request = fake_services.openrouter.requests[-1]
-    assert request.headers["authorization"] == "Bearer sk-test-or-placeholder"
+    assert request.headers["authorization"] == "Bearer fake-or-key"
 
 
 def test_cache_and_output_have_no_secrets(
@@ -261,14 +261,14 @@ def test_cache_and_output_have_no_secrets(
         "project-placeholder",
         CLIENT_KEY,
         MANAGEMENT_KEY,
-        "sk-test-or-placeholder",
+        "fake-or-key",
     ):
         assert secret not in text
     assert paths.quota_cache_file().stat().st_mode & 0o777 == 0o600
     assert cli.main(["quota", "--refresh"]) == 0
     assert cli.main(["quota", "--json"]) == 0
     captured = capsys.readouterr()
-    for secret in (ACCOUNT, "project-placeholder", "sk-test-or-placeholder"):
+    for secret in (ACCOUNT, "project-placeholder", "fake-or-key"):
         assert secret not in captured.out + captured.err
 
 

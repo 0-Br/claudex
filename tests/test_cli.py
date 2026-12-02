@@ -322,7 +322,7 @@ def test_key_set(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write(write_config)
-    secret = "sk-test-typed-placeholder"
+    secret = "fake-key-typed-placeholder"
     monkeypatch.setattr("sys.stdin", _Stdin(secret + "\n"))
     assert cli.main(["key", "set", "oa"]) == 0
     path = roots.config / "keys" / "oa.key"
@@ -340,7 +340,7 @@ def test_key_set_usage_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _write(write_config)
-    monkeypatch.setattr("sys.stdin", _Stdin("sk-test-x\n"))
+    monkeypatch.setattr("sys.stdin", _Stdin("fake-key-x\n"))
     assert cli.main(args) == 2
 
 

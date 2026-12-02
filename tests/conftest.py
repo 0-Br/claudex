@@ -283,7 +283,7 @@ def write_keys(roots: Roots) -> Callable[..., dict[str, str]]:
 
     def write(*sources: str) -> dict[str, str]:
         values = {"client": CLIENT_KEY, "management": MANAGEMENT_KEY}
-        values.update({name: f"sk-test-{name}-placeholder" for name in sources})
+        values.update({name: f"fake-{name}-key" for name in sources})
         roots.config.mkdir(mode=0o700, exist_ok=True)
         targets = {
             "client": roots.config / "client.key",

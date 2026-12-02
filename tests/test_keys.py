@@ -14,7 +14,7 @@ from claudex.output import KeyFileError
 from conftest import Roots
 
 CLIENT = "a" * 64
-UPSTREAM = "sk-test-upstream-placeholder"
+UPSTREAM = "fake-key-upstream-placeholder"
 
 
 def _write(path: Path, text: str, mode: int = 0o600) -> None:
@@ -129,9 +129,9 @@ def test_write_then_read_source_key(roots: Roots) -> None:
 
 def test_write_source_key_replaces(roots: Roots) -> None:
     roots.config.mkdir(mode=0o700)
-    keys.write_source_key("or", "sk-test-old")
-    keys.write_source_key("or", "sk-test-new")
-    assert keys.read_source_key("or") == "sk-test-new"
+    keys.write_source_key("or", "fake-key-old")
+    keys.write_source_key("or", "fake-key-new")
+    assert keys.read_source_key("or") == "fake-key-new"
     assert [p.name for p in (roots.config / "keys").iterdir()] == ["or.key"]
 
 
@@ -143,7 +143,7 @@ def test_write_source_key_needs_config_dir() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["", "\n", "two words", "line\nline", "sk-test\n\n", " sk-test"]
+    "value", ["", "\n", "two words", "line\nline", "fake-key\n\n", " fake-key"]
 )
 def test_write_source_key_bad_value(roots: Roots, value: str) -> None:
     roots.config.mkdir(mode=0o700)

@@ -122,7 +122,7 @@ def test_generic_sources_layout(cfg: Config) -> None:
     oa = _source(document, "openai-compatibility", "oa")
     assert oa["prefix"] == "oa"
     assert oa["base-url"] == "https://example.invalid/v1"
-    assert oa["keys"] == [{"api-key": "sk-test-oa-placeholder"}]
+    assert oa["keys"] == [{"api-key": "fake-oa-key"}]
     models = oa["models"]
     assert isinstance(models, list)
     assert models[0] == {
@@ -289,7 +289,7 @@ api-keys:
       prefix: mine
       base-url: https://example.invalid/mine
   codex:
-    - api-key: sk-test-codex-placeholder
+    - api-key: fake-codex-key
 requests:
   payload:
     override:
@@ -311,7 +311,7 @@ def test_extra_merged(cfg: Config, roots: Roots) -> None:
     assert server["port"] == 18555
     names = [s["name"] for s in _group(document, "openai-compatibility")]
     assert names == ["mine", "oa", "or"]
-    assert _group(document, "codex") == [{"api-key": "sk-test-codex-placeholder"}]
+    assert _group(document, "codex") == [{"api-key": "fake-codex-key"}]
     override = _rules(document, "override")
     assert override[0] == {"models": [{"name": "mine/*"}], "params": {"temperature": 0}}
     assert FAST_RULE in override[1:]
@@ -352,9 +352,9 @@ def test_sync_writes_private_file(
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     content = path.read_text(encoding="utf-8")
     assert CLIENT_KEY in content
-    assert "sk-test-oa-placeholder" in content
+    assert "fake-oa-key" in content
     assert _load(path) == render.render(cfg, META).document
-    for secret in (CLIENT_KEY, MANAGEMENT_KEY, "sk-test-oa-placeholder"):
+    for secret in (CLIENT_KEY, MANAGEMENT_KEY, "fake-oa-key"):
         assert secret not in repr(result)
         assert secret not in paths.gateway_digest_file().read_text(encoding="utf-8")
     captured = capsys.readouterr()
@@ -425,7 +425,7 @@ def test_sync_detects_each_input(
         meta = {**META, "oa/model-h": StaticMeta("Renamed", 64000, ("low",), None)}
     elif change == "key":
         key_file = roots.config / "keys" / "oa.key"
-        key_file.write_text("sk-test-oa-other\n", encoding="utf-8")
+        key_file.write_text("fake-key-oa-other\n", encoding="utf-8")
     else:
         current = config.load_config(write_config(SOURCES.replace("18555", "18556")))
     assert render.sync(current, meta).rewritten is True

@@ -231,7 +231,7 @@ def test_keys_not_in_output(ready: Path, roots: Roots) -> None:
     text = _text(_run(ready))
     for name in ("client.key", "management.key"):
         assert (roots.config / name).read_text(encoding="utf-8").strip() not in text
-    assert "sk-test-oa-placeholder" not in text
+    assert "fake-oa-key" not in text
 
 
 # --------------------------------------------------------------------------
