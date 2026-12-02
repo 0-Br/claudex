@@ -1,10 +1,12 @@
-"""启动：四档的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
+"""启动：四个级别的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
 
-启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，这里依次取不依赖网关
-的元数据、准备网关、取清单、校验这次启动的四档，再同步视图目录、写出启动设置与
-记录文件、整理环境变量，最后 `exec claude --settings <文件> <其余参数>`。
+启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，四个级别与主模型已经
+由 `resolve_selection` 按所选 profile 与启动选项确定（profile 设计 1.2、1.3）；这里
+依次取不依赖网关的元数据、准备网关、取清单、核对这次用到的模型在清单里，再同步
+视图目录、写出启动设置与记录文件、整理环境变量，最后
+`exec claude --settings <文件> <其余参数>`。
 
-启动时的提示与报错只写档位、模型引用、条目的名字与设置的键路径，不写设置的取值。
+启动时的提示与报错只写级别、模型引用、条目的名字与设置的键路径，不写设置的取值。
 """
 
 import copy
@@ -28,8 +30,10 @@ from claudex.config import (
     TIERS,
     Config,
     Tier,
+    is_member,
     load_claude_extra,
     parse_ref,
+    profile_defaults,
 )
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
@@ -50,7 +54,7 @@ CLEARED_ENV = (
 )
 CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 FAST_HEADER_LINE = f"{FAST_HEADER}: fast"
-# 刚改写过网关配置时，等待四档出现在 /v1/models 里的时限
+# 刚改写过网关配置时，等待这次用到的模型出现在 /v1/models 里的时限
 LINEUP_WAIT = 10.0
 LINEUP_POLL = 0.2
 MAX_COMPACT_WINDOW = 1_000_000
@@ -70,10 +74,17 @@ _SESSION_NAME = re.compile(
 
 @dataclass(frozen=True)
 class Selection:
-    """这次启动的四档与主模型。`main` 是档位名，或者一个模型引用。"""
+    """这次启动的 profile、四个级别与主模型。`main` 是级别名，或者一个模型引用。
 
+    `profile` 决定 `/model` 里先列哪些成员；带 `--all` 时它仍是所选或默认的 profile，
+    但四个级别不取它的默认。`replaced` 是被启动选项替换的级别，`/model` 里把这些
+    级别的模型写成这一次的替换，不写成 profile 的默认。
+    """
+
+    profile: str
     main: Tier | str
     tiers: Mapping[Tier, str]
+    replaced: frozenset[Tier] = frozenset()
 
 
 class RecordModel(TypedDict):
@@ -98,7 +109,7 @@ class SessionRecord(TypedDict):
 
 
 # -----------------------------------------------------------------------------
-# 四档的选择
+# 四个级别的选择
 
 
 def _option_ref(config: Config, ref: str, option: str) -> str:
@@ -119,18 +130,23 @@ def _option_ref(config: Config, ref: str, option: str) -> str:
 def resolve_selection(
     config: Config,
     *,
+    profile: str | None,
     model: str | None,
     overrides: Mapping[Tier, str],
     all_ref: str | None,
 ) -> Selection:
-    """把 `[tiers]` 与启动选项合成这次启动的四档与主模型。
+    """按所选 profile 与启动选项确定这次启动的四个级别与主模型，不访问网络。
+
+    被启动选项替换的级别不按设计 1.2 确定默认；带 `--all` 时不确定任何默认。
 
     参数
     ----------
     config : Config
         校验之后的配置。
+    profile : str | None
+        `--profile` 的取值；为 None 时取默认的 profile。
     model : str | None
-        `--model` 的取值：档位名或模型引用。
+        `--model` 的取值：级别名或模型引用。
     overrides : Mapping[Tier, str]
         `--fable` 等四个选项给出的替换。
     all_ref : str | None
@@ -139,23 +155,40 @@ def resolve_selection(
     异常
     ----------
     UsageError
-        引用的写法不对、指向配置里没有的来源，或者 `--all` 与其他换模型的选项同用。
+        profile 名不存在，引用的写法不对、指向配置里没有的来源，或者 `--all` 与
+        `--model`、`--fable` 等选项同用。
+    ConfigError
+        所选 profile 有一个需要确定的级别定不出默认。
     """
     if all_ref is not None and (model is not None or overrides):
         raise UsageError(
             "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用",
             "只写 --all，或者只写其余的选项",
         )
-    tiers: dict[Tier, str] = dict(config.tiers.refs)
-    main: Tier | str = config.tiers.main
+    name = config.default_profile if profile is None else profile
+    if name not in config.profiles:
+        raise UsageError(
+            f"配置里没有名为 {name!r} 的 profile",
+            f"已有的 profile 是 {'、'.join(config.profiles)}",
+        )
     if all_ref is not None:
         ref = _option_ref(config, all_ref, "--all")
-        return Selection(ref, dict.fromkeys(TIERS, ref))
-    for tier, ref in overrides.items():
-        tiers[tier] = _option_ref(config, ref, f"--{tier}")
+        return Selection(name, ref, dict.fromkeys(TIERS, ref), frozenset(TIERS))
+    replaced: dict[Tier, str] = {
+        tier: _option_ref(config, ref, f"--{tier}") for tier, ref in overrides.items()
+    }
+    main: Tier | str = config.profiles[name].main
     if model is not None:
         main = model if model in TIERS else _option_ref(config, model, "--model")
-    return Selection(main, tiers)
+    defaults = profile_defaults(config, name, skip=tuple(replaced))
+    for tier in TIERS:
+        if tier in defaults.unresolved:
+            raise defaults.unresolved[tier]
+    tiers: dict[Tier, str] = {
+        tier: replaced[tier] if tier in replaced else defaults.refs[tier]
+        for tier in TIERS
+    }
+    return Selection(name, cast("Tier | str", main), tiers, frozenset(replaced))
 
 
 def _main_ref(selection: Selection) -> str:
@@ -181,8 +214,20 @@ def _describe(model: Model, labels: Sequence[str]) -> str:
     return text
 
 
-def _labels(selection: Selection, ref: str) -> list[str]:
-    labels = [f"{tier} 档" for tier in TIERS if selection.tiers[tier] == ref]
+def model_tier(config: Config, ref: str) -> Tier | None:
+    """模型在 `[models]` 里写明的级别；没有写时为 None。"""
+    override = config.models.get(ref)
+    return override.tier if override is not None else None
+
+
+def _labels(config: Config, selection: Selection, ref: str) -> list[str]:
+    tier = model_tier(config, ref)
+    labels = [f"级别 {tier or '无'}"]
+    labels.extend(
+        f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级的默认"
+        for t in TIERS
+        if selection.tiers[t] == ref
+    )
     if _main_ref(selection) == ref:
         labels.append("主模型")
     return labels
@@ -199,9 +244,19 @@ def _model_settings(config: Config, model: Model) -> dict[str, object]:
     return entry
 
 
-def _picker(selection: Selection, found: Lineup) -> dict[str, object]:
+def _picker(config: Config, selection: Selection, found: Lineup) -> dict[str, object]:
+    """`/model` 的各行（设计 1.5）。
+
+    次序：主模型；四个级别这一次所用的模型；所选 profile 的其余成员，按 fable、
+    opus、sonnet、haiku、无级别分组；其余模型按来源。只列清单里的模型。
+    """
+    profile = config.profiles[selection.profile]
+    members = [m.ref for m in found.models if is_member(config, profile, m.ref)]
+    groups: tuple[Tier | None, ...] = (*TIERS, None)
     order: list[str] = [_main_ref(selection)]
     order.extend(selection.tiers[tier] for tier in TIERS)
+    for group in groups:
+        order.extend(ref for ref in members if model_tier(config, ref) == group)
     order.extend(model.ref for model in found.models)
     rows: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -213,7 +268,7 @@ def _picker(selection: Selection, found: Lineup) -> dict[str, object]:
         row: dict[str, object] = {
             "model": model.gateway_id,
             "label": model.name,
-            "description": _describe(model, _labels(selection, ref)),
+            "description": _describe(model, _labels(config, selection, ref)),
         }
         if model.behaves_as is not None:
             row["behavesAs"] = model.behaves_as
@@ -355,7 +410,7 @@ def build_settings(
         lines = [line for line in (inherited, FAST_HEADER_LINE) if line]
         env[CUSTOM_HEADERS_ENV] = "\n".join(lines)
     settings["env"] = env
-    settings["modelPicker"] = _picker(selection, lineup)
+    settings["modelPicker"] = _picker(config, selection, lineup)
     base_model_settings = settings.get("modelSettings")
     model_settings: dict[str, object] = (
         dict(cast("dict[str, object]", base_model_settings))
@@ -533,9 +588,9 @@ def _check_keys(config: Config, selection: Selection) -> None:
 
 
 def _missing(selection: Selection, found: Lineup) -> list[tuple[str, str]]:
-    """不在清单里的四档与主模型：(说明, 引用)。"""
+    """不在清单里的四个级别与主模型：(说明, 引用)。"""
     result = [
-        (f"{tier} 档", selection.tiers[tier])
+        (f"{tier} 级", selection.tiers[tier])
         for tier in TIERS
         if found.get(selection.tiers[tier]) is None
     ]

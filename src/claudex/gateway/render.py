@@ -2,7 +2,8 @@
 
 生成的配置使用网关 v8 的布局：监听本机回环与配置的端口，客户端的 key、管理密钥、
 OAuth 凭据目录与缓存库由 claudex 写入；每个有可用 key 的通用来源各一个来源项
-（四档没有用到的来源缺少 key 或者 key 文件的权限、格式不对时略去），模型
+（缺少 key 或者 key 文件的权限、格式不对的来源一律略去，内容与所选的 profile
+无关），模型
 条目的 `thinking.levels` 一律写全五档，推理档位的换算交给 `requests.payload` 的
 规则（规则的内容只出自 `effort.rewrites`）。`gateway.extra.yaml` 按设计 §4.3 并入。
 
@@ -22,7 +23,7 @@ from typing import cast
 import yaml
 
 from claudex import __version__, keys, paths
-from claudex.config import Config, Source, load_gateway_extra, parse_ref
+from claudex.config import Config, Source, load_gateway_extra
 from claudex.effort import LEVELS, rewrites
 from claudex.lineup import StaticMeta, gateway_id_for
 from claudex.output import ConfigError, GatewayError, KeyFileError
@@ -117,16 +118,14 @@ def _generated(
     overrides: list[dict[str, object]] = []
     filters: list[dict[str, object]] = []
     skipped: list[str] = []
-    used = {parse_ref(ref)[0] for ref in config.tiers.refs.values()}
     for source in config.sources.values():
         if source.type not in _SOURCE_LAYOUT:
             continue
         try:
             key = keys.read_source_key(source.name)
         except KeyFileError:
-            # 四档没有用到的来源，key 文件的权限或格式不对时略去，由诊断报告
-            if source.name in used:
-                raise
+            # key 文件的权限或格式不对的来源一律略去，由诊断报告；这次启动用到它时，
+            # 启动在生成网关配置之前就已中止（profile 设计 1.4）
             key = None
         if key is None:
             skipped.append(source.name)
@@ -263,8 +262,8 @@ def render(
     ConfigError
         片段不合规则，或者其中的来源项与 claudex 的来源同名。
     KeyFileError
-        本机的两枚 key 读不到，或者四档用到的来源的 key 文件权限、格式不对；四档
-        没有用到的来源这时略去，记进 `skipped_sources`。
+        本机的两枚 key 读不到。来源的 key 文件缺失或者权限、格式不对时不报错，
+        这个来源略去，记进 `skipped_sources`，所以生成的内容与所选的 profile 无关。
     """
     if extra is None:
         extra = check_extra(config)

@@ -1,10 +1,11 @@
 # shellcheck shell=bash
-# claudex 的 bash 补全：补命令名、启动选项、档位选项与 probe 之后的模型引用，
-# key set 与 login 之后的来源名，以及各命令的选项。
+# claudex 的 bash 补全：补命令名、启动选项、级别选项与 probe 之后的模型引用，
+# key set 与 login 之后的来源名，--profile 之后的 profile 名，以及各命令的选项。
 #
 # 用法：在 ~/.bashrc 里写 eval "$(claudex completion bash)"。
 #
-# 来源名从 claudex.toml 的 [sources.<名>] 表头读出；模型引用取自 claudex models 的
+# 来源名与 profile 名从 claudex.toml 的 [sources.<名>] 与 [profiles.<名>] 表头读出；
+# 模型引用取自 claudex models 的
 # 输出（每个模型一行，以两个空格加模型引用起头）。含冒号的模型引用受 bash 的
 # COMP_WORDBREAKS 影响，补全到冒号为止。
 
@@ -28,6 +29,14 @@ _claudex_sources() {
   sed -n 's/^\[sources\.\([a-z0-9-]*\)\].*/\1/p' "$file"
 }
 
+# 配置里的 profile 名，一行一个
+_claudex_profiles() {
+  local file
+  file=$(_claudex_config_file)
+  [[ -r $file ]] || return 0
+  sed -n 's/^\[profiles\.\([a-z0-9-]*\)\].*/\1/p' "$file"
+}
+
 # 清单里的模型引用，一行一个
 _claudex_refs() {
   claudex models 2>/dev/null | sed -n 's/^  \([a-z0-9-]*\/[^ ]*\).*/\1/p'
@@ -45,7 +54,7 @@ _claudex() {
     prev=${COMP_WORDS[COMP_CWORD - 1]}
   fi
   local commands="init models doctor quota probe key login gateway completion version help"
-  local options="--model --fable --opus --sonnet --haiku --all --fast"
+  local options="--profile --model --fable --opus --sonnet --haiku --all --fast"
   local tiers="fable opus sonnet haiku"
   local index
   for ((index = 1; index < COMP_CWORD; index++)); do
@@ -55,6 +64,10 @@ _claudex() {
     fi
   done
   case $prev in
+    --profile)
+      _claudex_reply "$(_claudex_profiles)" "$cur"
+      return 0
+      ;;
     --model)
       _claudex_reply "$tiers $(_claudex_refs)" "$cur"
       return 0
@@ -94,7 +107,7 @@ _claudex() {
       fi
       ;;
     models)
-      _claudex_reply "$(_claudex_sources) --upstream --refresh --json" "$cur"
+      _claudex_reply "$(_claudex_sources) --profile --upstream --refresh --json" "$cur"
       ;;
     doctor)
       _claudex_reply "--fix --json" "$cur"

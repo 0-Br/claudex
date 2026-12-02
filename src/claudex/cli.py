@@ -39,6 +39,7 @@ from claudex.config import (
     Tier,
     load_claude_extra,
     load_config,
+    profile_defaults,
 )
 from claudex.gateway import install, process, render
 from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
@@ -63,6 +64,7 @@ LOGIN_FLAGS: dict[str, list[str]] = {
 }
 # 启动选项：除 --fast 之外都带一个取值
 LAUNCH_OPTIONS: tuple[str, ...] = (
+    "--profile",
     "--model",
     "--fable",
     "--opus",
@@ -136,6 +138,7 @@ def _source(config: Config, name: str) -> Source:
 
 def _launch(args: list[str]) -> int:
     """解析启动选项，读取配置，进入启动。"""
+    profile: str | None = None
     model: str | None = None
     all_ref: str | None = None
     fast = False
@@ -160,7 +163,9 @@ def _launch(args: list[str]) -> int:
         if index + 1 >= len(args) or args[index + 1] == "--":
             raise UsageError(f"启动选项 {arg} 缺少取值")
         value = args[index + 1]
-        if arg == "--model":
+        if arg == "--profile":
+            profile = value
+        elif arg == "--model":
             model = value
         elif arg == "--all":
             all_ref = value
@@ -176,7 +181,7 @@ def _launch(args: list[str]) -> int:
     gateway_extra = render.check_extra(config)
     claude_extra = load_claude_extra()
     selection = launch.resolve_selection(
-        config, model=model, overrides=overrides, all_ref=all_ref
+        config, profile=profile, model=model, overrides=overrides, all_ref=all_ref
     )
     launch.launch(
         config,
@@ -218,7 +223,41 @@ def _efforts_text(efforts: tuple[str, ...] | None) -> str:
     return "档位 " + " ".join(efforts)
 
 
+def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
+    """从参数里取出 `option <取值>`，返回其余的参数与取值；没有这个选项时为 None。
+
+    与启动选项一样，下一个词一律当作取值，即使它以 `-` 开头。
+    """
+    if option not in args:
+        return args, None
+    index = args.index(option)
+    if index + 1 >= len(args):
+        raise UsageError(f"选项 {option} 缺少取值")
+    rest = args[:index] + args[index + 2 :]
+    if option in rest:
+        raise UsageError(f"选项 {option} 写了不止一次")
+    return rest, args[index + 1]
+
+
+def _profile_marks(
+    config: Config, name: str
+) -> tuple[dict[str, list[Tier]], dict[str, list[Tier]], dict[Tier, ConfigError]]:
+    """一个 profile 的默认标在哪些模型上：(默认, 借用, 定不出的级别与原因)。"""
+    result = profile_defaults(config, name)
+    defaults: dict[str, list[Tier]] = {}
+    borrowed: dict[str, list[Tier]] = {}
+    for tier in TIERS:
+        ref = result.refs.get(tier)
+        if ref is None:
+            continue
+        defaults.setdefault(ref, []).append(tier)
+        if tier in result.borrowed:
+            borrowed.setdefault(ref, []).append(tier)
+    return defaults, borrowed, dict(result.unresolved)
+
+
 def _models(args: list[str]) -> int:
+    args, profile = _take_value(args, "--profile")
     positional, flags = _flags(args, ("--upstream", "--refresh", "--json"))
     if len(positional) > 1:
         raise UsageError("models 至多接受一个来源名")
@@ -226,6 +265,12 @@ def _models(args: list[str]) -> int:
     source_name = positional[0] if positional else None
     if source_name is not None:
         _source(config, source_name)
+    profile_name = config.default_profile if profile is None else profile
+    if profile_name not in config.profiles:
+        raise UsageError(
+            f"配置里没有名为 {profile_name!r} 的 profile",
+            f"已有的 profile 是 {'、'.join(config.profiles)}",
+        )
     if "--upstream" in flags:
         if source_name is None:
             raise UsageError(
@@ -239,13 +284,13 @@ def _models(args: list[str]) -> int:
             config.port, keys.read_client_key(), keys.read_management_key()
         )
     found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
-    tier_of: dict[str, list[str]] = {}
-    for tier in TIERS:
-        tier_of.setdefault(config.tiers.refs[tier], []).append(tier)
+    defaults, borrowed, unresolved = _profile_marks(config, profile_name)
     models = [m for m in found.models if source_name in (None, m.source)]
     if "--json" in flags:
         payload = {
             "gateway": "running" if status.healthy else "not_running",
+            "profile": profile_name,
+            "unresolved": {tier: error.message for tier, error in unresolved.items()},
             "origins": dict(found.origins),
             "missing": list(found.missing),
             "models": [
@@ -256,7 +301,9 @@ def _models(args: list[str]) -> int:
                     "context": m.context,
                     "efforts": None if m.efforts is None else list(m.efforts),
                     "rewrites": dict(effort.rewrites(m.efforts)) if m.efforts else {},
-                    "tiers": tier_of.get(m.ref, []),
+                    "tier": launch.model_tier(config, m.ref),
+                    "defaults": defaults.get(m.ref, []),
+                    "borrowed": borrowed.get(m.ref, []),
                 }
                 for m in models
             ],
@@ -265,6 +312,15 @@ def _models(args: list[str]) -> int:
         return 0
     if not status.healthy:
         note("claudex：网关没有运行，清单只取自缓存，没有与网关核对")
+    which = "默认的 profile" if profile is None else "--profile 所选"
+    emit(f"profile {profile_name}（{which}）的四个级别：")
+    for tier in TIERS:
+        error = unresolved.get(tier)
+        if error is not None:
+            emit(f"  [!] {tier} 级定不出：{error.message}；{error.fix}")
+        else:
+            ref = next(r for r, tiers in defaults.items() if tier in tiers)
+            emit(f"  {tier} 级：{ref}")
     layer = {"live": "在线", "cache": "缓存", "none": "没有数据"}
     for source in config.sources.values():
         if source_name not in (None, source.name):
@@ -276,9 +332,13 @@ def _models(args: list[str]) -> int:
             if m.context is not None:
                 parts.append(f"上下文 {m.context}")
             parts.append(_efforts_text(m.efforts))
-            tiers = tier_of.get(m.ref)
-            if tiers:
-                parts.append("[" + "、".join(f"{t} 档" for t in tiers) + "]")
+            parts.append(f"级别 {launch.model_tier(config, m.ref) or '无'}")
+            roles = [
+                f"{t} 级的默认" + ("（借用）" if t in borrowed.get(m.ref, []) else "")
+                for t in defaults.get(m.ref, [])
+            ]
+            if roles:
+                parts.append("[" + "、".join(roles) + "]")
             emit("  ".join(parts))
             if m.efforts:
                 mapping = effort.rewrites(m.efforts)
@@ -588,9 +648,10 @@ def _help(args: list[str]) -> int:
     emit("  claudex <命令> [参数]")
     emit("")
     emit("启动选项：")
-    emit("  --model <档位名或模型引用>   主模型取这一档或这个模型")
-    emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这一档换成所给的模型")
-    emit("  --all <模型引用>   四档与主模型都取这个模型")
+    emit("  --profile <名>   这一次用这个 profile；不写时用默认的 profile")
+    emit("  --model <级别名或模型引用>   主模型取这个级别的默认或者这个模型")
+    emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这个级别换成所给的模型")
+    emit("  --all <模型引用>   四个级别与主模型都取这个模型")
     emit("  --fast   对 Codex 来源的请求使用 Fast")
     emit("")
     emit("命令：")
@@ -601,14 +662,18 @@ def _help(args: list[str]) -> int:
 
 COMMANDS: dict[str, Command] = {
     "init": Command(_init, "建立配置与数据目录，生成两枚 key，写出起步的配置"),
-    "models": Command(_models, "列出各来源的模型、元数据与推理档位的换算"),
+    "models": Command(
+        _models,
+        "models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]："
+        "列出各来源的模型、级别、profile 的默认与推理档位的换算",
+    ),
     "doctor": Command(_doctor, "doctor [--fix] [--json]：分节的诊断与修复"),
-    "quota": Command(_quota, "订阅额度与余额"),
+    "quota": Command(_quota, "quota [--refresh] [--json]：订阅额度与余额"),
     "probe": Command(_probe, "probe <模型引用>…：探测模型的能力"),
     "key": Command(_key, "key set <来源名>：从标准输入读入通用来源的 key"),
     "login": Command(_login, "login <来源名>：订阅来源的登录"),
     "gateway": Command(
-        _gateway, "gateway start|stop|restart|status|install：管理与安装网关"
+        _gateway, "gateway start|stop|restart|status|install [版本]：管理与安装网关"
     ),
     "completion": Command(_completion, "completion bash：输出 bash 的补全脚本"),
     "version": Command(_version, "显示版本"),

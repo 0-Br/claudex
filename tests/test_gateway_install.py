@@ -223,7 +223,7 @@ _CONFIG = """
 [sources.sub]
 type = "codex"
 
-[tiers]
+[profiles.main]
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"

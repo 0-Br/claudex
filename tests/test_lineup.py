@@ -20,8 +20,8 @@ from fake_services import OPENROUTER_CATALOG, FakeServices
 
 type WriteConfig = Callable[[str], Path]
 
-TIERS = """
-[tiers]
+PROFILE = """
+[profiles.main]
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
@@ -96,7 +96,7 @@ def _catalog_requests(services: FakeServices) -> int:
 
 
 def _config(write_config: WriteConfig, sources: str, extra: str = "") -> config.Config:
-    return config.load_config(write_config(sources + extra + TIERS))
+    return config.load_config(write_config(sources + extra + PROFILE))
 
 
 def _refs(result: lineup.Lineup) -> list[str]:

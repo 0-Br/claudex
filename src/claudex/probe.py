@@ -166,7 +166,7 @@ def probe(config: Config, refs: Sequence[str]) -> list[ProbeResult]:
     config : Config
         校验之后的配置。
     refs : Sequence[str]
-        模型引用；模型不必在四档里，但来源要在配置里。
+        模型引用；模型不必是哪个级别的默认，但来源要在配置里。
 
     异常
     ----------

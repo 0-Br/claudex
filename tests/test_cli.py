@@ -32,6 +32,8 @@ type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
 CONFIG = """
+default_profile = "main"
+
 [gateway]
 port = {port}
 
@@ -43,11 +45,21 @@ type = "openai"
 base_url = "{base_url}"
 models = ["model-h"]
 
-[tiers]
-fable = "sub/model-a"
-opus = "sub/model-b"
+[models."sub/model-a"]
+tier = "fable"
+
+[models."sub/model-b"]
+tier = "opus"
+
+[models."oa/model-h"]
+tier = "haiku"
+
+[profiles.main]
+sources = ["sub", "oa"]
 sonnet = "sub/model-a"
-haiku = "oa/model-h"
+
+[profiles.alt]
+models = ["oa/model-h"]
 """
 
 
@@ -194,6 +206,76 @@ def test_each_launch_option(
     assert (fast, rest) == (False, ["x"])
 
 
+def test_profile_option(launched: LaunchCall, write_config: WriteConfig) -> None:
+    _write(write_config)
+    cli.main(
+        [
+            "--profile",
+            "alt",
+            "--fable",
+            "sub/model-a",
+            "--opus",
+            "sub/model-b",
+            "--sonnet",
+            "oa/model-h",
+        ]
+    )
+    selection, _fast, _rest = launched.calls[0]
+    assert selection.profile == "alt"
+    assert selection.tiers["haiku"] == "oa/model-h"
+    assert selection.tiers["sonnet"] == "oa/model-h"
+
+
+def test_profile_with_all(launched: LaunchCall, write_config: WriteConfig) -> None:
+    _write(write_config)
+    cli.main(["--all", "sub/model-b", "--profile", "alt"])
+    selection, _fast, _rest = launched.calls[0]
+    assert selection.profile == "alt"
+    assert set(selection.tiers.values()) == {"sub/model-b"}
+
+
+def test_unknown_profile_is_usage_error(
+    launched: LaunchCall,
+    write_config: WriteConfig,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    assert cli.main(["--profile", "nope"]) == 2
+    err = capsys.readouterr().err
+    assert "nope" in err
+    assert "main" in err
+    assert "alt" in err
+    assert launched.calls == []
+    _state_untouched(roots)
+
+
+def test_profile_option_needs_value(write_config: WriteConfig) -> None:
+    _write(write_config)
+    assert cli.main(["--profile"]) == 2
+    assert cli.main(["--profile", "--", "x"]) == 2
+
+
+def test_unresolved_profile_stops_launch(
+    launched: LaunchCall,
+    write_config: WriteConfig,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config)
+    assert cli.main(["--profile", "alt"]) == 1
+    assert "fable" in capsys.readouterr().err
+    assert launched.calls == []
+    _state_untouched(roots)
+
+
+def test_help_lists_profile_option(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["help"]) == 0
+    out = capsys.readouterr().out
+    assert "--profile <名>" in out
+    assert "档" not in out.replace("档位", "")
+
+
 def test_fast_option(launched: LaunchCall, write_config: WriteConfig) -> None:
     _write(write_config)
     cli.main(["--fast"])
@@ -255,6 +337,7 @@ def test_tables() -> None:
         "help",
     }
     assert cli.LAUNCH_OPTIONS == (
+        "--profile",
         "--model",
         "--fable",
         "--opus",
@@ -473,8 +556,90 @@ def test_models_with_running_gateway(
     assert "档位 low high" in out
     assert "medium→low" in out
     assert "档位 未核实" in out
-    assert "fable 档" in out
+    line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
+    assert "级别 fable" in line_a
+    assert "fable 级的默认" in line_a
+    assert "sonnet 级的默认（借用）" in line_a
+    line_h = next(line for line in out.splitlines() if line.startswith("  oa/model-h"))
+    assert "haiku 级的默认" in line_h
+    assert "fable 档" not in out
+    assert "profile main" in out
     assert CLIENT_KEY not in out
+
+
+def test_models_profile_option_marks_unresolved(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models", "--profile", "alt"]) == 0
+    out = capsys.readouterr().out
+    assert "profile alt" in out
+    assert any(
+        "fable 级" in line and "定不出" in line and "写明用哪个" in line
+        for line in out.splitlines()
+    )
+    line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
+    assert "默认" not in line_a
+    assert cli.main(["models", "--profile", "nope"]) == 2
+    assert cli.main(["models", "--profile"]) == 2
+
+
+DASH_PROFILE = """
+[profiles.-x]
+models = ["oa/model-h"]
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "sub/model-a"
+"""
+
+
+def test_profile_value_starting_with_dash(
+    gateway_ready: FakeGateway,
+    launched: LaunchCall,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """models 与启动的 --profile 都把下一个词当作取值，即使它以 - 开头。"""
+    config_file = paths.config_file()
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + DASH_PROFILE, encoding="utf-8"
+    )
+    capsys.readouterr()
+    assert cli.main(["models", "--profile", "-x"]) == 0
+    assert "profile -x" in capsys.readouterr().out
+    cli.main(["--profile", "-x"])
+    assert launched.calls[0][0].profile == "-x"
+    del gateway_ready
+
+
+def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> None:
+    """README 第 9 节写了参数的命令，help 里那一行以同样的用法起头。
+
+    逐行核对的只是第一格恰好一个代码片段的行；`gateway` 一行的第一格有几个片段，
+    另以一条断言核对；`version` 与 `help` 两行不带参数，不核对。
+    """
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+        encoding="utf-8"
+    )
+    section = readme.split("## 9. 命令", 1)[1].split("\n## ", 1)[0]
+    assert cli.main(["help"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    checked = 0
+    for row in section.splitlines():
+        cells = row.split(" | ")
+        first = cells[0].removeprefix("| ")
+        if not (first.startswith("`claudex ") and first.count("`") == 2):
+            continue
+        name, _, args = first.strip("`").removeprefix("claudex ").partition(" ")
+        if not args:
+            continue
+        line = next(item for item in lines if item.startswith(f"  {name} "))
+        assert line.split(None, 1)[1].startswith(f"{name} {args}："), (name, line)
+        checked += 1
+    assert checked >= 7
+    assert "`status`、`install [版本]`" in section
+    gateway = next(item for item in lines if item.startswith("  gateway "))
+    assert "status|install [版本]：" in gateway, gateway
 
 
 def test_models_json(
@@ -488,8 +653,13 @@ def test_models_json(
     assert refs == ["sub/model-a", "sub/model-b"]
     first = payload["models"][0]
     assert first["rewrites"] == {"medium": "low", "xhigh": "high", "max": "high"}
-    assert first["tiers"] == ["fable", "sonnet"]
+    assert first["tier"] == "fable"
+    assert first["defaults"] == ["fable", "sonnet"]
+    assert first["borrowed"] == ["sonnet"]
+    assert payload["profile"] == "main"
+    assert payload["unresolved"] == {}
     assert payload["models"][1]["efforts"] is None
+    assert payload["models"][1]["defaults"] == ["opus"]
 
 
 def test_models_without_gateway(

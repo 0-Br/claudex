@@ -22,7 +22,7 @@ type WriteKeys = Callable[..., dict[str, str]]
 
 PLACEHOLDER = "VISIBLE-PLACEHOLDER-VALUE"
 DIR_MODE = 0o700
-SECTIONS = {"配置", "key 与登录", "网关", "模型", "四档", "Claude Code", "视图"}
+SECTIONS = {"配置", "key 与登录", "网关", "模型", "profile", "Claude Code", "视图"}
 
 CONFIG = """
 [gateway]
@@ -39,12 +39,15 @@ models = ["model-h"]
 [models."oa/model-h"]
 efforts = ["low", "high"]
 context = 90000
+tier = "haiku"
 
-[tiers]
-fable = "sub/model-a"
+[models."sub/model-a"]
+tier = "fable"
+
+[profiles.main]
+sources = ["sub", "oa"]
 opus = "sub/model-a"
 sonnet = "sub/model-a"
-haiku = "oa/model-h"
 """
 
 
@@ -210,11 +213,25 @@ def test_generated_files_permission_fixed(
     assert path.stat().st_mode & 0o777 == mode
 
 
-def test_missing_source_key_used_by_tiers(ready: Path, roots: Roots) -> None:
+def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
+    """oa/model-h 是 haiku 级的默认：它的来源缺 key 会拦下启动，记 fail。"""
     (roots.config / "keys" / "oa.key").unlink()
     findings = _of(_run(ready), "key 与登录")
     assert any(f.level == "fail" and "oa" in f.message for f in findings)
     assert any("claudex key set oa" in (f.fix or "") for f in findings)
+
+
+def test_missing_source_key_of_member_only(ready: Path, roots: Roots) -> None:
+    """来源只带来不当默认的成员时缺 key 不拦启动，记 warn。"""
+    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
+    text = text.replace(
+        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
+    )
+    ready.write_text(text, encoding="utf-8")
+    (roots.config / "keys" / "oa.key").unlink()
+    findings = [f for f in _of(_run(ready), "key 与登录") if "oa" in f.message]
+    assert findings
+    assert {f.level for f in findings} == {"warn"}
 
 
 def test_missing_subscription_credential(
@@ -262,7 +279,7 @@ def test_installed_v8_not_restarted_points_to_restart(
 def test_gateway_not_running_is_info(ready: Path) -> None:
     process.stop(load_config(ready))
     findings = _run(ready)
-    for section in ("网关", "模型", "四档"):
+    for section in ("网关", "模型", "profile"):
         assert "fail" not in _levels(findings, section), section
     assert "info" in _levels(findings, "网关")
 
@@ -286,7 +303,7 @@ def test_gateway_config_out_of_date(ready: Path, roots: Roots) -> None:
 
 
 # --------------------------------------------------------------------------
-# 模型与四档
+# 模型与 profile
 
 
 def test_without_fix_writes_no_cache(ready: Path) -> None:
@@ -320,18 +337,66 @@ def test_models_unverified_efforts_point_to_probe(
     assert any("claudex probe sub/model-a" in (f.fix or "") for f in findings)
 
 
-def test_tiers_section(ready: Path) -> None:
-    findings = _of(_run(ready), "四档")
+def test_profile_section(ready: Path) -> None:
+    findings = _of(_run(ready), "profile")
     assert "fail" not in {f.level for f in findings}
     assert any("主模型" in f.message for f in findings)
+    # opus、sonnet 写明的默认都是 fable 级的模型：借用记 info
+    borrowed = [f for f in findings if "借用" in f.message]
+    assert {f.level for f in borrowed} == {"info"}
+    assert any("opus" in f.message for f in borrowed)
+    assert "档" not in _text(findings)
     ready.write_text(
         ready.read_text(encoding="utf-8").replace(
             'opus = "sub/model-a"', 'opus = "sub/model-aa"'
         ),
         encoding="utf-8",
     )
-    findings = _of(_run(ready), "四档")
-    assert any(f.level == "fail" and "opus" in f.message for f in findings)
+    findings = _of(_run(ready), "profile")
+    assert any(
+        f.level == "fail" and "opus" in f.message and "sub/model-aa" in f.message
+        for f in findings
+    )
+
+
+def test_profile_section_other_profiles(ready: Path) -> None:
+    """不是默认的 profile 同样逐个核对：定不出与不在清单里记 fail。"""
+    text = ready.read_text(encoding="utf-8")
+    text = (
+        'default_profile = "main"\n'
+        + text
+        + (
+            '[models."sub/model-zz"]\ntier = "opus"\n'
+            '[profiles.thin]\nmodels = ["oa/model-h"]\n'
+            '[profiles.gone]\nsources = ["sub", "oa"]\nopus = "sub/model-zz"\n'
+            'sonnet = "sub/model-a"\n'
+        )
+    )
+    ready.write_text(text, encoding="utf-8")
+    findings = _of(_run(ready), "profile")
+    fails = [f for f in findings if f.level == "fail"]
+    assert any("thin" in f.message and "fable" in f.message for f in fails)
+    assert any(
+        "gone" in f.message
+        and "sub/model-zz" in f.message
+        and "不在清单里" in f.message
+        for f in fails
+    )
+    assert not any(f.message.startswith("profile main ") for f in fails)
+
+
+def test_profile_section_untiered_models(ready: Path) -> None:
+    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
+    text = text.replace(
+        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
+    )
+    ready.write_text(text, encoding="utf-8")
+    findings = _of(_run(ready), "profile")
+    untiered = [f for f in findings if "没有级别" in f.message]
+    assert untiered
+    assert {f.level for f in untiered} == {"info"}
+    assert "oa/model-h" in _text(untiered)
+    assert "sub/model-a" not in _text(untiered)
 
 
 # --------------------------------------------------------------------------

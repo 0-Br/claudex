@@ -41,7 +41,7 @@ type = "antigravity"
 type = "openrouter"
 models = ["vendor/model-c"]
 
-[tiers]
+[profiles.main]
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "ag/model-g"

@@ -42,7 +42,7 @@ models = ["model-p", "model-q", "model-r"]
 type = "openrouter"
 models = ["vendor/model-c"]
 
-[tiers]
+[profiles.main]
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
@@ -245,7 +245,7 @@ def test_fast_rule_without_generic_sources(
     write_config: WriteConfig, write_keys: WriteKeys
 ) -> None:
     write_keys()
-    text = '[sources.sub]\ntype = "codex"\n[tiers]\n' + "".join(
+    text = '[sources.sub]\ntype = "codex"\n[profiles.main]\n' + "".join(
         f'{tier} = "sub/model-a"\n' for tier in ("fable", "opus", "sonnet", "haiku")
     )
     document = render.render(config.load_config(write_config(text)), {}).document
@@ -268,6 +268,37 @@ def test_source_without_key_skipped(
     assert _group(result.document, "claude") == []
     assert _rules_for(result.document, "override", "plan/model-p") == []
     assert _rules_for(result.document, "filter", "plan/model-r") == []
+
+
+@pytest.mark.parametrize("broken", ["mode", "format"])
+def test_bad_key_of_profile_source_skipped(
+    write_config: WriteConfig, write_keys: WriteKeys, roots: Roots, broken: str
+) -> None:
+    """profile 用到的来源 key 有问题时同样略去，中止只由启动核对（设计 1.4）。"""
+    write_keys("oa", "plan", "or")
+    key = roots.config / "keys" / "plan.key"
+    if broken == "mode":
+        key.chmod(0o644)
+    else:
+        key.write_text("fake-key plan placeholder\n", encoding="utf-8")
+    text = SOURCES.replace('haiku = "sub/model-a"', 'haiku = "plan/model-p"')
+    result = render.render(config.load_config(write_config(text)), META)
+    assert result.skipped_sources == ("plan",)
+    assert [s["name"] for s in _group(result.document, "claude")] == []
+
+
+def test_document_independent_of_profiles(
+    write_config: WriteConfig, write_keys: WriteKeys
+) -> None:
+    write_keys("oa", "plan", "or")
+    first = render.render(config.load_config(write_config(SOURCES)), META).document
+    other = SOURCES.replace("[profiles.main]", "[profiles.other]") + (
+        '[profiles.main]\nsources = ["oa", "plan"]\nmain = "haiku"\n'
+    )
+    second = render.render(
+        config.load_config(write_config('default_profile = "main"\n' + other)), META
+    ).document
+    assert first == second
 
 
 # --------------------------------------------------------------------------
