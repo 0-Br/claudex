@@ -4,11 +4,11 @@ claudex launches Claude Code through a local CLIProxyAPI gateway, so the four mo
 
 ## 1. 这是什么
 
-claudex 以一份专用的设置启动 Claude Code，把模型请求经本机回环地址上的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 网关（一个开源的模型 API 代理程序）转到您选定的后端。它能做的事：
+claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回环地址上的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 网关（一个开源的模型 API 代理程序）转到您选定的后端。claudex 能做的事：
 
-- 一张四档表决定 Claude Code 的 fable、opus、sonnet、haiku 四档各用哪个模型；`/model` 里列出全部接入的模型，随时切换。
+- 一张四档表决定 Claude Code 的 fable、opus、sonnet、haiku 四档各使用哪个模型；`/model` 里列出全部接入的模型，您可以随时切换。
 - 模型的显示名、上下文长度与支持的推理档位由 claudex 在运行时取得，配置里只写选择。
-- 后端不支持所选的推理档位时，按固定的规则换成不超过它的最高一档，并在状态栏里显示实际用的档位。
+- 后端不支持所选的推理档位时，按固定的规则换成不超过它的最高一档，并在状态栏里显示实际使用的档位。
 - 状态栏显示按 OpenRouter 标价折算的费用，以及订阅来源的额度。
 - 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、规则、skill、hook、插件都是同一份；claudex 不改写您的用户设置。
 
@@ -18,8 +18,8 @@ claudex 以一份专用的设置启动 Claude Code，把模型请求经本机回
 
 | 类别 | `type` | 网关里的接法 | claudex 另外做的事 |
 | --- | --- | --- | --- |
-| 订阅来源 | `codex`、`antigravity` | 网关的 OAuth 通道，以 `claudex login` 登录 | 模型清单与元数据取自网关；额度 |
-| 通用来源 | `openrouter` | OpenAI 兼容接口，地址固定为 OpenRouter | 元数据与单价取自 OpenRouter 目录；账户余额 |
+| 订阅来源 | `codex`、`antigravity` | 网关的 OAuth 通道，以 `claudex login` 登录 | 模型清单与元数据取自网关；读取额度 |
+| 通用来源 | `openrouter` | OpenAI 兼容接口，地址固定为 OpenRouter | 元数据与单价取自 OpenRouter 目录；读取账户余额 |
 | 通用来源 | `openai` | OpenAI 兼容接口，地址自填 | 无 |
 | 通用来源 | `anthropic` | Anthropic 兼容接口，地址自填 | 无 |
 
@@ -36,7 +36,7 @@ claudex 以一份专用的设置启动 Claude Code，把模型请求经本机回
 uv tool install --managed-python --python 3.14 "claudex @ git+https://github.com/0-Br/claudex@v0.1.5"
 ```
 
-安装之后，`claudex` 与 `claudex-client-key` 两个命令在 uv tool 的命令目录里（通常是 `~/.local/bin`）。运行依赖只有 PyYAML。升级时换掉 tag，加 `--reinstall` 重新运行同一条命令。
+安装之后，`claudex` 与 `claudex-client-key` 两个命令在 uv tool 的命令目录里（通常是 `~/.local/bin`）。运行依赖只有 PyYAML。升级时换掉 tag，加上 `--reinstall` 重新运行同一条命令。
 
 然后建立配置、安装网关：
 
@@ -49,7 +49,7 @@ claudex gateway install      # 下载最新的正式发布，核对校验和，�
 
 ## 4. 一个最小的例子
 
-假设您有一个 OpenRouter 的 key，想让四档都用 OpenRouter 上的两个模型。`~/.config/claudex/claudex.toml` 写成：
+假设您有一个 OpenRouter 的 key，想让四档都使用 OpenRouter 上的两个模型。`~/.config/claudex/claudex.toml` 写成：
 
 ```toml
 [sources.or]
@@ -136,7 +136,7 @@ extras = "line"                  # 可选，取 line 或 slots，缺省 line
 
 ### 5.3 模型的元数据
 
-每个模型有五项元数据，每一项按下表的次序取第一个有值的。取不到某一项不是错误：没有上下文长度的模型按 Claude Code 缺省的窗口运行，没有计价条目的模型不显示费用。`claudex doctor` 逐个列出缺了哪一项。
+每个模型都有五项元数据，每一项都按下表的次序取第一个有值的。取不到某一项不是错误：没有上下文长度的模型按 Claude Code 缺省的窗口运行，没有计价条目的模型不显示费用。`claudex doctor` 逐个列出缺了哪一项。
 
 | 元数据 | 取值的次序 |
 | --- | --- |
@@ -146,11 +146,11 @@ extras = "line"                  # 可选，取 line 或 slots，缺省 line
 | 计价条目 | 配置里的 `price`；`openrouter` 类来源取模型 id 去掉 `:` 之后的变体后缀；其余没有 |
 | 输入类型 | 配置里的 `input`；其余没有 |
 
-网关的模型定义与 OpenRouter 目录各缓存 24 小时；在线取不到时用缓存，不论缓存有多旧。
+网关的模型定义与 OpenRouter 目录各缓存 24 小时；在线取不到时使用缓存，不论缓存有多旧。
 
 ### 5.4 两份片段
 
-`gateway.extra.yaml` 按 CLIProxyAPI v8 的布局写网关自己的设置，claudex 把它并入生成的网关配置：映射逐层合并；`api-keys` 与 `requests.payload` 之下的各个列表，片段的项在前，claudex 生成的项在后。监听的地址与端口、两枚本机 key、OAuth 凭据目录、缓存库的位置，以及与 claudex 来源同名的上游项，由 claudex 生成，片段里写了会报错。旧布局的写法（顶层的 `host`、`port`、`auth-dir`、`openai-compatibility` 等）同样报错，并指向 v8 的写法。
+`gateway.extra.yaml` 按 CLIProxyAPI v8 的布局写网关自己的设置，claudex 将这份文件并入生成的网关配置：映射逐层合并；`api-keys` 与 `requests.payload` 之下的各个列表，片段的项在前，claudex 生成的项在后。监听的地址与端口、两枚本机 key、OAuth 凭据目录、缓存库的位置，以及与 claudex 来源同名的上游项，由 claudex 生成，片段里写了会报错。旧布局的写法（顶层的 `host`、`port`、`auth-dir`、`openai-compatibility` 等）同样报错，并指向 v8 的写法。
 
 `claude.extra.json` 是 Claude Code 启动设置的基底：claudex 生成的键覆盖其中的同名键，其余原样保留。
 
@@ -166,7 +166,7 @@ claudex --fast                       # 对 Codex 来源的请求使用 Fast
 claudex -- --resume                  # -- 之后的参数原样交给 claude
 ```
 
-claudex 只在完全认得输入时才启动会话：第一个参数是命令名就执行这个命令；是启动选项或者 `--` 就启动；没有参数也启动；其余一律报错，退出码 2，并列出相近的命令名。启动之后，`--` 之前只接受下表的启动选项，要交给 `claude` 的参数一律写在 `--` 之后。
+claudex 只在完全识别输入时才启动会话：第一个参数是命令名就执行这个命令；是启动选项或者 `--` 就启动；没有参数也启动；其余一律报错，退出码 2，并列出相近的命令名。启动之后，`--` 之前只接受下表的启动选项，要交给 `claude` 的参数一律写在 `--` 之后。
 
 | 启动选项 | 作用（只对这一次启动生效） |
 | --- | --- |
@@ -177,40 +177,40 @@ claudex 只在完全认得输入时才启动会话：第一个参数是命令名
 
 启动的次序：读取并校验配置与两份片段；按需生成网关配置，网关没有运行时拉起它；取得模型的清单与元数据；核对这一次的四档；同步视图目录（第 8 节）；写出启动设置，然后运行 `claude`。
 
-`/model` 里列出清单里的全部模型，主模型在前，四档随后，再按来源排列；每一行写明显示名、来源、来源类型与它是哪一档。会话里在 `/model` 里切换照常生效，但按回车保存的选择不会带到下一次启动：主模型每次都由四档表与启动选项决定。
+`/model` 里列出清单里的全部模型，主模型在前，四档随后，再按来源排列；每一行都写明显示名、来源、来源类型与它是哪一档。会话里在 `/model` 里切换照常生效，但按回车保存的选择不会带到下一次启动：主模型每次都由四档表与启动选项决定。
 
 下面几种情形中止启动，报错写明原因与解决的办法：配置的结构错误；四档或主模型引用的模型不在清单里（列出相近的模型与临时替换的写法）；四档用到的通用来源缺少 key 文件，或者 key 文件的权限、格式不对；数据目录不存在；您的 Claude 配置目录不存在，或者您的用户设置有内容而不能解析；网关的二进制不存在、端口被别的程序占用、正在运行的网关所用的端口与配置不同，或者网关在限定的时间内没有就绪；`claude` 不在 `PATH` 上，或者 `claudex-client-key` 找不到。四档之外的问题不拦启动，由 `claudex doctor` 报告。
 
 ## 7. 推理强度
 
-Claude Code 有 `low`、`medium`、`high`、`xhigh`、`max` 五个推理档位，后端的模型未必全都支持。claudex 不维护映射表，只用一条规则：实际的档位是不超过所选档位的最高一个受支持的档位；所选的档位低于最低的受支持档位时，取最低的一档。例如模型只支持 `low` 与 `high`，选 `xhigh` 时实际是 `high`，选 `medium` 时实际是 `low`。
+Claude Code 有 `low`、`medium`、`high`、`xhigh`、`max` 五个推理档位，后端的模型未必全都支持。claudex 不维护映射表，只使用一条规则：实际档位是不超过所选档位的最高一个受支持档位；所选的档位低于最低的受支持档位时，取最低的一档。例如模型只支持 `low` 与 `high`，选 `xhigh` 时实际是 `high`，选 `medium` 时实际是 `low`。
 
 - 通用来源上，claudex 为每个不受支持的档位在网关配置里生成一条改写的规则；所选的档位高于最高档时，启动设置另外封住上限。
 - 订阅来源上，档位的换算由网关按它的模型定义进行。
-- 状态栏显示实际的档位；所选与实际不同时写成“所选→实际”；实际的档位要靠订阅来源上网关自己的换算、或者取不到模型的档位集合时，档位之后加问号，表示没有保证。
+- 状态栏显示实际的档位；所选与实际不同时写成“所选→实际”；下面两种情形在档位之后加问号，表示没有保证：实际的档位要靠订阅来源上网关自己的换算，或者取不到模型的档位集合。
 - `claudex models` 对每个模型列出受支持的档位与五个档位各自的换算结果。
 - 配置里写 `efforts = []` 时，网关不向上游发送档位，状态栏不显示档位。这只对通用来源成立：订阅来源的模型不在网关配置里，档位照常发出，状态栏显示原来的档位并加问号。
-- 取不到档位集合的模型，档位原样发给上游；可以用 `claudex probe` 探测之后写进 `[models]`。
+- 取不到档位集合的模型，档位原样发给上游；可以使用 `claudex probe` 探测之后写入 `[models]`。
 
 ## 8. 与普通 Claude 会话的关系
 
 claudex 的会话与您直接运行 `claude` 启动的会话（下称普通会话）共用同一份 Claude 配置：会话记录、规则、skill、岗位定义、hook、插件、输入历史与 `.claude.json` 都是同一份，两种会话可以交替使用，也可以同时运行。
 
-不共用的只有用户设置这一个文件。原因是 Claude Code 会把会话里的若干选择写进用户设置，例如 `/model` 里按回车选中的模型；在 claudex 的会话里那是网关的模型 id，写进您的用户设置之后，普通会话会拿它去请求官方的后端。所以 claudex 让自己的会话经一个视图目录读写 Claude 配置：
+不共用的只有用户设置这一个文件。原因是 Claude Code 会将会话里的若干选择写入用户设置，例如 `/model` 里按回车选中的模型；在 claudex 的会话里那是网关的模型 id，写入您的用户设置之后，普通会话会以这个模型 id 请求官方的后端。所以 claudex 让自己的会话经一个视图目录读写 Claude 配置：
 
 - 每一份 Claude 配置各有一个视图目录，在 claudex 状态目录的 `claude-view/` 下。视图目录里，您 Claude 配置目录（`CLAUDE_CONFIG_DIR` 所指的目录，没有设置时是 `~/.claude`）的每个条目、以及配套的 `.claude.json`，各有一个同名的链接；只有 `settings.json` 由 claudex 写出。
 - 视图目录的 `settings.json` 是您的用户设置去掉模型一类的键（`model`、`availableModels`、`modelOverrides`、`modelPicker`、`apiKeyHelper`、`env` 里的 `ANTHROPIC_*`）之后，再叠加上 claudex 一侧的改动。
-- 在 claudex 的会话里存进用户设置的内容（例如权限规则）只在 claudex 一侧生效，下一次启动时保留；要让普通会话也用上，请您自己写进用户设置。`/model` 与 `/effort` 的保存不保留。
+- 在 claudex 的会话里存入用户设置的内容（例如权限规则）只在 claudex 一侧生效，下一次启动时保留；要让普通会话也使用这些内容，请您自己写入用户设置。`/model` 与 `/effort` 的保存不保留。
 - 您在用户设置里的新改动，下一次启动 claudex 时流入 claudex 一侧。同一项设置两边都改过而取值不同时，以您的用户设置为准，claudex 一侧的改动丢弃，启动时提示一行（只写设置项的名字，不写取值）。列表按逐条的新增与删去处理，两边改了不同的条目时各自生效。
-- 要放弃 claudex 一侧的全部设置改动，删去视图目录里的 `settings.json`，下一次启动照您的用户设置重新写出；`claudex doctor` 写出它的完整路径。
-- Claude Code 在视图目录里新建的真实文件或目录，下一次启动时整个并进您的 Claude 配置目录、在原处换成链接，并入不覆盖已有的内容；并不进去的（例如您的配置里已有同名的文件）留在原处，启动时提示一行，`claudex doctor` 写明是哪一种情形。处理的办法是比较两份，把要留的内容放进您的配置，再删去视图目录里的那一份。
+- 要放弃 claudex 一侧的全部设置改动，删去视图目录里的 `settings.json`，下一次启动照您的用户设置重新写出；`claudex doctor` 写出这个 `settings.json` 的完整路径。
+- Claude Code 在视图目录里新建的真实文件或目录，下一次启动时整个并入您的 Claude 配置目录、在原处换成链接，并入不覆盖已有的内容；不能并入的（例如您的配置里已有同名的文件）留在原处，启动时提示一行，`claudex doctor` 写明是哪一种情形。处理的办法是比较两份，将要留的内容放入您的配置，再删去视图目录里的那一份。
 
 claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不写您的用户设置。另有几处后果要知道：
 
-- 会话记录是共用的，`claude --resume` 与 `claudex -- --resume` 列出同一批会话；用哪一个命令接回，此后的请求就发往哪一边的后端。
+- 会话记录是共用的，`claude --resume` 与 `claudex -- --resume` 列出同一批会话；使用哪一个命令接回，此后的请求就发往哪一边的后端。
 - 会话记录、输入历史与 `.claude.json` 里会出现网关的模型 id，这是共用存档的直接结果。
 - 登录凭据同样以链接共用。
-- 项目一级的设置不经视图目录：从主目录启动时，当前目录的 `.claude` 就是您的 Claude 配置目录，Claude Code 会把权限提示里“以后不再询问”的规则写进其中的 `settings.local.json`，存进项目设置的规则则直接写进您的用户设置。这是 Claude Code 对项目一级设置的写入，两种会话本来就共用，claudex 不拦也不提示。
+- 项目一级的设置不经视图目录：从主目录启动时，当前目录的 `.claude` 就是您的 Claude 配置目录，Claude Code 会将权限提示里“以后不再询问”的规则写入其中的 `settings.local.json`，存入项目设置的规则则直接写入您的用户设置。这是 Claude Code 对项目一级设置的写入，两种会话本来就共用，claudex 不拦也不提示。
 - 同步时有几个很短的窗口会使某一项改动落空，例如另一个 claudex 会话恰好在同步时保存了一项设置；这些窗口写在设计文档里。
 
 ## 9. 命令
@@ -219,10 +219,10 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 | --- | --- |
 | `claudex init` | 建立配置目录、数据目录与其中的 `auth/`，生成两枚本机 key，写出起步的 `claudex.toml`；已有的文件不覆盖 |
 | `claudex doctor [--fix] [--json]` | 分节的诊断（第 10 节） |
-| `claudex models [来源名] [--upstream] [--refresh] [--json]` | 列出各来源的模型、元数据与档位的换算，标明数据出自在线还是缓存，标出四档各是谁；带 `--upstream` 时列出一个通用来源的上游实际提供的模型 |
+| `claudex models [来源名] [--upstream] [--refresh] [--json]` | 列出各来源的模型、元数据与档位的换算，标明数据出自在线还是缓存，标出四档各对应哪个模型；带 `--upstream` 时列出一个通用来源的上游实际提供的模型 |
 | `claudex quota [--refresh] [--json]` | 订阅额度与余额（第 11 节） |
 | `claudex key set <来源名>` | 从标准输入读入通用来源的 key |
-| `claudex login <来源名>` | 订阅来源的 OAuth 登录，凭据由网关写进数据目录的 `auth/` |
+| `claudex login <来源名>` | 订阅来源的 OAuth 登录，凭据由网关写入数据目录的 `auth/` |
 | `claudex probe <模型引用>…` | 探测模型能否应答、能否调用工具、各推理档位是否被接受、能否接受图片 |
 | `claudex gateway start`、`stop`、`restart`、`status`、`install [版本]` | 网关的启停、状态与安装（第 12 节） |
 | `claudex completion bash` | 输出 bash 的补全脚本 |
@@ -233,7 +233,7 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 
 ## 10. 诊断
 
-`claudex doctor` 分节检查，每一节独立，一节出错不影响其余各节。每条结果以 `[OK]`、`[!]`、`[X]`、`[i]` 之一起头，分别表示正常、提醒、问题与说明；问题与提醒之后跟一行解决的办法。有 `[X]` 时退出码为 1。
+`claudex doctor` 分节检查，每一节都独立，一节出错不影响其余各节。每条结果都以 `[OK]`、`[!]`、`[X]`、`[i]` 之一起头，分别表示正常、提醒、问题与说明；问题与提醒之后跟一行解决的办法。有 `[X]` 时退出码为 1。
 
 | 节 | 检查的内容 |
 | --- | --- |
@@ -243,18 +243,18 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 | 模型 | 各来源的数据出自哪一层；清单之外的引用；缺少元数据的模型 |
 | 四档 | 四档是否都在清单里；主模型是谁 |
 | Claude Code | `claude` 是否在 `PATH` 上及其版本；状态栏的渲染器能否运行 |
-| 视图 | 视图目录里的链接是否完整；没能并进您配置的条目与处理的办法；claudex 一侧的设置改动（只写键的路径与改动的种类）；您的用户设置里的 `model` 是不是网关的模型 id；用户设置里有没有从主目录启动时会作为项目设置生效的模型一类的键 |
+| 视图 | 视图目录里的链接是否完整；没能并入您配置的条目与处理的办法；claudex 一侧的设置改动（只写键的路径与改动的种类）；您的用户设置里的 `model` 是不是网关的模型 id；用户设置里有没有从主目录启动时会作为项目设置生效的模型一类的键 |
 
-网关没有运行时，依赖网关的各项标为说明，不算问题。`--fix` 只修几类确定的问题：收紧文件与目录的权限，删去残留的进程记录，重新生成与输入不一致的网关配置，刷新缓存，重建视图目录里缺失或指错的链接，删去 0.1 留下的状态文件。它不动 claudex 一侧的设置改动，不搬动视图目录里不是链接的条目，对您的 Claude 配置只读取。
+网关没有运行时，依赖网关的各项标为说明，不算问题。`--fix` 只修复几类确定的问题：收紧文件与目录的权限，删去残留的进程记录，重新生成与输入不一致的网关配置，刷新缓存，重建视图目录里缺失或指错的链接，删去 0.1 留下的状态文件。它不触碰 claudex 一侧的设置改动，不搬动视图目录里不是链接的条目，对您的 Claude 配置只读取。
 
 ## 11. 状态栏、费用与额度
 
-启动设置的状态栏命令是 claudex 的适配器。适配器把 Claude Code 给状态栏的输入里几个标准的字段改成网关会话的口径，再交给您自己的状态栏程序（下称渲染器）照常渲染；渲染器取 `[statusline]` 的 `renderer`，没有写时取您的用户设置里 `statusLine.command` 的值。渲染器收到的是改写过的输入，其中没有以 claudex 命名的字段，所以它不必知道 claudex。改写的只有这几处：`model.display_name` 换成清单里的显示名；`cost.total_cost_usd` 换成按单价结算的费用；`effort.level` 换成实际的档位；`rate_limits` 去掉，或者在 `extras = "slots"` 时换成订阅来源的额度；`prompt_cache` 里的 `warm`、`ttl`、`expires_at` 去掉，因为它们按 Claude 的缓存时限推算，对别的后端不成立。
+启动设置的状态栏命令是 claudex 的适配器。适配器将 Claude Code 给状态栏的输入里几个标准的字段改成网关会话的口径，再交给您自己的状态栏程序（下称渲染器）照常渲染；渲染器取 `[statusline]` 的 `renderer`，没有写时取您的用户设置里 `statusLine.command` 的值。渲染器收到的是改写过的输入，其中没有以 claudex 命名的字段，所以渲染器不必知道 claudex。改写的只有这几处：`model.display_name` 换成清单里的显示名；`cost.total_cost_usd` 换成按单价结算的费用；`effort.level` 换成实际的档位；`rate_limits` 去掉，或者在 `extras = "slots"` 时换成订阅来源的额度；`prompt_cache` 里的 `warm`、`ttl`、`expires_at` 去掉，因为它们按 Claude 的缓存时限推算，对别的后端不成立。
 
 claudex 特有的内容有五项：来源；档位（所选与实际不同、或者没有保证时）；额度；Fast 的标记；费用是估算的口径。显示的办法由 `extras` 决定：
 
 - `line`（缺省）：适配器在渲染器的输出之后另画一行，以 `claudex` 起头。任何渲染器都适用。
-- `slots`：适配器把这些内容填进输入里一个可选的 `slots` 对象，由渲染器画在自己的版面里，不另画一行。只在您的渲染器认得 `slots` 时选用。
+- `slots`：适配器将这些内容填入输入里一个可选的 `slots` 对象，由渲染器画在自己的版面里，不另画一行。只在您的渲染器识别 `slots` 时选用。
 
 `slots` 对象有四个键，都可以省略，名字与含义只按位置约定：
 
@@ -265,22 +265,22 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | `after_limits` | 字符串的列表 | 跟在额度之后的短标记（来源、写不进 `rate_limits` 的窗口、余额） |
 | `cost_prefix` | 字符串 | 写在费用之前的前缀，费用是估算时为“≈” |
 
-`extras = "slots"` 时，订阅来源里时长与 5 小时、7 天相差不到十分之一的用量窗口写进 `rate_limits.five_hour` 与 `rate_limits.seven_day`，格式与 Claude Code 的这个字段相同：`used_percentage` 是已用的百分比（0 到 100），`resets_at` 是重置时刻的 epoch 秒，没有时不写；一个位置上有几个窗口时取已用比例最高的一个，其余以“名字 已用比例”的短标记放进 `after_limits`。
+`extras = "slots"` 时，订阅来源里时长与 5 小时、7 天相差不到十分之一的用量窗口写入 `rate_limits.five_hour` 与 `rate_limits.seven_day`，格式与 Claude Code 的这个字段相同：`used_percentage` 是已用的百分比（0 到 100），`resets_at` 是重置时刻的 epoch 秒，没有时不写；一个位置上有几个窗口时取已用比例最高的一个，其余以“名字 已用比例”的短标记放入 `after_limits`。
 
 没有渲染器，或者渲染器失败、超时、没有输出时，适配器自己输出一行（显示名、推理强度与费用）代替，并按 `line` 的办法另起一行写出特有的内容。
 
 **费用**按模型的计价条目在 OpenRouter 目录里的单价计算，缓存的读写按目录里缓存的单价计入。模型不在 `openrouter` 类来源上时，结果是按标价折算的等价花费，状态栏标明是估算。状态栏只结算主对话的每一次响应，所以显示的是会话花费的下限。
 
-**额度**由 `claudex quota` 读取：Codex 来源的用量窗口与 credits，以及网关最近一次记下的图像额度信号；Antigravity 来源的额度；`openrouter` 类来源的账户余额。订阅来源的额度经网关的管理接口以已存的凭据代发请求取得。Antigravity 的额度按模型家族分组，每组有 5 小时与每周两个桶，桶里不列出模型，所以当前模型在 Antigravity 来源上时，状态栏显示这个来源的全部桶，窗口名带组名。结果写进额度缓存，某个来源失败时保留上一次成功的数据；状态栏只读缓存，缓存比 60 秒更旧时在后台刷新一次。
+**额度**由 `claudex quota` 读取：Codex 来源的用量窗口与 credits，以及网关最近一次记下的图像额度信号；Antigravity 来源的额度；`openrouter` 类来源的账户余额。订阅来源的额度经网关的管理接口以已存的凭据代发请求取得。Antigravity 的额度按模型家族分组，每组都有 5 小时与每周两个桶，桶里不列出模型，所以当前模型在 Antigravity 来源上时，状态栏显示这个来源的全部桶，窗口名带组名。结果写入额度缓存，某个来源失败时保留上一次成功的数据；状态栏只读缓存，缓存比 60 秒更旧时在后台刷新一次。
 
 ## 12. 网关
 
 网关由 claudex 按需拉起，以独立的进程在后台常驻，会话退出时不停止；它只监听 `127.0.0.1`。网关的配置由 claudex 生成，放在状态目录里，权限 0600；配置的输入（`claudex.toml` 里与网关有关的部分、`gateway.extra.yaml`、各 key 文件与元数据）没有变化时不重写，网关写回配置的内容不会引起下一次重写。
 
 - `claudex gateway start`：没有运行时拉起，等到就绪。
-- `claudex gateway stop`、`restart`：结束网关（`restart` 再拉起），会切断正在经网关工作的会话，所以在终端里运行时先请您确认，带 `--yes` 时不问。
+- `claudex gateway stop`、`restart`：结束网关（`restart` 再拉起），会切断正在经网关工作的会话，所以在终端里运行时先请您确认，带 `--yes` 时不询问。
 - `claudex gateway status`：已安装的版本、正在运行的版本、进程与端口，以及发布页上最新的正式发布。安装了新版本之后，运行 `claudex gateway restart` 才生效。
-- `claudex gateway install [版本]`：从发布页下载 Linux x86_64 的归档，按 `checksums.txt` 核对 SHA-256，核对归档成员的路径，解出二进制放进以版本命名的目录，再把链接 `cli-proxy-api` 改指它。不启动也不停止网关。
+- `claudex gateway install [版本]`：从发布页下载 Linux x86_64 的归档，按 `checksums.txt` 核对 SHA-256，核对归档成员的路径，解出二进制放入以版本命名的目录，再将链接 `cli-proxy-api` 改为指向这个二进制。不启动也不停止网关。
 
 网关的工作目录是 claudex 的状态目录，网关的日志与管理面板写在其下。网关的启动输出在状态目录的 `gateway-boot.log` 里。
 
@@ -310,18 +310,18 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | key 文件与 OAuth 凭据 | 不变 | 无 |
 | 状态目录里的快照、缓存与升级记录 | 0.2 不读取 | `claudex doctor --fix` 删去 |
 | 命令 | `status`、`preflight`、`profiles`、`update`、`upgrade` 去掉；新增 `doctor`、`models`、`quota`、`gateway install` 与 `gateway status`；`probe <来源名>` 改为 `models <来源名> --upstream` | 改用新的命令 |
-| 启动的写法 | `@profile` 与 `--profile` 去掉；换模型用 `--model`、`--fable` 等四个与 `--all`；交给 `claude` 的参数只在 `--` 之后透传 | `claudex --resume` 写成 `claudex -- --resume` |
+| 启动的写法 | `@profile` 与 `--profile` 去掉；换模型使用 `--model`、`--fable` 等四个与 `--all`；交给 `claude` 的参数只在 `--` 之后透传 | `claudex --resume` 写成 `claudex -- --resume` |
 | `mcp_deny` 与 `--with-mcp` | 去掉 | 需要时在 `--` 之后写 `claude` 自己的选项 |
-| 会话的配置与记录 | 经视图目录读写您的 Claude 配置；`/model` 的回车保存不再写进您的用户设置 | 无；0.1 时期经 claudex 开的会话照样看得到。您的用户设置的 `model` 里留着网关的模型 id 时，`claudex doctor` 会报出，请您改回 |
+| 会话的配置与记录 | 经视图目录读写您的 Claude 配置；`/model` 的回车保存不再写入您的用户设置 | 无；0.1 时期经 claudex 启动的会话照样看得到。您的用户设置里 `model` 留着网关的模型 id 时，`claudex doctor` 会报出，请您改回 |
 | 推理档位 | `efforts` 由必填变为可选的例外；不支持所选的档位时按固定的规则换算并显示 | 删去配置里不必要的档位清单 |
-| 状态栏 | 交给渲染器的输入里不再有 `claudex` 对象；特有的内容缺省由附加行显示，`extras = "slots"` 时改经 `slots` 对象交给渲染器 | 渲染器里读 `claudex` 对象的部分不再起作用；要画在自己的版面里，按第 11 节支持 `slots` |
+| 状态栏 | 交给渲染器的输入里不再有 `claudex` 对象；特有的内容缺省由附加行显示，`extras = "slots"` 时改经 `slots` 对象交给渲染器 | 渲染器里读取 `claudex` 对象的部分不再起作用；要画在自己的版面里，按第 11 节支持 `slots` |
 
 ## 15. 安全与备份
 
-- key 只从权限为 0600 的文件读取，只写进权限为 0600 的网关配置，不进入命令行参数、日志、错误信息、启动设置与缓存。
+- key 只从权限为 0600 的文件读取，只写入权限为 0600 的网关配置，不进入命令行参数、日志、错误信息、启动设置与缓存。
 - 网关只监听回环地址；claudex 对本机网关的请求不经环境里的代理。
 - 生成的网关配置、key 文件、OAuth 凭据目录与网关的日志都含凭据或凭据的片段，备份与同步时请排除它们。
-- 视图目录里是指向您的 Claude 配置的链接，其中有登录凭据与会话记录；跟随链接的备份与检索工具会经它读到您 Claude 配置的全部内容，请把视图目录与 Claude 配置目录同样对待。
+- 视图目录里是指向您的 Claude 配置的链接，其中有登录凭据与会话记录；跟随链接的备份与检索工具会经视图目录读到您 Claude 配置的全部内容，请将视图目录与 Claude 配置目录同样对待。
 - 下载的网关归档先核对校验和与成员的路径，再解包。
 
 ## 16. 开发
