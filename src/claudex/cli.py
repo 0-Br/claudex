@@ -28,18 +28,21 @@ from claudex import (
     lineup,
     paths,
     probe,
+    profiles,
     quota,
+    view,
 )
 from claudex.config import (
     GENERIC_TYPES,
+    SLOT_KEYS,
     SUBSCRIPTION_TYPES,
     TIERS,
     Config,
+    Profile,
     Source,
     Tier,
     load_claude_extra,
     load_config,
-    profile_defaults,
 )
 from claudex.gateway import install, process, render
 from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
@@ -183,6 +186,10 @@ def _launch(args: list[str]) -> int:
     selection = launch.resolve_selection(
         config, profile=profile, model=model, overrides=overrides, all_ref=all_ref
     )
+    # 会话里回车保存的主模型在确定这一次的主模型之前读出并归属，刚保存的选择在这一次
+    # 就生效（设计 1.5）
+    saved = launch.absorb_from_view(config)
+    selection = launch.use_remembered(config, selection)
     launch.launch(
         config,
         selection,
@@ -190,6 +197,7 @@ def _launch(args: list[str]) -> int:
         claude_args=rest,
         gateway_extra=gateway_extra,
         claude_extra=claude_extra,
+        saved_at_start=saved,
     )
 
 
@@ -239,21 +247,22 @@ def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
     return rest, args[index + 1]
 
 
-def _profile_marks(
-    config: Config, name: str
-) -> tuple[dict[str, list[Tier]], dict[str, list[Tier]], dict[Tier, ConfigError]]:
-    """一个 profile 的默认标在哪些模型上：(默认, 借用, 定不出的级别与原因)。"""
-    result = profile_defaults(config, name)
-    defaults: dict[str, list[Tier]] = {}
-    borrowed: dict[str, list[Tier]] = {}
-    for tier in TIERS:
-        ref = result.refs.get(tier)
-        if ref is None:
-            continue
-        defaults.setdefault(ref, []).append(tier)
-        if tier in result.borrowed:
-            borrowed.setdefault(ref, []).append(tier)
-    return defaults, borrowed, dict(result.unresolved)
+def _roles(profile: Profile, ref: str) -> list[str]:
+    """模型在 profile 里担任的位置，按 main、fable、opus、sonnet、haiku 的次序。"""
+    slots = {"main": profile.main, **profile.tiers}
+    return [key for key in SLOT_KEYS if slots[key] == ref]
+
+
+def _in_menu(profile: Profile, model: lineup.Model) -> bool:
+    """模型是否因 `menu` 而在 `/model` 里可见：`menu` 点名它，或者列了它的来源。"""
+    return model.ref in profile.menu or model.source in profile.menu
+
+
+def _role_text(roles: list[str], menu: bool) -> str:
+    names = ["主模型" if role == "main" else f"{role} 级" for role in roles]
+    if menu:
+        names.append("menu")
+    return "[" + "、".join(names) + "]" if names else ""
 
 
 def _models(args: list[str]) -> int:
@@ -284,13 +293,19 @@ def _models(args: list[str]) -> int:
             config.port, keys.read_client_key(), keys.read_management_key()
         )
     found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
-    defaults, borrowed, unresolved = _profile_marks(config, profile_name)
+    chosen = config.profiles[profile_name]
+    try:
+        record = profiles.read().get(profile_name)
+    except profiles.RecordsError as error:
+        note(f"claudex：{error.message}；{error.fix}")
+        record = None
+    remembered = record.model if record is not None else None
     models = [m for m in found.models if source_name in (None, m.source)]
     if "--json" in flags:
         payload = {
             "gateway": "running" if status.healthy else "not_running",
             "profile": profile_name,
-            "unresolved": {tier: error.message for tier, error in unresolved.items()},
+            "remembered_main": remembered,
             "origins": dict(found.origins),
             "missing": list(found.missing),
             "models": [
@@ -301,9 +316,9 @@ def _models(args: list[str]) -> int:
                     "context": m.context,
                     "efforts": None if m.efforts is None else list(m.efforts),
                     "rewrites": dict(effort.rewrites(m.efforts)) if m.efforts else {},
-                    "tier": launch.model_tier(config, m.ref),
-                    "defaults": defaults.get(m.ref, []),
-                    "borrowed": borrowed.get(m.ref, []),
+                    "roles": _roles(chosen, m.ref),
+                    "menu": _in_menu(chosen, m),
+                    "aa_intelligence": m.intelligence,
                 }
                 for m in models
             ],
@@ -313,32 +328,31 @@ def _models(args: list[str]) -> int:
     if not status.healthy:
         note("claudex：网关没有运行，清单只取自缓存，没有与网关核对")
     which = "默认的 profile" if profile is None else "--profile 所选"
-    emit(f"profile {profile_name}（{which}）的四个级别：")
+    emit(f"profile {profile_name}（{which}）：")
+    emit(f"  主模型：{chosen.main}")
+    if remembered is not None:
+        emit(f"  记住的主模型：{remembered}")
     for tier in TIERS:
-        error = unresolved.get(tier)
-        if error is not None:
-            emit(f"  [!] {tier} 级定不出：{error.message}；{error.fix}")
-        else:
-            ref = next(r for r, tiers in defaults.items() if tier in tiers)
-            emit(f"  {tier} 级：{ref}")
+        emit(f"  {tier} 级：{chosen.tiers[tier]}")
+    if chosen.menu:
+        emit(f"  menu：{'、'.join(chosen.menu)}")
     layer = {"live": "在线", "cache": "缓存", "none": "没有数据"}
     for source in config.sources.values():
         if source_name not in (None, source.name):
             continue
         origin = layer[found.origins[source.name]]
         emit(f"来源 {source.name}（{source.type}，数据：{origin}）")
+        # 模型一行以两个空格加模型引用起头，补全脚本按这个形状抽取模型引用
         for m in (m for m in models if m.source == source.name):
             parts = [f"  {m.ref}", m.name]
             if m.context is not None:
                 parts.append(f"上下文 {m.context}")
             parts.append(_efforts_text(m.efforts))
-            parts.append(f"级别 {launch.model_tier(config, m.ref) or '无'}")
-            roles = [
-                f"{t} 级的默认" + ("（借用）" if t in borrowed.get(m.ref, []) else "")
-                for t in defaults.get(m.ref, [])
-            ]
+            if m.intelligence is not None:
+                parts.append(f"AA {m.intelligence}")
+            roles = _role_text(_roles(chosen, m.ref), _in_menu(chosen, m))
             if roles:
-                parts.append("[" + "、".join(roles) + "]")
+                parts.append(roles)
             emit("  ".join(parts))
             if m.efforts:
                 mapping = effort.rewrites(m.efforts)
@@ -395,6 +409,56 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     else:
         for model_id in ids:
             emit(model_id)
+    return 0
+
+
+def _profile(args: list[str]) -> int:
+    """`profile reset <名>|--all`：删去 profile 记住的主模型（设计 1.5）。
+
+    在视图目录的锁之下进行，并同时去掉视图用户设置里还没有读出、归属到被重置的
+    profile 的保存（`--all` 时不论归属），使下一次启动确实从 `main` 开始。
+    """
+    if args[:1] != ["reset"] or len(args[1:]) != 1:
+        raise UsageError(
+            "用法：claudex profile reset <名>，或者 claudex profile reset --all"
+        )
+    # 取值按原样当作名字（profile 名可以以 - 起头），只有 --all 例外
+    name = args[1]
+    if name == "--all":
+        with view.pending_save() as pending:
+            profiles.forget(None)
+            dropped = pending.model
+            pending.drop()
+        if dropped is not None:
+            emit(f"已去掉会话里还没有读出的保存 {dropped}")
+        emit("已删去全部 profile 记住的主模型，下一次各从 main 开始")
+        return 0
+    config = _config()
+    with view.pending_save() as pending:
+        records = profiles.read()
+        if name not in config.profiles and name not in records:
+            known = "、".join(dict.fromkeys([*config.profiles, *records]))
+            raise UsageError(
+                f"配置里没有名为 {name!r} 的 profile，也没有它记住的主模型",
+                f"已有的 profile 与记录是 {known}",
+            )
+        dropped = pending.model
+        if dropped is not None:
+            channels = lineup.cached_definition_ids()
+            _refs, owners = launch.saved_owner(config, dropped, channels)
+            if [owner for owner, _ref in owners] == [name]:
+                pending.drop()
+            else:
+                dropped = None
+        record = records.get(name)
+        if record is not None:
+            profiles.forget(name)
+    if dropped is not None:
+        emit(f"已去掉会话里还没有读出的保存 {dropped}")
+    if record is None:
+        emit(f"profile {name} 没有记住的主模型")
+        return 0
+    emit(f"已删去 profile {name} 记住的主模型 {record.model}，下一次从 main 开始")
     return 0
 
 
@@ -649,7 +713,7 @@ def _help(args: list[str]) -> int:
     emit("")
     emit("启动选项：")
     emit("  --profile <名>   这一次用这个 profile；不写时用默认的 profile")
-    emit("  --model <级别名或模型引用>   主模型取这个级别的默认或者这个模型")
+    emit("  --model <级别名或模型引用>   主模型取这一次这个级别上的模型，或者这个模型")
     emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这个级别换成所给的模型")
     emit("  --all <模型引用>   四个级别与主模型都取这个模型")
     emit("  --fast   对 Codex 来源的请求使用 Fast")
@@ -665,8 +729,10 @@ COMMANDS: dict[str, Command] = {
     "models": Command(
         _models,
         "models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]："
-        "列出各来源的模型、级别、profile 的默认与推理档位的换算",
+        "列出各来源的模型、profile 的位置与 menu、记住的主模型、推理档位的换算"
+        "与智能指数",
     ),
+    "profile": Command(_profile, "profile reset <名>|--all：删去 profile 记住的主模型"),
     "doctor": Command(_doctor, "doctor [--fix] [--json]：分节的诊断与修复"),
     "quota": Command(_quota, "quota [--refresh] [--json]：订阅额度与余额"),
     "probe": Command(_probe, "probe <模型引用>…：探测模型的能力"),

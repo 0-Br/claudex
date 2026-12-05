@@ -4,6 +4,7 @@
 网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
 """
 
+import fcntl
 import json
 import os
 import stat
@@ -11,18 +12,19 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from claudex import cli, config, doctor, launch, paths, view
+from claudex import cli, config, doctor, launch, paths, profiles, view
 from claudex import lineup as lineup_module
 from claudex.config import Config, Tier
 from claudex.effort import EffortLevel
 from claudex.lineup import Lineup, Model, Price
-from claudex.output import ConfigError, LaunchError, UsageError
+from claudex.output import LaunchError, UsageError
 from conftest import (
     CLIENT_KEY,
     MANAGEMENT_KEY,
@@ -62,38 +64,29 @@ type = "openai"
 base_url = "https://example.invalid/v1"
 models = ["model-h", "model-big"]
 
-[models."sub/model-a"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."or/vendor/model-c"]
-tier = "sonnet"
-
-[models."plan/model-e"]
-tier = "haiku"
-
-[models."oa/model-big"]
-tier = "opus"
-
 [profiles.main]
-sources = ["sub"]
-models = ["or/vendor/model-c", "plan/model-e", "oa/model-h"]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "or/vendor/model-c"
+haiku = "plan/model-e"
+menu = ["sub", "oa/model-h"]
 
-# 只有 haiku 级定得出：fable、opus、sonnet 都没有标了级别的成员
 [profiles.lean]
-models = ["oa/model-h"]
+main = "plan/model-e"
+fable = "plan/model-e"
+opus = "plan/model-e"
+sonnet = "plan/model-e"
 haiku = "plan/model-e"
 
-# 写明的默认都是借用；成员里有不当默认的 fable 级、opus 级、无级别与不在清单里的模型
+# 一个模型占几个位置
 [profiles.wide]
-sources = ["oa"]
-models = ["sub/model-a", "or/vendor/model-c", "plan/model-gone"]
+main = "or/vendor/model-c"
 fable = "or/vendor/model-c"
 opus = "plan/model-e"
 sonnet = "or/vendor/model-c"
 haiku = "plan/model-e"
+menu = ["oa", "sub/model-a", "sub/model-gone"]
 """
 
 MAIN_TIERS = {
@@ -114,6 +107,7 @@ def _model(
     efforts: tuple[EffortLevel, ...] | None = None,
     price: Price | None = None,
     behaves_as: str | None = None,
+    intelligence: int | None = None,
 ) -> Model:
     source, upstream = config.parse_ref(ref)
     return Model(
@@ -128,6 +122,7 @@ def _model(
         price=price,
         input=None,
         behaves_as=behaves_as,
+        intelligence=intelligence,
     )
 
 
@@ -150,6 +145,7 @@ LINEUP = Lineup(
             context=200000,
             efforts=("low", "high"),
             price=Price(0.000001, 0.000004, 0.0000001, None),
+            intelligence=61,
         ),
         _model("plan/model-e", "anthropic", "plan/model-e", "Model E", efforts=()),
         _model(
@@ -214,19 +210,27 @@ def _env(settings: dict[str, object]) -> dict[str, str]:
 def test_selection_defaults(cfg: Config) -> None:
     selection = _selection(cfg)
     assert selection.profile == "main"
-    assert selection.main == "fable"
+    assert selection.main == "sub/model-a"
+    assert selection.main_from == "main"
     assert selection.tiers == MAIN_TIERS
 
 
 def test_selection_model_tier_and_ref(cfg: Config) -> None:
-    assert _selection(cfg, model="opus").main == "opus"
+    by_tier = _selection(cfg, model="opus")
+    assert (by_tier.main, by_tier.main_from) == ("sub/model-b", "--model")
     chosen = _selection(cfg, model="oa/model-h")
-    assert chosen.main == "oa/model-h"
+    assert (chosen.main, chosen.main_from) == ("oa/model-h", "--model")
     assert chosen.tiers == MAIN_TIERS
 
 
+def test_selection_model_tier_takes_this_launch_slot(cfg: Config) -> None:
+    """--model <级别名> 取这一次那个位置上的模型，包括被启动选项替换之后的。"""
+    chosen = _selection(cfg, model="opus", overrides={"opus": "oa/model-big"})
+    assert chosen.main == "oa/model-big"
+
+
 def test_selection_model_tier_takes_profile_default(cfg: Config) -> None:
-    """--model <级别名> 取所选 profile 那个级别的默认。"""
+    """--model <级别名> 取所选 profile 那个级别的模型。"""
     for profile, expected in (("main", "model-b"), ("wide", "plan/model-e")):
         selection = _selection(cfg, profile=profile, model="opus")
         record = launch.build_record(
@@ -241,6 +245,7 @@ def test_selection_overrides_and_all(cfg: Config) -> None:
     assert chosen.tiers["fable"] == "sub/model-a"
     everything = _selection(cfg, all_ref="oa/model-h")
     assert everything.main == "oa/model-h"
+    assert everything.main_from == "--all"
     assert everything.profile == "main"
     assert set(everything.tiers.values()) == {"oa/model-h"}
 
@@ -256,19 +261,8 @@ def test_selection_profile_option(cfg: Config) -> None:
     }
 
 
-def test_selection_unresolved_profile_aborts(cfg: Config) -> None:
-    with pytest.raises(ConfigError) as caught:
-        _selection(cfg, profile="lean")
-    assert "lean" in caught.value.message
-    assert "fable" in caught.value.message
-
-
-def test_selection_other_profile_unresolved_ok(cfg: Config) -> None:
-    """lean 定不出默认，不影响选中 main 的启动。"""
-    assert _selection(cfg, profile="main").tiers == MAIN_TIERS
-
-
 def test_selection_overridden_tiers_need_no_default(cfg: Config) -> None:
+    """被启动选项替换的级别取选项的值，其余级别取 profile 的键。"""
     chosen = _selection(
         cfg,
         profile="lean",
@@ -285,11 +279,11 @@ def test_selection_overridden_tiers_need_no_default(cfg: Config) -> None:
         "sonnet": "sub/model-a",
         "haiku": "plan/model-e",
     }
-    assert chosen.main == "haiku"
+    assert chosen.main == "plan/model-e"
 
 
 def test_selection_all_with_profile(cfg: Config) -> None:
-    """--all 不确定任何默认，可以与 --profile 同用。"""
+    """--all 替换四个级别与主模型，可以与 --profile 同用。"""
     chosen = _selection(cfg, profile="lean", all_ref="oa/model-big")
     assert chosen.profile == "lean"
     assert set(chosen.tiers.values()) == {"oa/model-big"}
@@ -297,7 +291,7 @@ def test_selection_all_with_profile(cfg: Config) -> None:
 
 
 def test_selection_untiered_option_model(cfg: Config) -> None:
-    """启动选项给出的模型不要求有级别，也不要求是成员。"""
+    """启动选项给出的模型不要求出现在 profile 的任何位置或 menu 里。"""
     chosen = _selection(cfg, overrides={"fable": "oa/model-h"}, model="oa/model-big")
     assert chosen.tiers["fable"] == "oa/model-h"
     assert chosen.main == "oa/model-big"
@@ -347,19 +341,21 @@ def test_settings_tier_variables(cfg: Config) -> None:
     assert "openrouter" in description
 
 
-def test_settings_main_is_tier_alias(cfg: Config) -> None:
-    settings = _settings(cfg, model="opus")
-    assert settings["model"] == "opus"
-    assert _env(settings)["ANTHROPIC_DEFAULT_MODEL"] == "opus"
-
-
-def test_settings_main_is_gateway_id(cfg: Config) -> None:
-    settings = _settings(cfg, model="oa/model-h")
-    assert settings["model"] == "oa/model-h"
-    assert _env(settings)["ANTHROPIC_DEFAULT_MODEL"] == "oa/model-h"
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [(None, "model-a"), ("opus", "model-b"), ("oa/model-h", "oa/model-h")],
+)
+def test_settings_main_is_gateway_id(
+    cfg: Config, model: str | None, expected: str
+) -> None:
+    """主模型一律以具体的网关 id 写进启动设置，--model 写级别名时同样如此。"""
+    settings = _settings(cfg, model=model)
+    assert settings["model"] == expected
+    assert _env(settings)["ANTHROPIC_DEFAULT_MODEL"] == expected
 
 
 def test_settings_model_picker(cfg: Config) -> None:
+    """主模型、四个级别、menu 的各项；oa/model-big 不在 menu 里，不列出。"""
     picker = _settings(cfg, model="opus")["modelPicker"]
     assert isinstance(picker, dict)
     assert picker["replaceBuiltInOptions"] is True
@@ -370,7 +366,6 @@ def test_settings_model_picker(cfg: Config) -> None:
         "or/vendor-model-c",
         "plan/model-e",
         "oa/model-h",
-        "oa/model-big",
     ]
     assert rows[0]["label"] == "Model B"
     assert "opus" in rows[0]["description"]
@@ -383,29 +378,29 @@ def test_settings_model_picker(cfg: Config) -> None:
     assert behaves["model-a"] is None
 
 
-def test_settings_model_picker_groups_members(cfg: Config) -> None:
-    """主模型、四个级别的默认、按级别分组的其余成员、其余模型；不在清单里的成员不列出。"""
+def test_settings_model_picker_slots_first(cfg: Config) -> None:
+    """主模型、四个位置，再按 menu 书写的次序，来源按清单的次序展开；
+
+    一个模型只列一次、写出全部角色；menu 里不在清单的模型不列出。
+    """
     picker = _settings(cfg, profile="wide")["modelPicker"]
     assert isinstance(picker, dict)
     rows = picker["options"]
     assert [row["model"] for row in rows] == [
         "or/vendor-model-c",
         "plan/model-e",
-        "model-a",
-        "oa/model-big",
         "oa/model-h",
-        "model-b",
+        "oa/model-big",
+        "model-a",
     ]
     descriptions = {row["model"]: row["description"] for row in rows}
     first = descriptions["or/vendor-model-c"]
-    assert "级别 sonnet" in first
-    assert "fable 级的默认" in first
-    assert "sonnet 级的默认" in first
+    assert "fable 级" in first
+    assert "sonnet 级" in first
     assert "主模型" in first
-    assert "opus 级的默认" in descriptions["plan/model-e"]
-    assert "级别 fable" in descriptions["model-a"]
-    assert "默认" not in descriptions["model-a"]
-    assert "级别 无" in descriptions["oa/model-h"]
+    assert "opus 级" in descriptions["plan/model-e"]
+    assert "haiku 级" in descriptions["plan/model-e"]
+    assert "级" not in descriptions["model-a"]
     assert "档" not in "".join(descriptions.values())
 
 
@@ -417,16 +412,452 @@ def _descriptions(cfg: Config, selection: launch.Selection) -> dict[str, str]:
 
 
 def test_settings_model_picker_marks_replacements(cfg: Config) -> None:
-    """启动选项替换进来的模型写成这一次的替换，不写成 profile 的默认。"""
+    """启动选项替换进来的模型写成这一次的替换，profile 的位置不加“这一次的”。"""
     descriptions = _descriptions(cfg, _selection(cfg, overrides={"opus": "oa/model-h"}))
     assert "这一次的 opus 级" in descriptions["oa/model-h"]
-    assert "opus 级的默认" not in descriptions["oa/model-h"]
-    assert "fable 级的默认" in descriptions["model-a"]
+    assert "fable 级" in descriptions["model-a"]
+    assert "这一次的" not in descriptions["model-a"]
+    assert "级" not in descriptions["model-b"]
     everything = _descriptions(cfg, _selection(cfg, all_ref="oa/model-big"))
     big = everything["oa/model-big"]
     assert "这一次的 fable 级" in big
     assert "这一次的 haiku 级" in big
-    assert "默认" not in big
+    assert "主模型" in big
+
+
+def test_settings_model_picker_shows_score(cfg: Config) -> None:
+    """有智能指数的模型在说明里写“AA <指数>”，没有的不写。"""
+    descriptions = _descriptions(cfg, _selection(cfg))
+    assert "AA 61" in descriptions["or/vendor-model-c"]
+    assert "AA" not in descriptions["model-a"]
+
+
+def test_settings_model_picker_option_models_listed(cfg: Config) -> None:
+    """启动选项给出的模型不受 menu 限制，照样列在前面。"""
+    chosen = _selection(cfg, overrides={"sonnet": "oa/model-big"})
+    rows = list(_descriptions(cfg, chosen))
+    assert rows[:4] == ["model-a", "model-b", "oa/model-big", "plan/model-e"]
+
+
+# --------------------------------------------------------------------------
+# 记住的主模型（设计 1.5）
+
+
+def _cache_definitions(channels: Mapping[str, list[str]]) -> None:
+    """写一份网关模型定义的缓存，形状同 lineup 写下的那一份。"""
+    stored = {
+        "channels": {
+            channel: {
+                "fetched_at": time.time(),
+                "models": [
+                    {
+                        "id": model_id,
+                        "name": None,
+                        "context": None,
+                        "efforts": None,
+                        "text": True,
+                    }
+                    for model_id in ids
+                ],
+            }
+            for channel, ids in channels.items()
+        }
+    }
+    path = paths.ensure_private_dir(paths.cache_dir()) / "model-definitions.json"
+    assert path == paths.definitions_cache_file()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+
+def _save_in_view(model: str) -> None:
+    """扮演会话里 /model 回车保存：先同步出视图目录，再写 model。"""
+    if not (view.view_dir() / "settings.json").exists():
+        view.sync()
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["model"] = model
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _view_model() -> object:
+    path = view.view_dir() / "settings.json"
+    return json.loads(path.read_text(encoding="utf-8")).get("model")
+
+
+@pytest.mark.parametrize(
+    ("saved", "recorded", "noted"),
+    [
+        ("model-b", {"main": "sub/model-b"}, None),  # 只有 main 含有 sub/model-b
+        ("opus", {}, "级别名"),  # 直接输入 /model opus 保存的是级别名
+        ("or/vendor-model-c", {}, "main、wide"),  # 两个 profile 都含有
+        ("oa/model-zz", {}, "不对应"),  # 通用来源的 id 形状而 oa 没有列出
+        # 不在订阅通道的定义缓存里：说出真实的原因（C4R-4）
+        ("model-q", {}, "网关模型定义的缓存里没有它"),
+        (None, {}, None),  # 菜单里选 Default：键被删去，什么都不做
+    ],
+)
+def test_absorb_saved_model(
+    cfg: Config,
+    capsys: pytest.CaptureFixture[str],
+    saved: str | None,
+    recorded: dict[str, str],
+    noted: str | None,
+) -> None:
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    launch.absorb_saved_model(cfg, saved)
+    assert {name: r.model for name, r in profiles.read().items()} == recorded
+    for name in recorded:
+        assert profiles.read()[name].main == cfg.profiles[name].main
+    err = capsys.readouterr().err
+    if noted is None:
+        assert err == ""
+    else:
+        assert noted in err
+        assert "没有记下" in err
+
+
+def test_absorb_from_view_records_under_view_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读出、归属与写记录都在同一次视图目录的锁之内，并发的启动不互相覆盖记录。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    _save_in_view("model-b")
+    lock = paths.views_root() / f"{view.view_dir().name}.lock"
+    held: list[bool] = []
+    original = profiles.remember
+
+    def remember(name: str, ref: str, main: str) -> None:
+        with lock.open("a") as other:
+            try:
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+                held.append(False)
+        original(name, ref, main)
+
+    monkeypatch.setattr(profiles, "remember", remember)
+    launch.absorb_from_view(cfg)
+    assert held == [True]
+    assert profiles.read()["main"].model == "sub/model-b"
+
+
+def test_absorb_keeps_record_on_default(cfg: Config) -> None:
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    launch.absorb_saved_model(cfg, None)
+    assert profiles.read()["main"].model == "sub/model-b"
+
+
+TWO_SUBSCRIPTIONS = """
+default_profile = "cx-p"
+
+[sources.cx]
+type = "codex"
+
+[sources.ag]
+type = "antigravity"
+
+[profiles.cx-p]
+main = "cx/model-a"
+fable = "cx/model-a"
+opus = "cx/model-a"
+sonnet = "cx/model-a"
+haiku = "cx/model-a"
+menu = ["cx"]
+
+[profiles.ag-p]
+main = "ag/model-g"
+fable = "ag/model-g"
+opus = "ag/model-g"
+sonnet = "ag/model-g"
+haiku = "ag/model-g"
+menu = ["ag"]
+"""
+
+
+def test_absorb_two_subscriptions(
+    write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """两个订阅来源、各自 profile 的 menu 列自己的来源：各自的保存记到对的 profile；
+    不在任何通道定义里的 id 不记。"""
+    two = config.load_config(write_config(TWO_SUBSCRIPTIONS))
+    _cache_definitions({"codex": ["model-a", "model-b"], "antigravity": ["model-g"]})
+    launch.absorb_saved_model(two, "model-b")
+    launch.absorb_saved_model(two, "model-g")
+    assert {name: r.model for name, r in profiles.read().items()} == {
+        "cx-p": "cx/model-b",
+        "ag-p": "ag/model-g",
+    }
+    capsys.readouterr()
+    launch.absorb_saved_model(two, "opusplan")
+    assert "网关模型定义的缓存里没有它" in capsys.readouterr().err
+    assert set(profiles.read()) == {"cx-p", "ag-p"}
+
+
+def test_absorb_one_profile_two_sources_same_id(
+    write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-4：同一个 profile 的 menu 列了两个订阅来源，两边都提供这个 id：不记，
+    提示说清是哪个 profile 的几个来源。"""
+    text = TWO_SUBSCRIPTIONS.replace('menu = ["cx"]', 'menu = ["cx", "ag"]').replace(
+        'menu = ["ag"]\n', ""
+    )
+    two = config.load_config(write_config(text))
+    _cache_definitions({"codex": ["model-x"], "antigravity": ["model-x"]})
+    launch.absorb_saved_model(two, "model-x")
+    assert profiles.read() == {}
+    assert "cx-p 的几个来源都提供它，不知道是哪一个" in capsys.readouterr().err
+
+
+def test_use_remembered_subscription_not_in_cache(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-4：记住的订阅模型只经 menu 的来源带来，而定义缓存里没有它：
+
+    提示说出真实的原因。
+    """
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    profiles.remember("main", "sub/model-q", "sub/model-a")
+    assert _use(cfg).remembered is None
+    err = capsys.readouterr().err
+    assert "sub/model-q" in err
+    assert "网关模型定义的缓存里没有它" in err
+
+
+def _use(
+    cfg: Config,
+    *,
+    profile: str | None = None,
+    model: str | None = None,
+    all_ref: str | None = None,
+) -> launch.Selection:
+    selection = _selection(cfg, profile=profile, model=model, all_ref=all_ref)
+    return launch.use_remembered(cfg, selection)
+
+
+def test_use_remembered_candidate(cfg: Config) -> None:
+    """记住的主模型只是候选：main 仍是 profile 的 main，等清单核对之后才换上。"""
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    chosen = _use(cfg)
+    assert (chosen.main, chosen.remembered) == ("sub/model-a", "sub/model-b")
+    assert _use(cfg, model="haiku").remembered is None
+    assert _use(cfg, all_ref="oa/model-big").remembered is None
+    assert _use(cfg, profile="lean").remembered is None
+
+
+def _lock_is_held() -> bool:
+    root = paths.ensure_private_dir(paths.views_root())
+    lock = root / f"{view.view_dir().name}.lock"
+    with lock.open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+def test_use_remembered_main_changed_forgets_under_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4R-2：main 改了而删去记录时，视图目录的锁被持有。"""
+    profiles.remember("main", "sub/model-b", "sub/model-old")
+    held: list[bool] = []
+    original = profiles.forget
+
+    def forget(name: str | None) -> None:
+        held.append(_lock_is_held())
+        original(name)
+
+    monkeypatch.setattr(profiles, "forget", forget)
+    assert _use(cfg).remembered is None
+    assert held == [True]
+    assert "main" not in profiles.read()
+
+
+def test_use_remembered_rereads_under_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4R-3：锁外读到的记录与 main 不一致，锁内再读时另一个启动已记下有效的记录：
+    不删它，并照它继续。"""
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    original = profiles.read
+    calls: list[int] = []
+
+    def read() -> dict[str, profiles.Remembered]:
+        calls.append(1)
+        if len(calls) == 1:
+            return {"main": profiles.Remembered("sub/model-b", "sub/model-old")}
+        return original()
+
+    monkeypatch.setattr(profiles, "read", read)
+    chosen = _use(cfg)
+    assert len(calls) >= 2
+    assert original()["main"] == profiles.Remembered("sub/model-b", "sub/model-a")
+    assert chosen.remembered == "sub/model-b"
+
+
+def test_reset_keeps_pending_save_held_by_several(cfg: Config) -> None:
+    """C4R-2：保存的模型同时属于被重置的与别的 profile（不归属）：reset 不去掉它。"""
+    _save_in_view("or/vendor-model-c")
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert _view_model() == "or/vendor-model-c"
+
+
+def test_use_remembered_bad_key_file(
+    cfg: Config,
+    write_keys: WriteKeys,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """记住的模型所在来源的 key 文件权限不对（KeyFileError）：回到 main，记录保留。"""
+    write_keys("oa")
+    (roots.config / "keys" / "oa.key").chmod(0o644)
+    profiles.remember("main", "oa/model-h", "sub/model-a")
+    assert _use(cfg).remembered is None
+    assert profiles.read()["main"].model == "oa/model-h"
+    assert "key" in capsys.readouterr().err
+
+
+def test_use_remembered_unreadable_records(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """记录文件读不出：不中止，这一次从 main 开始，提示文件的位置与删去的办法。"""
+    path = paths.ensure_private_dir(paths.state_dir()) / "profiles.json"
+    path.write_text("{bad", encoding="utf-8")
+    chosen = _use(cfg)
+    assert (chosen.main, chosen.remembered) == ("sub/model-a", None)
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "删去" in err
+
+
+def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
+    """保存之后、下一次启动之前 reset：待读出的保存一并去掉，下一次启动不记回去。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    _save_in_view("model-b")
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert _view_model() is None
+    launch.absorb_from_view(cfg)
+    assert profiles.read() == {}
+
+
+def test_reset_other_profile_keeps_pending_save(cfg: Config) -> None:
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    _save_in_view("model-b")
+    assert cli.main(["profile", "reset", "lean"]) == 0
+    assert _view_model() == "model-b"
+    launch.absorb_from_view(cfg)
+    assert profiles.read()["main"].model == "sub/model-b"
+
+
+def test_reset_all_drops_any_pending_save(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _save_in_view("model-q")
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    assert cli.main(["profile", "reset", "--all"]) == 0
+    assert _view_model() is None
+    assert profiles.read() == {}
+    # C4R-6：与名字一种同样提示去掉了待读出的保存
+    assert "已去掉会话里还没有读出的保存 model-q" in capsys.readouterr().out
+    del cfg
+
+
+def test_late_absorber_redoes_same_value_after_reset(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-1 情形甲：读出之后 reset 删了记录与保存，会话又以同一个模型保存；
+    同步前的再读仍按归属记下它，只是不重复打印提示。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    _save_in_view("model-b")
+    assert launch.absorb_from_view(cfg) == "model-b"
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert profiles.read() == {}
+    capsys.readouterr()
+    launch.late_absorber(cfg, "model-b")("model-b")
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert capsys.readouterr().err == ""
+
+
+def test_late_absorber_records_once_cache_arrives(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-1 情形乙：启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
+    同一个值这时按归属记下，不重复打印开头那条提示。"""
+    launch.absorb_saved_model(cfg, "model-b")
+    assert profiles.read() == {}
+    assert "没有记下" in capsys.readouterr().err
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    launch.late_absorber(cfg, "model-b")("model-b")
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert capsys.readouterr().err == ""
+
+
+def test_late_absorber_records_only_new_saves(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """同步前在锁内再读一次：与启动开头读到的相同时不重复提示，新的保存按规则记下。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    absorb = launch.late_absorber(cfg, "opus")
+    absorb("opus")
+    assert capsys.readouterr().err == ""
+    absorb("model-b")
+    assert profiles.read()["main"].model == "sub/model-b"
+    absorb(None)
+    assert profiles.read()["main"].model == "sub/model-b"
+
+
+def test_use_remembered_main_changed_forgets(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profiles.remember("main", "sub/model-b", "sub/model-old")
+    assert _use(cfg).remembered is None
+    assert "main" not in profiles.read()
+    assert "sub/model-b" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [("oa/model-big", "五个位置与 menu"), ("oa/model-h", "key")],
+)
+def test_use_remembered_unusable_keeps_record(
+    cfg: Config, capsys: pytest.CaptureFixture[str], ref: str, reason: str
+) -> None:
+    """不在 profile 里、所在来源缺 key：这一次从 main 开始并提示，记录保留。"""
+    profiles.remember("main", ref, "sub/model-a")
+    chosen = _use(cfg)
+    assert (chosen.main, chosen.remembered) == ("sub/model-a", None)
+    assert profiles.read()["main"].model == ref
+    err = capsys.readouterr().err
+    assert ref in err
+    assert reason in err
+
+
+def test_use_remembered_generic_with_key(cfg: Config, write_keys: WriteKeys) -> None:
+    write_keys("oa")
+    profiles.remember("main", "oa/model-h", "sub/model-a")
+    assert _use(cfg).remembered == "oa/model-h"
+
+
+def test_settle_remembered_against_lineup(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    settled = launch.settle_remembered(_use(cfg), LINEUP)
+    assert (settled.main, settled.main_from, settled.remembered) == (
+        "sub/model-b",
+        "remembered",
+        None,
+    )
+    descriptions = _descriptions(cfg, settled)
+    assert "主模型" in descriptions["model-b"]
+    gone = replace(_use(cfg), remembered="sub/model-gone")
+    fallback = launch.settle_remembered(gone, LINEUP)
+    assert (fallback.main, fallback.main_from) == ("sub/model-a", "main")
+    err = capsys.readouterr().err
+    assert "sub/model-gone" in err
+    assert "main" in err
 
 
 def test_settings_model_settings(cfg: Config) -> None:
@@ -513,7 +944,7 @@ def test_settings_extra_is_base(cfg: Config, roots: Roots) -> None:
     (roots.config / "claude.extra.json").write_text(json.dumps(extra), "utf-8")
     settings = _settings(cfg)
     assert settings["cleanupPeriodDays"] == 30
-    assert settings["model"] == "fable"
+    assert settings["model"] == "model-a"
     assert _env(settings)["FROM_EXTRA"] == "1"
     assert _env(settings)["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:18600"
 
@@ -737,24 +1168,22 @@ type = "anthropic"
 base_url = "https://example.invalid/anthropic"
 models = ["model-s"]
 
-[models."sub/model-a"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."oa/model-h"]
-tier = "haiku"
-
-# spare 是成员，不当默认：它的 key 有问题不拦启动
+# spare 只在 menu 里，不占任何位置：它的 key 有问题不拦启动
 [profiles.main]
-sources = ["sub", "oa", "spare"]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-b"
 sonnet = "sub/model-a"
-
-# fable、opus、sonnet 都定不出
-[profiles.side]
-sources = ["spare"]
 haiku = "oa/model-h"
+menu = ["sub", "oa", "spare"]
+
+[profiles.side]
+main = "oa/model-h"
+fable = "oa/model-h"
+opus = "oa/model-h"
+sonnet = "oa/model-h"
+haiku = "oa/model-h"
+menu = ["spare"]
 """
 
 
@@ -824,7 +1253,7 @@ def test_launch_execs_claude(
         assert env[name] == os.environ[name]
     settings = run["settings"]
     assert isinstance(settings, dict)
-    assert settings["model"] == "fable"
+    assert settings["model"] == "model-a"
     assert env.get("CLAUDEX_SESSION_FILE") != "/nonexistent"
     assert settings["env"]["CLAUDEX_SESSION_FILE"].startswith(str(paths.sessions_dir()))
     assert (view.view_dir() / "CLAUDE.md").is_symlink()
@@ -876,7 +1305,7 @@ def test_launch_tier_missing_from_lineup(
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     config_file.write_text(
-        text.replace('[models."sub/model-b"]', '[models."sub/model-bb"]'), "utf-8"
+        text.replace('opus = "sub/model-b"', 'opus = "sub/model-bb"'), "utf-8"
     )
     code, _out, err = _run(run_claudex)
     assert code == 1
@@ -898,8 +1327,7 @@ def test_launch_waits_for_model_after_rewrite(
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     text = text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
-    text = text.replace('[models."oa/model-h"]', '[models."oa/model-new"]')
-    text = text.replace('haiku = "oa/model-h"', 'haiku = "oa/model-new"')
+    text = text.replace('haiku = "oa/model-h"', 'haiku = "oa/model-new"', 1)
     config_file.write_text(text, encoding="utf-8")
     code, _out, err = _run(run_claudex)
     assert code == 0, err
@@ -921,6 +1349,236 @@ def test_launch_model_option_missing_from_lineup(
     del ready
 
 
+def _save_in_session(model: str) -> None:
+    """扮演会话里 /model 回车保存：把 model 写进视图目录的用户设置。"""
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["model"] = model
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _main_of(fake_claude: FakeClaude, index: int) -> object:
+    settings = fake_claude.runs()[index]["settings"]
+    assert isinstance(settings, dict)
+    return settings["model"]
+
+
+def test_launch_saved_main_used_next_time(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """刚保存的选择在紧接着的下一次启动就生效，此后一直生效；读出之后视图里不再有它。"""
+    _warm(run_claudex, fake_claude)
+    assert _main_of(fake_claude, 0) == "model-a"
+    _save_in_session("model-b")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 1) == "model-b"
+    assert profiles.read()["main"] == profiles.Remembered("sub/model-b", "sub/model-a")
+    saved = json.loads((view.view_dir() / "settings.json").read_text(encoding="utf-8"))
+    assert "model" not in saved
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 2) == "model-b"
+    code, _out, err = _run(run_claudex, "--model", "haiku")
+    assert code == 0, err
+    assert _main_of(fake_claude, 3) == "oa/model-h"
+    del ready
+
+
+def test_launch_saved_tier_name_not_remembered(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    _warm(run_claudex, fake_claude)
+    _save_in_session("opus")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert "级别名" in err
+    assert profiles.read() == {}
+    assert _main_of(fake_claude, 1) == "model-a"
+    del ready
+
+
+def test_launch_remembered_missing_from_lineup_falls_back(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+) -> None:
+    """记住的主模型不在清单里：从 main 开始并提示，记录保留，不为它等待网关。
+
+    改一处来源的 models 使网关配置被改写：这时启动会等待这一次用到的模型出现，
+    记住的主模型不在等待之列，所以启动远早于等待的时限结束。
+    """
+    _warm(run_claudex, fake_claude)
+    config_file = roots.config / "claudex.toml"
+    text = config_file.read_text(encoding="utf-8")
+    text = text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
+    config_file.write_text(text, encoding="utf-8")
+    # model-zz 在定义的缓存里（于是 menu 的 sub 含有它），但不在网关的 /v1/models 里
+    _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
+    profiles.remember("main", "sub/model-zz", "sub/model-a")
+    started = time.monotonic()
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert time.monotonic() - started < launch.LINEUP_WAIT
+    assert "sub/model-zz" in err
+    assert _main_of(fake_claude, 1) == "model-a"
+    assert profiles.read()["main"].model == "sub/model-zz"
+    assert "此刻不在清单里" in err
+    del ready
+
+
+def _launch_line(err: str) -> str:
+    return next(line for line in err.splitlines() if "这一次：" in line)
+
+
+def test_launch_prints_one_line(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """每次启动打印一行：profile、主模型及来由、为这个主模型保存过的推理强度。"""
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    line = _launch_line(err)
+    assert "profile main" in line
+    assert "主模型 sub/model-a（main）" in line
+    assert "推理强度 缺省" in line
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["modelSettings"] = {"model-b": {"effortLevel": "low"}}
+    document["model"] = "model-b"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    line = _launch_line(err)
+    assert "主模型 sub/model-b（上次保存）" in line
+    assert "推理强度 low" in line
+    code, _out, err = _run(run_claudex, "--model", "haiku")
+    assert code == 0, err
+    assert "主模型 oa/model-h（启动选项）" in _launch_line(err)
+    assert len(fake_claude.runs()) == 3
+    del ready
+
+
+class _Execd(Exception):  # noqa: N818  用例里代替 exec 的信号，不是错误
+    """替身 `os.execve` 抛出它，使进程内的启动在 exec 处停下。"""
+
+
+def test_launch_sync_records_save_made_after_start_read(
+    ready: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-2：launch 把同步前的再读接到 view.sync 上。启动开头读出之后、同步之前
+    另一场会话保存的模型，在同步时记下（进程内运行启动，exec 换成替身）。"""
+    cfg = config.load_config(paths.config_file())
+    real_sync = view.sync
+
+    def sync(
+        *,
+        lock_timeout: float = view.VIEW_LOCK_TIMEOUT,
+        before_rewrite: Callable[[str | None], None] | None = None,
+    ) -> view.SyncReport:
+        # 另一场会话在这次启动读出之后回车保存了 model-b
+        if not (view.view_dir() / "settings.json").exists():
+            real_sync()
+        path = view.view_dir() / "settings.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["model"] = "model-b"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return real_sync(lock_timeout=lock_timeout, before_rewrite=before_rewrite)
+
+    def execve(*_args: object) -> None:
+        raise _Execd
+
+    monkeypatch.setattr(view, "sync", sync)
+    monkeypatch.setattr(launch.os, "execve", execve)
+    selection = launch.resolve_selection(
+        cfg, profile=None, model=None, overrides={}, all_ref=None
+    )
+    with pytest.raises(_Execd):
+        launch.launch(cfg, selection, fast=False, claude_args=[], saved_at_start=None)
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert _view_model() is None
+    capsys.readouterr()
+    del ready
+
+
+def test_launch_line_shows_effort_after_rewrite(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """C4R-5：保存的档位换算之后不同时写成“保存值→实际值”。
+
+    model-b 的定义只支持 low、medium、high，保存的 max 实际发 high。
+    """
+    _warm(run_claudex, fake_claude)
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["modelSettings"] = {"model-b": {"effortLevel": "max"}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    code, _out, err = _run(run_claudex, "--model", "opus")
+    assert code == 0, err
+    assert "推理强度 max→high" in _launch_line(err)
+    del ready
+
+
+def test_launch_unreadable_records_starts_from_main(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    _warm(run_claudex, fake_claude)
+    path = paths.profiles_file()
+    path.write_text("{bad", encoding="utf-8")
+    _save_in_session("model-b")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert str(path) in err
+    assert _main_of(fake_claude, 1) == "model-a"
+    assert path.read_text(encoding="utf-8") == "{bad"
+    del ready
+
+
+SIDE_SPARE = """
+[profiles.spare-main]
+main = "spare/model-s"
+fable = "sub/model-a"
+opus = "sub/model-a"
+sonnet = "sub/model-a"
+haiku = "sub/model-a"
+menu = ["sub"]
+"""
+
+
+def test_launch_remembered_used_while_main_lacks_key(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+) -> None:
+    """记住的主模型被采用：profile 的 main 所在来源缺 key 也照常启动。"""
+    _warm(run_claudex, fake_claude)
+    config_file = roots.config / "claudex.toml"
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + SIDE_SPARE, encoding="utf-8"
+    )
+    profiles.remember("spare-main", "sub/model-b", "spare/model-s")
+    code, _out, err = _run(run_claudex, "--profile", "spare-main")
+    assert code == 0, err
+    assert _main_of(fake_claude, 1) == "model-b"
+    del ready
+
+
+def test_launch_dropped_candidate_and_main_lacks_key_aborts(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+) -> None:
+    """候选因为不在清单里被丢下、main 所在来源缺 key：中止。"""
+    _warm(run_claudex, fake_claude)
+    config_file = roots.config / "claudex.toml"
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + SIDE_SPARE, encoding="utf-8"
+    )
+    _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
+    profiles.remember("spare-main", "sub/model-zz", "spare/model-s")
+    code, _out, err = _run(run_claudex, "--profile", "spare-main")
+    assert code == 1
+    assert "claudex key set spare" in err
+    assert len(fake_claude.runs()) == 1
+    del ready
+
+
 def test_launch_option_unknown_source(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
 ) -> None:
@@ -930,21 +1588,6 @@ def test_launch_option_unknown_source(
     _assert_not_started(fake_claude)
     assert not paths.gateway_config_file().exists()
     del ready, roots
-
-
-def test_launch_unresolved_profile_aborts_before_requests(
-    ready: object,
-    run_claudex: RunClaudex,
-    fake_claude: FakeClaude,
-    fake_gateway: FakeGateway,
-) -> None:
-    code, _out, err = _run(run_claudex, "--profile", "side")
-    assert code == 1
-    assert "side" in err
-    assert "fable" in err
-    assert fake_gateway.requests() == []
-    _assert_not_started(fake_claude)
-    del ready
 
 
 def test_launch_profile_with_all(
@@ -972,7 +1615,7 @@ def test_launch_unknown_profile(
 def test_launch_option_source_without_key_aborts(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
-    """启动选项给出的模型所在来源缺少 key 时中止（spare 作为成员时不中止）。"""
+    """启动选项给出的模型所在来源缺少 key 时中止（spare 只在 menu 里时不中止）。"""
     code, _out, err = _run(run_claudex, "--sonnet", "spare/model-s")
     assert code == 1
     assert "claudex key set spare" in err
@@ -1097,7 +1740,7 @@ def test_unused_source_with_bad_key_skipped(
     roots: Roots,
     broken: str,
 ) -> None:
-    # 这次启动没有用到的来源（spare 只是 profile 的成员）：不中止启动，从网关配置里
+    # 这次启动没有用到的来源（spare 只在 profile 的 menu 里）：不中止启动，从网关配置里
     # 略去，由诊断以 warn 报告并给出改正的命令
     spare = roots.config / "keys" / "spare.key"
     if broken == "mode":

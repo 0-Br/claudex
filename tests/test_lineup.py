@@ -4,10 +4,12 @@
 OpenRouter 目录由进程内的假服务给出。
 """
 
+import copy
 import json
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -22,6 +24,7 @@ type WriteConfig = Callable[[str], Path]
 
 PROFILE = """
 [profiles.main]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
@@ -142,12 +145,14 @@ def test_subscription_price_from_config(
     write_config: WriteConfig, catalog: FakeServices
 ) -> None:
     del catalog
-    extra = '[models."sub/model-a"]\nprice = "vendor/model-f"\n'
+    extra = '[models."sub/model-a"]\ncatalog = "vendor/model-f"\n'
     cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
     client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
     model = lineup.build_lineup(cfg, client).get("sub/model-a")
     assert model is not None
     assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
+    # 分数与单价取自同一个目录条目
+    assert model.intelligence == 55
 
 
 def test_subscription_missing_metadata(write_config: WriteConfig) -> None:
@@ -299,6 +304,7 @@ def test_openrouter_metadata(write_config: WriteConfig, catalog: FakeServices) -
     assert model.context == 200000
     assert model.efforts == ("low", "medium", "high")
     assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
+    assert model.intelligence == 61
     del catalog
 
 
@@ -310,6 +316,8 @@ def test_openrouter_variant_price_and_missing_cache_prices(
     assert model.gateway_id == "or/vendor-model-d:floor"
     assert model.price == Price(0.000002, 0.00001, None, None)
     assert model.efforts == ("low", "medium", "high", "xhigh", "max")
+    # 条目带 benchmarks 而智能指数是 null：没有分数
+    assert model.intelligence is None
     del catalog
 
 
@@ -414,10 +422,92 @@ def test_catalog_cache_keeps_only_used_fields(
     _or_lineup(write_config)
     stored = json.loads(paths.openrouter_cache_file().read_text(encoding="utf-8"))
     entry = stored["models"]["vendor/model-c"]
-    assert set(entry) == {"name", "context", "efforts", "price"}
+    assert set(entry) == {"name", "context", "efforts", "price", "intelligence"}
+    assert entry["intelligence"] == 61
+    assert stored["models"]["vendor/model-n"]["intelligence"] is None
     assert "description" not in json.dumps(stored)
     assert not [p.name for p in paths.cache_dir().iterdir() if p.name.startswith(".")]
     del catalog
+
+
+def _strip_scores(path: Path) -> None:
+    """把目录的缓存改写成没有分数字段的旧格式，抓取时间保持新鲜。"""
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    for entry in stored["models"].values():
+        del entry["intelligence"]
+    stored["fetched_at"] = time.time()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+
+def test_old_format_catalog_cache_is_stale(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """没有分数字段的旧格式缓存当作过期：即使抓取时间新鲜也在线重取。"""
+    _or_lineup(write_config)
+    _strip_scores(paths.openrouter_cache_file())
+    result = _or_lineup(write_config)
+    assert _catalog_requests(catalog) == 2
+    assert result.origins["or"] == "live"
+    model = result.get("or/vendor/model-c")
+    assert model is not None
+    assert model.intelligence == 61
+
+
+def test_old_format_catalog_cache_used_offline(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """在线取不到时旧格式的缓存仍可使用，只是没有分数。"""
+    _or_lineup(write_config)
+    _strip_scores(paths.openrouter_cache_file())
+    catalog.openrouter.reply("GET", "/api/v1/models", {"error": "down"}, status=500)
+    result = _or_lineup(write_config)
+    assert result.origins["or"] == "cache"
+    model = result.get("or/vendor/model-c")
+    assert model is not None
+    assert model.price is not None
+    assert model.intelligence is None
+
+
+def test_scores_only_from_integer_index(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """缺 artificial_analysis 一组、组不是对象、指数是字符串或浮点：都没有分数。"""
+    payload = copy.deepcopy(OPENROUTER_CATALOG)
+    entries = {
+        cast("dict[str, object]", e)["id"]: cast("dict[str, object]", e)
+        for e in cast("list[object]", payload["data"])
+    }
+    entries["vendor/model-c"]["benchmarks"] = {"artificial_analysis": [61]}
+    entries["vendor/model-n"]["benchmarks"] = {"design_arena": []}
+    entries["vendor/model-m"]["benchmarks"] = {
+        "artificial_analysis": {"intelligence_index": "61"}
+    }
+    entries["vendor/model-z"]["benchmarks"] = {
+        "artificial_analysis": {"intelligence_index": 61.5}
+    }
+    catalog.openrouter.reply("GET", "/api/v1/models", payload)
+    result = _or_lineup(write_config)
+    for ref in ("or/vendor/model-c", "or/vendor/model-n", "or/vendor/model-m"):
+        model = result.get(ref)
+        assert model is not None
+        assert model.intelligence is None, ref
+    model_z = result.get("or/vendor/model-z")
+    assert model_z is not None
+    assert model_z.intelligence is None
+
+
+def test_cached_definition_ids(write_config: WriteConfig) -> None:
+    """定义缓存里各订阅通道的 id；只读缓存，没有缓存时为空。"""
+    assert lineup.cached_definition_ids() == {}
+    assert not paths.definitions_cache_file().exists()
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    lineup.build_lineup(cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS}))
+    before = paths.definitions_cache_file().read_bytes()
+    ids = lineup.cached_definition_ids()
+    assert set(ids) == {"codex"}
+    # C4R-4：与清单同一口径，只收文本模型（不收 model-image 与 model-mixed）
+    assert ids["codex"] == frozenset({"model-a", "model-b", "model-x-1", "model-x-2"})
+    assert paths.definitions_cache_file().read_bytes() == before
 
 
 def test_no_catalog_request_when_not_needed(
@@ -458,6 +548,8 @@ def test_generic_without_external_data(write_config: WriteConfig) -> None:
         None,
         None,
     )
+    # 直连来源不写 catalog 就没有目录条目：没有费用，也没有分数
+    assert model.intelligence is None
     assert result.origins["oa"] == "none"
     assert result.by_gateway_id("plan/model-e") == result.get("plan/model-e")
     assert result.get("oa/nothing") is None
@@ -476,7 +568,7 @@ efforts = []
 
 [models."oa/model-h"]
 efforts = ["high", "low"]
-price = "vendor/model-f"
+catalog = "vendor/model-f"
 input = ["text", "image"]
 behaves_as = "claude-model-alpha"
 

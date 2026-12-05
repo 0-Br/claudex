@@ -29,7 +29,7 @@ type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
 PROFILE = "[profiles.main]\n" + "".join(
-    f'{tier} = "sub/model-a"\n' for tier in ("fable", "opus", "sonnet", "haiku")
+    f'{key} = "sub/model-a"\n' for key in ("main", "fable", "opus", "sonnet", "haiku")
 )
 
 

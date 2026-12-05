@@ -144,8 +144,10 @@ def test_file_locations() -> None:
         paths.gateway_boot_log,
         paths.quota_cache_file,
         paths.quota_lock_file,
+        paths.profiles_file,
     ):
         assert func().parent == state, func.__name__
+    assert paths.profiles_file().name == "profiles.json"
     for func in (paths.definitions_cache_file, paths.openrouter_cache_file):
         assert func().parent == cache, func.__name__
 
@@ -171,6 +173,7 @@ def test_state_names_avoid_old_files() -> None:
         paths.gateway_boot_log,
         paths.quota_cache_file,
         paths.quota_lock_file,
+        paths.profiles_file,
     ):
         assert func().name not in old, func.__name__
 

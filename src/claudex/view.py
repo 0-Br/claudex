@@ -7,7 +7,9 @@ claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用
 
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
-算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。
+算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。会话保存的 `model` 不保留，
+启动时先经 `pending_save` 在同一把锁之下读出并处理；按模型保存的
+`modelSettings` 按条目保留（设计 1.5）。
 """
 
 import copy
@@ -17,7 +19,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,9 +57,12 @@ DROPPED_KEYS: tuple[str, ...] = (
 MODEL_KEYS: tuple[str, ...] = (
     "model",
     "effortLevel",
-    "modelSettings",
     *DROPPED_KEYS[1:],
 )
+# 按条目求差异的顶层键：整块的新增与删去拆成逐个条目，冲突只在同一个条目上判断
+ENTRY_KEYS: tuple[str, ...] = ("modelSettings",)
+# 一个条目的键路径长度：顶层键加条目名
+_ENTRY_DEPTH = 2
 DROPPED_ENV_PREFIX = "ANTHROPIC_"
 _LIST_KINDS = ("add_items", "remove_items")
 
@@ -239,10 +244,21 @@ def diff(base: Document, other: Document) -> tuple[Change, ...]:
 
     两边都是映射时逐键比较：新增的键记为 `set`，删去的记为 `delete`；两边都是列表
     时按元素比较，元素以内容判等、相同的只算一个，记为 `add_items` 与
-    `remove_items`；其余情形取值不同时记为 `replace`。
+    `remove_items`；其余情形取值不同时记为 `replace`。`ENTRY_KEYS` 里的顶层键在
+    两边都是映射或者缺失时按条目比较，缺失当作空的映射，所以整块的新增与删去记为
+    逐个条目的 `set` 与 `delete`。
     """
     out: list[Change] = []
-    _diff_into(base, other, (), out)
+    entry_keys = [
+        key
+        for key in ENTRY_KEYS
+        if isinstance(base.get(key, {}), dict) and isinstance(other.get(key, {}), dict)
+    ]
+    plain_base = {k: v for k, v in base.items() if k not in entry_keys}
+    plain_other = {k: v for k, v in other.items() if k not in entry_keys}
+    _diff_into(plain_base, plain_other, (), out)
+    for key in entry_keys:
+        _diff_into(base.get(key, {}), other.get(key, {}), (key,), out)
     return tuple(out)
 
 
@@ -297,7 +313,17 @@ def reconcile(
 
 
 def _apply_one(document: Document, change: Change) -> bool:
-    """把一处改动套到 `document` 上；上一级不存在或类型不符时返回 False。"""
+    """把一处改动套到 `document` 上；上一级不存在或类型不符时返回 False。
+
+    `ENTRY_KEYS` 里的顶层键缺失时，写入其中一个条目会先建立这个键。
+    """
+    if (
+        len(change.path) == _ENTRY_DEPTH
+        and change.path[0] in ENTRY_KEYS
+        and change.kind in ("set", "replace")
+        and change.path[0] not in document
+    ):
+        document[change.path[0]] = {}
     parent: object = document
     for key in change.path[:-1]:
         if not isinstance(parent, dict) or key not in parent:
@@ -618,8 +644,16 @@ def _locked(view: Path, timeout: float) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def sync(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> SyncReport:
+def sync(
+    *,
+    lock_timeout: float = VIEW_LOCK_TIMEOUT,
+    before_rewrite: Callable[[str | None], None] | None = None,
+) -> SyncReport:
     """同步当前主配置的视图目录。
+
+    `before_rewrite` 在锁之内、重写用户设置之前被调用一次，收到此刻视图用户设置里
+    还没有读出的 `model`（没有时为 None）；启动以它记下读出之后、同步之前另一场
+    会话的保存，使这个保存不因重写而丢失（设计 1.5）。
 
     异常
     ----------
@@ -645,6 +679,8 @@ def sync(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> SyncReport:
         linked, removed, failed = _fix_links(
             view, _desired_links(main, companion), remove_stale=True
         )
+        if before_rewrite is not None:
+            before_rewrite(_saved_model_in(view))
         dropped, reset = _sync_settings(view, base)
     return SyncReport(
         linked=tuple(linked),
@@ -685,6 +721,95 @@ def inspect() -> ViewState:
                 broken.append(entry.name)
     changes, _reset = _claudex_changes(view) if view.is_dir() else ((), False)
     return ViewState(tuple(broken), tuple(stranded), changes)
+
+
+def _saved_model_in(view: Path) -> str | None:
+    document = _read_optional(view / SETTINGS_NAME)
+    if not isinstance(document, dict):
+        return None
+    value = document.get("model")
+    return value if isinstance(value, str) and value else None
+
+
+def saved_effort(gateway_id: str) -> str | None:
+    """视图用户设置里为这个网关模型保存过的推理强度（`modelSettings.<id>.effortLevel`）。
+
+    只读，不取锁；没有保存、视图用户设置不存在或者不能解析时为 None。
+    """
+    document = _read_optional(view_dir() / SETTINGS_NAME)
+    if not isinstance(document, dict):
+        return None
+    block = document.get("modelSettings")
+    if not isinstance(block, dict):
+        return None
+    entry = cast("Document", block).get(gateway_id)
+    if not isinstance(entry, dict):
+        return None
+    level = cast("Document", entry).get("effortLevel")
+    return level if isinstance(level, str) and level else None
+
+
+@dataclass
+class PendingSave:
+    """视图用户设置里会话保存、还没有读出的 `model`（设计 1.5）。
+
+    `model` 为 None 表示没有这样的保存；`view` 是视图目录，视图目录不存在时为 None。
+    只在 `pending_save` 之内、视图目录的锁被持有时使用。
+    """
+
+    model: str | None
+    view: Path | None
+
+    def drop(self) -> None:
+        """从视图用户设置里去掉这个保存，其余的键不动；没有保存时什么都不做。
+
+        只在视图里的值仍等于读出的值时删去：仍在运行的会话不受 claudex 的锁约束，
+        读出之后它又保存的别的模型是一次新保存，留给下一次启动读出。
+        """
+        if self.model is None or self.view is None:
+            return
+        path = self.view / SETTINGS_NAME
+        document = _read_optional(path)
+        if isinstance(document, dict) and document.get("model") == self.model:
+            del document["model"]
+            _write_if_changed(path, document)
+        self.model = None
+
+
+@contextmanager
+def pending_save(
+    *, lock_timeout: float = VIEW_LOCK_TIMEOUT, create_lock: bool = True
+) -> Generator[PendingSave]:
+    """在视图目录的锁之下给出会话保存、还没有读出的 `model`。
+
+    会话里 `/model` 回车保存的选择写在视图用户设置里；随后的 `sync` 按底稿重写
+    用户设置、不带 `model`，所以每一次保存只被读出一次。`profiles.json` 的一切写入
+    都在这把锁之内进行，几个同时运行的 claudex 因此逐个处理，不互相覆盖记录。视图
+    目录或用户设置不存在、不能解析成对象，或者 `model` 不是非空的字符串时，给出的
+    `model` 是 None。
+
+    参数
+    ----------
+    lock_timeout : float
+        等锁的时限，秒。
+    create_lock : bool
+        为假时，视图目录不存在就不取锁，也不建立任何目录与锁文件（启动开头只读出
+        的一方用）；为真时总是取锁（要写记录的一方用）。
+
+    异常
+    ----------
+    LaunchError
+        等锁超时。
+    """
+    view = view_dir()
+    if not view.is_dir() and not create_lock:
+        yield PendingSave(None, None)
+        return
+    with _locked(view, lock_timeout):
+        if not view.is_dir():
+            yield PendingSave(None, None)
+            return
+        yield PendingSave(_saved_model_in(view), view)
 
 
 def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:

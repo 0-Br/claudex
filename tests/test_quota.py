@@ -42,6 +42,7 @@ type = "openrouter"
 models = ["vendor/model-c"]
 
 [profiles.main]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "ag/model-g"

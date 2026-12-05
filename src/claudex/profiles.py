@@ -1,0 +1,226 @@
+"""各 profile 记住的主模型：`profiles.json` 的读写、归属、清除与孤儿记录（设计 1.5）。
+
+记录是状态目录里的一份 JSON，每个 profile 一条：记住的模型引用，以及记下时配置里
+这个 profile 的 `main`。文件的形状是 `{"<profile>": {"model": "<引用>", "main":
+"<引用>"}}`，以临时文件加改名写入，权限 0600。记录的写入都由调用方在视图目录的
+锁之内进行（设计 1.5）。归属只看配置（五个位置与 `menu`）与网关模型定义的缓存，
+不访问网络：订阅来源的网关 id 就是上游 id，只有缓存里确实出现在其通道的 id 才算
+这个来源的；`menu` 里的通用来源按自己的 `models` 带来模型，订阅来源按同一份缓存与
+自己的 `models`、`exclude` 带来模型。
+"""
+
+import json
+import os
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+from claudex import paths
+from claudex.config import (
+    GENERIC_TYPES,
+    Config,
+    Profile,
+    Source,
+    excluded_by,
+    parse_ref,
+)
+from claudex.lineup import gateway_id_for
+from claudex.output import ConfigError, LaunchError
+
+FILE_MODE = 0o600
+# 网关模型定义的缓存里各订阅通道的 id，形状同 `lineup.cached_definition_ids`
+type ChannelIds = Mapping[str, Collection[str]]
+
+
+class RecordsError(LaunchError):
+    """`profiles.json` 读不出：不能解析成 JSON，或者形状不对。"""
+
+
+@dataclass(frozen=True)
+class Remembered:
+    """一个 profile 记住的主模型。
+
+    `model` 是记住的模型引用；`main` 是记下时配置里这个 profile 的 `main`，配置里
+    的 `main` 后来改了，记录就作废。
+    """
+
+    model: str
+    main: str
+
+
+# -----------------------------------------------------------------------------
+# 读写
+
+
+def _bad(path: Path, problem: str) -> RecordsError:
+    return RecordsError(
+        f"{path} {problem}",
+        "删去这个文件；它只记着各 profile 记住的主模型，"
+        "删去之后各 profile 从 main 开始",
+    )
+
+
+def read() -> dict[str, Remembered]:
+    """读出全部记录；文件不存在时为空字典。
+
+    异常
+    ----------
+    RecordsError
+        文件不能解析成 JSON，或者形状不对；消息写明文件的位置，fix 写明删去它的办法。
+    """
+    path = paths.profiles_file()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        loaded: object = json.loads(text)
+    except json.JSONDecodeError:
+        raise _bad(path, "不是合法的 JSON") from None
+    if not isinstance(loaded, dict):
+        raise _bad(path, "的顶层应当是一个对象")
+    result: dict[str, Remembered] = {}
+    for name, entry in cast("dict[str, object]", loaded).items():
+        if not isinstance(entry, dict):
+            raise _bad(path, f"里 {name!r} 的记录应当是一个对象")
+        fields = cast("dict[str, object]", entry)
+        model, main = fields.get("model"), fields.get("main")
+        if not isinstance(model, str) or not isinstance(main, str):
+            raise _bad(path, f"里 {name!r} 的记录缺少 model 或 main")
+        try:
+            parse_ref(model)
+            parse_ref(main)
+        except ConfigError:
+            raise _bad(path, f"里 {name!r} 的记录不是模型引用") from None
+        result[name] = Remembered(model, main)
+    return result
+
+
+def _write(records: dict[str, Remembered]) -> None:
+    path = paths.profiles_file()
+    if not records:
+        path.unlink(missing_ok=True)
+        return
+    paths.ensure_private_dir(path.parent)
+    content = {
+        name: {"model": item.model, "main": item.main} for name, item in records.items()
+    }
+    text = json.dumps(content, indent=2, ensure_ascii=False) + "\n"
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), FILE_MODE)
+            stream.write(text)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def remember(name: str, ref: str, main: str) -> None:
+    """记下 profile `name` 记住的主模型 `ref`，以及此刻配置里它的 `main`。"""
+    records = read()
+    records[name] = Remembered(ref, main)
+    _write(records)
+
+
+def forget(name: str | None) -> None:
+    """删去一个 profile 的记录；`name` 为 None 时删去全部。没有这条记录时什么都不做。"""
+    if name is None:
+        paths.profiles_file().unlink(missing_ok=True)
+        return
+    records = read()
+    if name in records:
+        del records[name]
+        _write(records)
+
+
+def orphans(config: Config) -> list[str]:
+    """记录里有、配置里已经没有的 profile，按记录的次序。"""
+    return [name for name in read() if name not in config.profiles]
+
+
+# -----------------------------------------------------------------------------
+# 归属
+
+
+def _offers(source: Source, upstream: str, channels: ChannelIds) -> bool:
+    """来源是否带来这个上游 id（设计 1.5）。
+
+    先过来源自己的选择（`models` 与 `exclude`）。通用来源与写了 `models` 的订阅
+    来源，列出的 id 就算它提供，与清单按 `models` 原样列出同一口径；不写 `models`
+    的订阅来源另须这个 id 出现在其通道的定义缓存里。
+    """
+    if excluded_by(source, upstream) is not None:
+        return False
+    if source.type in GENERIC_TYPES or source.models is not None:
+        return True
+    return upstream in channels.get(source.type, ())
+
+
+def missing_from_cache(config: Config, ref: str, channels: ChannelIds) -> bool:
+    """引用的来源是不写 `models` 的订阅来源、而定义缓存里没有这个 id。
+
+    这时换不出引用、`menu` 的来源也不带来它，真实的原因是缓存还没有建立或者模型已经
+    下线，提示要说出这一点（设计 1.5）。
+    """
+    source_name, upstream = parse_ref(ref)
+    source = config.sources.get(source_name)
+    if source is None or source.type in GENERIC_TYPES or source.models is not None:
+        return False
+    if excluded_by(source, upstream) is not None:
+        return False
+    return upstream not in channels.get(source.type, ())
+
+
+def contains(config: Config, profile: Profile, ref: str, channels: ChannelIds) -> bool:
+    """模型是否在 profile 的五个位置或 `menu` 里。
+
+    五个位置与 `menu` 点名的引用直接比对；`menu` 里的来源名按 `_offers` 带来模型。
+    """
+    if ref == profile.main or ref in profile.tiers.values() or ref in profile.menu:
+        return True
+    source_name, upstream = parse_ref(ref)
+    if source_name not in profile.menu:
+        return False
+    return _offers(config.sources[source_name], upstream, channels)
+
+
+def holders(config: Config, ref: str, channels: ChannelIds) -> list[str]:
+    """含有这个模型的 profile，按配置的次序。"""
+    if parse_ref(ref)[0] not in config.sources:
+        return []
+    return [
+        name
+        for name, profile in config.profiles.items()
+        if contains(config, profile, ref, channels)
+    ]
+
+
+def attribute(config: Config, ref: str, channels: ChannelIds) -> str | None:
+    """恰好只有一个 profile 含有这个模型时返回它的名字，否则返回 None。"""
+    found = holders(config, ref, channels)
+    return found[0] if len(found) == 1 else None
+
+
+def refs_for(config: Config, gateway_id: str, channels: ChannelIds) -> list[str]:
+    """网关里的一个 id 对应配置里的哪些模型引用，不访问网络（设计 1.5）。
+
+    id 以某个通用来源的名字加 `/` 起头时，只在这个来源列出的模型里找；否则按订阅
+    来源找：id 就是上游 id，只取这个 id 出现在其通道的定义缓存里、并且没有被来源
+    排除的订阅来源。缓存里没有这个 id 时换不出引用，返回空列表。
+    """
+    prefix = gateway_id.partition("/")[0]
+    source = config.sources.get(prefix)
+    if source is not None and source.type in GENERIC_TYPES:
+        return [
+            f"{source.name}/{upstream}"
+            for upstream in source.models or ()
+            if gateway_id_for(source, upstream) == gateway_id
+        ]
+    return [
+        f"{source.name}/{gateway_id}"
+        for source in config.sources.values()
+        if source.type not in GENERIC_TYPES and _offers(source, gateway_id, channels)
+    ]

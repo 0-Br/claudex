@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from claudex import cli, doctor, lineup, paths, view
+from claudex import cli, doctor, lineup, paths, profiles, view
 from claudex.config import load_config
 from claudex.doctor import Finding
 from claudex.gateway import process
@@ -39,15 +39,14 @@ models = ["model-h"]
 [models."oa/model-h"]
 efforts = ["low", "high"]
 context = 90000
-tier = "haiku"
-
-[models."sub/model-a"]
-tier = "fable"
 
 [profiles.main]
-sources = ["sub", "oa"]
+main = "sub/model-a"
+fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
+menu = ["sub", "oa"]
 """
 
 
@@ -214,7 +213,7 @@ def test_generated_files_permission_fixed(
 
 
 def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
-    """oa/model-h 是 haiku 级的默认：它的来源缺 key 会拦下启动，记 fail。"""
+    """oa/model-h 占 haiku 级：它的来源缺 key 会拦下启动，记 fail。"""
     (roots.config / "keys" / "oa.key").unlink()
     findings = _of(_run(ready), "key 与登录")
     assert any(f.level == "fail" and "oa" in f.message for f in findings)
@@ -222,10 +221,9 @@ def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
 
 
 def test_missing_source_key_of_member_only(ready: Path, roots: Roots) -> None:
-    """来源只带来不当默认的成员时缺 key 不拦启动，记 warn。"""
-    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
-    text = text.replace(
-        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
+    """来源只经 menu 用到、不占任何位置时缺 key 不拦启动，记 warn。"""
+    text = ready.read_text(encoding="utf-8").replace(
+        'haiku = "oa/model-h"', 'haiku = "sub/model-a"'
     )
     ready.write_text(text, encoding="utf-8")
     (roots.config / "keys" / "oa.key").unlink()
@@ -241,6 +239,69 @@ def test_missing_subscription_credential(
     findings = _of(_run(ready), "key 与登录")
     assert any(
         f.level == "warn" and "claudex login sub" in (f.fix or "") for f in findings
+    )
+
+
+def test_stray_key_file_reported_not_removed(ready: Path, roots: Roots) -> None:
+    """配置目录里没有对应通用来源的 key 文件：报出，带 --fix 也不删。"""
+    for name in ("gone", "sub"):
+        stray = roots.config / "keys" / f"{name}.key"
+        stray.write_text(f"fake-key-{name}-placeholder\n", encoding="utf-8")
+        stray.chmod(0o600)
+    findings = _of(_run(ready, fix=True), "key 与登录")
+    for name in ("gone", "sub"):
+        assert any(
+            f.level == "warn" and f"{name}.key" in f.message and "没有对应" in f.message
+            for f in findings
+        ), name
+        assert (roots.config / "keys" / f"{name}.key").exists()
+    assert "fake-key-gone-placeholder" not in _text(findings)
+
+
+def test_unowned_credentials_reported(ready: Path, fake_gateway: FakeGateway) -> None:
+    """网关里有配置里没有对应类型订阅来源的凭据：按类型报出，不写账户，不删除。"""
+    account = "someone-placeholder@example.invalid"
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "credentials": [
+                credential("codex", "1", "user@example.invalid"),
+                credential("antigravity", "2", account),
+                credential("antigravity", "3", account),
+            ],
+        }
+    )
+    findings = _of(_run(ready, fix=True), "key 与登录")
+    unowned = [f for f in findings if "antigravity" in f.message]
+    assert [f.level for f in unowned] == ["warn"]
+    assert "2" in unowned[0].message
+    assert not any("codex" in f.message and "没有对应" in f.message for f in findings)
+    assert account not in _text(findings)
+
+
+def test_unowned_credentials_compare_subscription_types_only(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """凭据的类型与某个通用来源的类型同名也不算有主：只比对订阅来源的类型。"""
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "credentials": [
+                credential("codex", "1", "user@example.invalid"),
+                credential("openai", "2", "other@example.invalid"),
+            ],
+        }
+    )
+    findings = _of(_run(ready), "key 与登录")
+    assert any(f.level == "warn" and "openai 类的凭据" in f.message for f in findings)
+
+
+def test_unowned_credentials_not_checked_without_gateway(ready: Path) -> None:
+    process.stop(load_config(ready))
+    findings = _of(_run(ready), "key 与登录")
+    assert any(
+        f.level == "info" and "无主的凭据" in f.message and "没有核对" in f.message
+        for f in findings
     )
 
 
@@ -341,10 +402,6 @@ def test_profile_section(ready: Path) -> None:
     findings = _of(_run(ready), "profile")
     assert "fail" not in {f.level for f in findings}
     assert any("主模型" in f.message for f in findings)
-    # opus、sonnet 写明的默认都是 fable 级的模型：借用记 info
-    borrowed = [f for f in findings if "借用" in f.message]
-    assert {f.level for f in borrowed} == {"info"}
-    assert any("opus" in f.message for f in borrowed)
     assert "档" not in _text(findings)
     ready.write_text(
         ready.read_text(encoding="utf-8").replace(
@@ -359,44 +416,72 @@ def test_profile_section(ready: Path) -> None:
     )
 
 
+def test_profile_section_menu_and_remembered(ready: Path) -> None:
+    """menu 逐项列出，不在清单的模型引用报出；记住的主模型列出。"""
+    text = ready.read_text(encoding="utf-8").replace(
+        'menu = ["sub", "oa"]', 'menu = ["sub", "oa", "sub/model-zz"]'
+    )
+    ready.write_text(text, encoding="utf-8")
+    profiles.remember("main", "oa/model-h", "sub/model-a")
+    findings = _of(_run(ready), "profile")
+    assert any(
+        f.level == "warn" and "menu" in f.message and "sub/model-zz" in f.message
+        for f in findings
+    )
+    assert any("menu：sub、oa、sub/model-zz" in f.message for f in findings)
+    assert any(
+        f.level == "info" and "记住的主模型" in f.message and "oa/model-h" in f.message
+        for f in findings
+    )
+    # 记录里的 main 与配置不同：删去发生在下一次以这个 profile、不带两个选项启动时
+    profiles.remember("main", "oa/model-h", "sub/model-old")
+    stale = [f for f in _of(_run(ready), "profile") if "记住的主模型" in f.message]
+    assert any(
+        "下一次以这个 profile 启动、不带 --model 与 --all 时删去" in f.message
+        for f in stale
+    )
+
+
+def test_profile_section_orphan_records(ready: Path) -> None:
+    profiles.remember("gone", "sub/model-a", "sub/model-a")
+    findings = _of(_run(ready, fix=True), "profile")
+    assert any(
+        f.level == "warn"
+        and "gone" in f.message
+        and "claudex profile reset gone" in (f.fix or "")
+        for f in findings
+    )
+    assert "gone" in profiles.read()
+
+
 def test_profile_section_other_profiles(ready: Path) -> None:
-    """不是默认的 profile 同样逐个核对：定不出与不在清单里记 fail。"""
+    """不是默认的 profile 同样逐个核对：主模型或级别不在清单里记 fail。"""
     text = ready.read_text(encoding="utf-8")
     text = (
         'default_profile = "main"\n'
         + text
         + (
-            '[models."sub/model-zz"]\ntier = "opus"\n'
-            '[profiles.thin]\nmodels = ["oa/model-h"]\n'
-            '[profiles.gone]\nsources = ["sub", "oa"]\nopus = "sub/model-zz"\n'
-            'sonnet = "sub/model-a"\n'
+            '[profiles.thin]\nmain = "sub/model-yy"\nfable = "sub/model-a"\n'
+            'opus = "sub/model-a"\nsonnet = "sub/model-a"\nhaiku = "oa/model-h"\n'
+            '[profiles.gone]\nmain = "sub/model-a"\nfable = "sub/model-a"\n'
+            'opus = "sub/model-zz"\nsonnet = "sub/model-a"\nhaiku = "oa/model-h"\n'
         )
     )
     ready.write_text(text, encoding="utf-8")
     findings = _of(_run(ready), "profile")
     fails = [f for f in findings if f.level == "fail"]
-    assert any("thin" in f.message and "fable" in f.message for f in fails)
+    assert any(
+        "thin" in f.message and "主模型" in f.message and "sub/model-yy" in f.message
+        for f in fails
+    )
     assert any(
         "gone" in f.message
+        and "opus" in f.message
         and "sub/model-zz" in f.message
         and "不在清单里" in f.message
         for f in fails
     )
-    assert not any(f.message.startswith("profile main ") for f in fails)
-
-
-def test_profile_section_untiered_models(ready: Path) -> None:
-    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
-    text = text.replace(
-        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
-    )
-    ready.write_text(text, encoding="utf-8")
-    findings = _of(_run(ready), "profile")
-    untiered = [f for f in findings if "没有级别" in f.message]
-    assert untiered
-    assert {f.level for f in untiered} == {"info"}
-    assert "oa/model-h" in _text(untiered)
-    assert "sub/model-a" not in _text(untiered)
+    assert not any(f.message.startswith("profile main") for f in fails)
 
 
 # --------------------------------------------------------------------------

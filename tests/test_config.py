@@ -15,10 +15,20 @@ type WriteConfig = Callable[[str], Path]
 
 PROFILE_OK = """
 [profiles.daily]
+main = "sub/model-b"
 fable = "or/vendor/model-d:floor"
 opus = "sub/model-b"
 sonnet = "plan/model-e"
 haiku = "or/vendor/model-c"
+"""
+
+PROFILE_SPARE = """
+[profiles.spare]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-a"
+sonnet = "sub/model-a"
+haiku = "sub/model-a"
 """
 
 SOURCES_OK = """
@@ -68,26 +78,27 @@ models = ["model-e", "model-f"]
 context = 256000
 efforts = ["high", "low"]
 name = "Model F"
-price = "vendor/model-f"
+catalog = "vendor/model-f"
 behaves_as = "claude-model-alpha"
 
 [models."oa/model-h"]
 input = ["text", "image"]
 efforts = []
-tier = "haiku"
-
-[models."sub/model-b"]
-tier = "opus"
 
 [profiles.daily]
-main = "opus"
-sources = ["sub"]
-models = ["oa/model-h", "plan/model-f"]
+main = "sub/model-b"
 fable = "or/vendor/model-d:floor"
+opus = "sub/model-b"
 sonnet = "plan/model-e"
+haiku = "oa/model-h"
+menu = ["sub", "plan/model-f", "or/vendor/model-d:floor"]
 
 [profiles.spare]
-models = ["oa/model-h"]
+main = "oa/model-h"
+fable = "oa/model-h"
+opus = "oa/model-h"
+sonnet = "oa/model-h"
+haiku = "oa/model-h"
 
 [statusline]
 renderer = "my-statusline"
@@ -118,8 +129,8 @@ def test_minimal_defaults(write_config: WriteConfig) -> None:
     assert loaded.default_profile == "daily"
     profile = loaded.profiles["daily"]
     assert profile.name == "daily"
-    assert profile.main == "fable"
-    assert (profile.sources, profile.models) == ((), ())
+    assert profile.main == "sub/model-b"
+    assert profile.menu == ()
     assert loaded.renderer is None
     assert loaded.extras == "line"
     assert loaded.models == {}
@@ -147,26 +158,28 @@ def test_full_example(write_config: WriteConfig) -> None:
     assert override.context == 256000
     assert override.efforts == ("low", "high")
     assert override.name == "Model F"
-    assert override.price == "vendor/model-f"
+    assert override.catalog == "vendor/model-f"
     assert override.input is None
     assert override.behaves_as == "claude-model-alpha"
     other = loaded.models["oa/model-h"]
     assert other.efforts == ()
     assert other.input == ("text", "image")
     assert other.context is None
-    assert other.tier == "haiku"
-    assert override.tier is None
-    assert loaded.models["sub/model-b"].tier == "opus"
+    assert other.catalog is None
     assert loaded.default_profile == "daily"
     assert list(loaded.profiles) == ["daily", "spare"]
     daily = loaded.profiles["daily"]
-    assert daily.main == "opus"
-    assert daily.sources == ("sub",)
-    assert daily.models == ("oa/model-h", "plan/model-f")
-    assert daily.defaults == {
+    assert daily.main == "sub/model-b"
+    assert daily.tiers == {
         "fable": "or/vendor/model-d:floor",
+        "opus": "sub/model-b",
         "sonnet": "plan/model-e",
+        "haiku": "oa/model-h",
     }
+    assert daily.menu == ("sub", "plan/model-f", "or/vendor/model-d:floor")
+    spare = loaded.profiles["spare"]
+    assert set(spare.tiers.values()) == {"oa/model-h"}
+    assert spare.menu == ()
     assert loaded.renderer == "my-statusline"
     assert loaded.extras == "slots"
 
@@ -248,7 +261,7 @@ def test_unknown_nested_keys_have_location(
 
 @pytest.mark.parametrize(
     ("old", "new"),
-    [("display", "name"), ("openrouter", "price"), ("input_modalities", "input")],
+    [("display", "name"), ("openrouter", "catalog"), ("input_modalities", "input")],
 )
 def test_old_model_keys_hint(write_config: WriteConfig, old: str, new: str) -> None:
     text = SOURCES_OK + f'[models."or/vendor/model-c"]\n{old} = "x"\n' + PROFILE_OK
@@ -435,7 +448,7 @@ def test_models_ref_bad_form(write_config: WriteConfig) -> None:
         ("efforts = ['low', 'low']", "efforts"),
         ("efforts = 'low'", "efforts"),
         ("name = ''", "name"),
-        ("price = 3", "price"),
+        ("catalog = 3", "catalog"),
         ("behaves_as = ''", "behaves_as"),
         ("input = ['text', 'text']", "input"),
     ],
@@ -463,13 +476,6 @@ def test_input_on_openrouter_ok(write_config: WriteConfig) -> None:
 # 级别与 profile
 
 
-def test_model_tier_value(write_config: WriteConfig) -> None:
-    text = SOURCES_OK + '[models."sub/model-b"]\ntier = "mythos"\n' + PROFILE_OK
-    error = _error(write_config, text)
-    assert 'models."sub/model-b".tier' in error.message
-    assert "fable" in (error.fix or "")
-
-
 def test_profiles_required(write_config: WriteConfig) -> None:
     error = _error(write_config, SOURCES_OK)
     assert "[profiles." in _full_message(error)
@@ -481,13 +487,15 @@ def test_empty_profiles_table(write_config: WriteConfig) -> None:
 
 
 def test_tiers_table_points_to_profiles(write_config: WriteConfig) -> None:
+    """0.3 之前的顶层 tiers 直接指向 0.4 的写法，不再提模型条目里的 tier。"""
     text = SOURCES_OK + PROFILE_OK.replace("[profiles.daily]", "[tiers]")
     error = _error(write_config, text)
     message = _full_message(error)
     assert "tiers" in error.message
     assert "[profiles.<名>]" in message
     assert "main" in message
-    assert "tier" in message
+    assert "模型引用" in message
+    assert "tier =" not in message
 
 
 def test_single_profile_is_default(write_config: WriteConfig) -> None:
@@ -496,19 +504,14 @@ def test_single_profile_is_default(write_config: WriteConfig) -> None:
 
 
 def test_default_profile_required_with_two(write_config: WriteConfig) -> None:
-    text = SOURCES_OK + PROFILE_OK + "[profiles.spare]\nsources = ['sub']\n"
+    text = SOURCES_OK + PROFILE_OK + PROFILE_SPARE
     error = _error(write_config, text)
     assert "default_profile" in _full_message(error)
     assert "daily" in _full_message(error)
 
 
 def test_default_profile_chosen(write_config: WriteConfig) -> None:
-    text = (
-        'default_profile = "spare"\n'
-        + SOURCES_OK
-        + PROFILE_OK
-        + "[profiles.spare]\nsources = ['sub']\n"
-    )
+    text = 'default_profile = "spare"\n' + SOURCES_OK + PROFILE_OK + PROFILE_SPARE
     assert config.load_config(write_config(text)).default_profile == "spare"
 
 
@@ -526,177 +529,191 @@ def test_profile_name_pattern(write_config: WriteConfig) -> None:
     assert "Daily_1" in error.message
 
 
-def test_profile_must_have_members(write_config: WriteConfig) -> None:
-    text = SOURCES_OK + PROFILE_OK + "[profiles.empty]\nmain = 'opus'\n"
-    error = _error(write_config, 'default_profile = "daily"\n' + text)
-    assert "profiles.empty" in error.message
+SLOT_KEYS = ("main", "fable", "opus", "sonnet", "haiku")
+PROFILE_X = """
+[profiles.x]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-a"
+sonnet = "sub/model-a"
+haiku = "sub/model-a"
+"""
+
+
+def _profile_x_error(write_config: WriteConfig, profile: str) -> ConfigError:
+    """在合法的 daily 之外加一个 profile x，断言加载失败。"""
+    text = 'default_profile = "daily"\n' + SOURCES_OK + PROFILE_OK + profile
+    return _error(write_config, text)
+
+
+def test_profile_keys() -> None:
+    assert (*SLOT_KEYS, "menu") == config.PROFILE_KEYS
+
+
+@pytest.mark.parametrize("key", SLOT_KEYS)
+def test_profile_slot_required(write_config: WriteConfig, key: str) -> None:
+    profile = PROFILE_X.replace(f'{key} = "sub/model-a"\n', "")
+    error = _profile_x_error(write_config, profile)
+    assert f"profiles.x.{key}" in error.message
+    assert "缺少" in error.message
+    assert "main、fable、opus、sonnet、haiku" in (error.fix or "")
+
+
+def test_profile_missing_main_points_to_upgrade(write_config: WriteConfig) -> None:
+    """0.3 可以省略 main；0.4 起必填，报错写明并指向升级一节。"""
+    profile = PROFILE_X.replace('main = "sub/model-a"\n', "")
+    error = _profile_x_error(write_config, profile)
+    fix = error.fix or ""
+    assert "0.4 起 main 必填" in fix
+    assert "模型引用" in fix
+    assert config.UPGRADE_HINT in fix
+
+
+def test_one_model_in_several_slots(write_config: WriteConfig) -> None:
+    text = 'default_profile = "daily"\n' + SOURCES_OK + PROFILE_OK + PROFILE_X
+    profile = config.load_config(write_config(text)).profiles["x"]
+    assert profile.main == "sub/model-a"
+    assert set(profile.tiers.values()) == {"sub/model-a"}
 
 
 @pytest.mark.parametrize(
     ("line", "location"),
     [
-        ("sources = ['nope']", "profiles.x.sources[0]"),
-        ("sources = 'sub'", "profiles.x.sources"),
-        ("sources = []", "profiles.x.sources"),
-        ("models = ['nope/model-a']", "profiles.x.models[0]"),
-        ("models = ['model-a']", "profiles.x.models[0]"),
-        ("models = ['sub/a', 'sub/a']", "profiles.x.models[1]"),
         ("opus = 'nope/model-b'", "profiles.x.opus"),
         ("opus = 'model-b'", "profiles.x.opus"),
         ("opus = 3", "profiles.x.opus"),
-        ("sources = ['sub']\nmain = 'mythos'", "profiles.x.main"),
+        ("main = 'nope/model-b'", "profiles.x.main"),
+        ("main = ''", "profiles.x.main"),
+        ("menu = ['nope']", "profiles.x.menu[0]"),
+        ("menu = ['nope/model-a']", "profiles.x.menu[0]"),
+        ("menu = ['sub', 'sub']", "profiles.x.menu[1]"),
+        ("menu = 'sub'", "profiles.x.menu"),
+        ("menu = []", "profiles.x.menu"),
+        ("menu = ['Bad/model']", "profiles.x.menu[0]"),
     ],
 )
 def test_profile_values(write_config: WriteConfig, line: str, location: str) -> None:
-    text = (
-        'default_profile = "daily"\n'
-        + SOURCES_OK
-        + PROFILE_OK
-        + f"[profiles.x]\n{line}\n"
-    )
-    error = _error(write_config, text)
+    key = line.split(" = ", 1)[0]
+    profile = PROFILE_X
+    if key != "menu":
+        profile = profile.replace(f'{key} = "sub/model-a"\n', "")
+    error = _profile_x_error(write_config, profile + line + "\n")
     assert location in error.message
 
 
-def test_other_profile_problems_load(write_config: WriteConfig) -> None:
-    """写明的默认没有级别不是结构错误，留给 1.2 的判定。"""
-    loaded = config.load_config(write_config(SOURCES_OK + PROFILE_OK))
-    assert loaded.profiles["daily"].defaults["opus"] == "sub/model-b"
-    assert loaded.models == {}
+def test_menu_sources_and_refs(write_config: WriteConfig) -> None:
+    profile = PROFILE_X + 'menu = ["or", "plan/model-f", "sub/model-a"]\n'
+    text = 'default_profile = "daily"\n' + SOURCES_OK + PROFILE_OK + profile
+    loaded = config.load_config(write_config(text))
+    assert loaded.profiles["x"].menu == ("or", "plan/model-f", "sub/model-a")
 
 
-# --------------------------------------------------------------------------
-# 各级别的默认（设计 1.2）
-
-DEFAULTS_SOURCES = """
+EXCLUDING_SOURCES = """
 [sources.sub]
 type = "codex"
 exclude = ["model-x-*"]
 
+[sources.ag]
+type = "antigravity"
+models = ["model-g"]
+
 [sources.or]
 type = "openrouter"
-models = ["vendor/model-c", "vendor/model-d"]
-
-[models."sub/model-a"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."sub/model-x-1"]
-tier = "sonnet"
-
-[models."or/vendor/model-c"]
-tier = "haiku"
-
-[models."or/vendor/model-d"]
-tier = "sonnet"
+models = ["vendor/model-c"]
 """
 
 
-def _defaults(
-    write_config: WriteConfig,
-    profile: str,
-    *,
-    skip: tuple[config.Tier, ...] = (),
-) -> config.ProfileDefaults:
-    text = DEFAULTS_SOURCES + "[profiles.p]\n" + profile
-    loaded = config.load_config(write_config(text))
-    return config.profile_defaults(loaded, "p", skip=skip)
+@pytest.mark.parametrize(
+    ("ref", "reason"),
+    [
+        ("or/vendor/model-z", "models"),
+        ("ag/model-z", "models"),
+        ("sub/model-x-1", "exclude"),
+    ],
+)
+@pytest.mark.parametrize("key", ["opus", "main", "menu"])
+def test_profile_ref_excluded_by_source(
+    write_config: WriteConfig, ref: str, reason: str, key: str
+) -> None:
+    """引用指向来源已经排除的模型：读配置时报错，写明 profile、键与原因。"""
+    slots: dict[str, str] = dict.fromkeys(SLOT_KEYS, "sub/model-a")
+    menu = ""
+    if key == "menu":
+        menu = f'menu = ["{ref}"]\n'
+    else:
+        slots[key] = ref
+    profile = "[profiles.x]\n" + "".join(f'{k} = "{v}"\n' for k, v in slots.items())
+    error = _error(write_config, EXCLUDING_SOURCES + profile + menu)
+    location = "profiles.x.menu[0]" if key == "menu" else f"profiles.x.{key}"
+    assert location in error.message
+    assert ref in error.message
+    assert reason in error.message
 
 
-def test_defaults_written_and_automatic(write_config: WriteConfig) -> None:
-    result = _defaults(
-        write_config,
-        'sources = ["sub"]\nmodels = ["or/vendor/model-c"]\n'
-        'sonnet = "or/vendor/model-d"\n',
-    )
-    assert result.refs == {
-        "fable": "sub/model-a",
-        "opus": "sub/model-b",
-        "sonnet": "or/vendor/model-d",
-        "haiku": "or/vendor/model-c",
+def test_profile_ref_selected_by_source_ok(write_config: WriteConfig) -> None:
+    slots = {
+        "main": "ag/model-g",
+        "fable": "sub/model-y",
+        "opus": "or/vendor/model-c",
+        "sonnet": "sub/model-a",
+        "haiku": "sub/model-a",
     }
-    assert result.borrowed == {}
-    assert result.unresolved == {}
+    profile = "[profiles.x]\n" + "".join(f'{k} = "{v}"\n' for k, v in slots.items())
+    loaded = config.load_config(write_config(EXCLUDING_SOURCES + profile))
+    assert loaded.profiles["x"].tiers["opus"] == "or/vendor/model-c"
 
 
-def test_defaults_borrowed(write_config: WriteConfig) -> None:
-    result = _defaults(
-        write_config,
-        'sources = ["sub"]\nsonnet = "sub/model-b"\nhaiku = "or/vendor/model-d"\n',
-    )
-    assert result.refs["sonnet"] == "sub/model-b"
-    assert result.borrowed == {"sonnet": "opus", "haiku": "sonnet"}
-    assert result.unresolved == {}
+# --------------------------------------------------------------------------
+# 0.4 之前的写法：各有专门的报错，写明 0.4 的写法
 
 
-def test_defaults_written_without_tier(write_config: WriteConfig) -> None:
-    result = _defaults(
-        write_config,
-        'sources = ["sub"]\nsonnet = "sub/model-z"\nhaiku = "or/vendor/model-c"\n',
-    )
-    error = result.unresolved["sonnet"]
-    assert "sub/model-z" in error.message
-    assert "tier" in (error.fix or "")
-    assert "升级" in (error.fix or "")
-    assert "sonnet" not in result.refs
+@pytest.mark.parametrize(
+    ("line", "location", "hint"),
+    [
+        ("sources = ['sub']", "profiles.x.sources", "menu"),
+        ("models = ['sub/model-a']", "profiles.x.models", "menu"),
+    ],
+)
+def test_old_profile_members(
+    write_config: WriteConfig, line: str, location: str, hint: str
+) -> None:
+    error = _profile_x_error(write_config, PROFILE_X + line + "\n")
+    assert location in error.message
+    assert hint in _full_message(error)
+    assert "main、fable、opus、sonnet、haiku" in _full_message(error)
 
 
-def test_defaults_none_and_several(write_config: WriteConfig) -> None:
-    result = _defaults(
-        write_config,
-        'models = ["sub/model-a", "or/vendor/model-d", "or/vendor/model-c"]\n'
-        'sources = ["or"]\n',
-    )
-    assert result.refs == {
-        "fable": "sub/model-a",
-        "sonnet": "or/vendor/model-d",
-        "haiku": "or/vendor/model-c",
-    }
-    none = result.unresolved["opus"]
-    assert "opus" in none.message
-    assert "写明用哪个" in (none.fix or "")
-    several = _defaults(
-        write_config,
-        'sources = ["or"]\nmodels = ["sub/model-a", "sub/model-b", "sub/model-x-1"]\n'
-        'haiku = "or/vendor/model-c"\n',
-    ).unresolved["sonnet"]
-    # model-x-1 被 sub 的 exclude 去掉，但在 models 里点了名，仍是成员
-    assert "sub/model-x-1" in several.message
-    assert "or/vendor/model-d" in several.message
-    assert "写明用哪一个" in (several.fix or "")
+@pytest.mark.parametrize("tier", ["fable", "opus", "sonnet", "haiku"])
+def test_old_profile_main_tier_name(write_config: WriteConfig, tier: str) -> None:
+    profile = PROFILE_X.replace('main = "sub/model-a"', f'main = "{tier}"')
+    error = _profile_x_error(write_config, profile)
+    assert "profiles.x.main" in error.message
+    message = _full_message(error)
+    assert "模型引用" in message
+    assert 'main = "sub/model-a"' in message
 
 
-def test_defaults_exclude_filters_candidates(write_config: WriteConfig) -> None:
-    """来源 sub 的 exclude 去掉了 model-x-1，它不是 sources 带来的成员。"""
-    result = _defaults(write_config, 'sources = ["sub"]\nhaiku = "or/vendor/model-c"\n')
-    assert "sonnet" in result.unresolved
-    assert "sub/model-x-1" not in result.unresolved["sonnet"].message
+@pytest.mark.parametrize(
+    ("line", "hint"),
+    [
+        ('tier = "opus"', "[profiles.<名>]"),
+        ('price = "vendor/model-c"', "catalog"),
+        ('openrouter = "vendor/model-c"', "catalog"),
+    ],
+)
+def test_old_model_entry_keys(write_config: WriteConfig, line: str, hint: str) -> None:
+    key = line.split(" = ", 1)[0]
+    text = SOURCES_OK + f'[models."or/vendor/model-c"]\n{line}\n' + PROFILE_OK
+    error = _error(write_config, text)
+    assert f'models."or/vendor/model-c".{key}' in error.message
+    assert hint in _full_message(error)
+    assert "0.4" in _full_message(error)
 
 
-def test_defaults_source_models_filter(write_config: WriteConfig) -> None:
-    """来源列了 models 时，只有列出的模型是 sources 带来的成员。"""
-    text = DEFAULTS_SOURCES.replace(
-        'models = ["vendor/model-c", "vendor/model-d"]', 'models = ["vendor/model-c"]'
-    ).replace('[models."or/vendor/model-d"]\ntier = "sonnet"\n', "")
-    text += '[models."or/vendor/model-e"]\ntier = "sonnet"\n'
-    loaded = config.load_config(write_config(text + '[profiles.p]\nsources = ["or"]\n'))
-    result = config.profile_defaults(loaded, "p")
-    assert result.refs == {"haiku": "or/vendor/model-c"}
-    assert set(result.unresolved) == {"fable", "opus", "sonnet"}
-
-
-def test_defaults_skip(write_config: WriteConfig) -> None:
-    result = _defaults(write_config, 'sources = ["sub"]\n', skip=("sonnet", "haiku"))
-    assert result.refs == {"fable": "sub/model-a", "opus": "sub/model-b"}
-    assert result.unresolved == {}
-
-
-def test_defaults_unknown_profile(write_config: WriteConfig) -> None:
-    loaded = config.load_config(write_config(SOURCES_OK + PROFILE_OK))
-    with pytest.raises(KeyError):
-        config.profile_defaults(loaded, "nope")
+def test_upgrade_hint_names_04() -> None:
+    assert "0.4" in config.UPGRADE_HINT
+    assert "0.4" in config.OLD_TOP_KEYS["tiers"]
+    assert config.OLD_MODEL_KEYS["openrouter"].count("catalog") == 1
 
 
 # --------------------------------------------------------------------------

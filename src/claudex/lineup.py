@@ -2,7 +2,8 @@
 
 清单是各来源的选择与网关的 `/v1/models` 求交的结果。每个模型的五项元数据按设计
 §5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
-目录；显示名最后退到上游的 id。网关定义与目录各有一份缓存，24 小时之内直接使用；
+目录；显示名最后退到上游的 id。参考单价与智能指数取自模型对应的同一个目录条目
+（设计 1.6）。网关定义与目录各有一份缓存，24 小时之内直接使用；
 需要在线取得而取不到时使用缓存，不论缓存有多旧；没有缓存时相应的元数据为空。
 代码里不带任何静态的模型表。
 """
@@ -31,6 +32,8 @@ CACHE_SECONDS = 24 * 3600
 FETCH_TIMEOUT = 10.0
 CACHE_FILE_MODE = 0o600
 TEXT_ONLY = ["text"]
+# 目录缓存里每个条目的分数字段；没有这个字段的缓存是旧格式
+CACHE_SCORE_KEY = "intelligence"
 
 
 @dataclass(frozen=True)
@@ -58,7 +61,9 @@ class Model:
     """清单里的一个模型。
 
     `ref` 是模型引用 `<来源名>/<上游 id>`；`gateway_id` 是它在网关里的 id。`efforts`
-    为 None 表示取不到，空元组表示不支持推理档位。
+    为 None 表示取不到，空元组表示不支持推理档位。`price` 与 `intelligence` 取自
+    同一个 OpenRouter 目录条目（设计 1.6）：参考单价，与 OpenRouter 转载的
+    Artificial Analysis 智能指数；没有对应的条目或者条目里没有时为 None。
     """
 
     ref: str
@@ -72,6 +77,7 @@ class Model:
     price: Price | None
     input: tuple[str, ...] | None
     behaves_as: str | None
+    intelligence: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +108,7 @@ class _CatalogEntry:
     context: int | None
     efforts: tuple[EffortLevel, ...] | None
     price: Price | None
+    intelligence: int | None
 
 
 @dataclass(frozen=True)
@@ -201,8 +208,18 @@ def _parse_price(value: object) -> Price | None:
     )
 
 
+def _intelligence(value: object) -> int | None:
+    """`benchmarks.artificial_analysis.intelligence_index`：整数，否则为 None。"""
+    if not isinstance(value, dict):
+        return None
+    group = cast("dict[str, object]", value).get("artificial_analysis")
+    if not isinstance(group, dict):
+        return None
+    return _cached_score(cast("dict[str, object]", group).get("intelligence_index"))
+
+
 def _parse_catalog(payload: object) -> dict[str, _CatalogEntry]:
-    """从目录的应答里只取用得到的字段：名字、上下文长度、档位与四项单价。"""
+    """从目录的应答里只取用得到的字段：名字、上下文长度、档位、四项单价与智能指数。"""
     if not isinstance(payload, dict):
         raise ValueError("顶层不是对象")
     data = cast("dict[str, object]", payload).get("data")
@@ -226,6 +243,7 @@ def _parse_catalog(payload: object) -> dict[str, _CatalogEntry]:
             context=_positive_int(entry.get("context_length")),
             efforts=efforts,
             price=_parse_price(entry.get("pricing")),
+            intelligence=_intelligence(entry.get("benchmarks")),
         )
     return result
 
@@ -247,9 +265,21 @@ def _catalog_to_json(entries: Mapping[str, _CatalogEntry]) -> dict[str, object]:
             "context": entry.context,
             "efforts": None if entry.efforts is None else list(entry.efforts),
             "price": price(entry.price),
+            CACHE_SCORE_KEY: entry.intelligence,
         }
         for model_id, entry in entries.items()
     }
+
+
+def _has_scores(stored: Mapping[str, object]) -> bool:
+    """缓存是不是带分数的格式：每个条目都有分数字段（取值可以是 null）。"""
+    models = stored.get("models")
+    if not isinstance(models, dict):
+        return False
+    return all(
+        isinstance(item, dict) and CACHE_SCORE_KEY in item
+        for item in cast("dict[str, object]", models).values()
+    )
 
 
 def _catalog_from_cache(stored: Mapping[str, object]) -> dict[str, _CatalogEntry]:
@@ -278,8 +308,16 @@ def _catalog_from_cache(stored: Mapping[str, object]) -> dict[str, _CatalogEntry
             context=_positive_int(item.get("context")),
             efforts=effort.normalize(_string_list(item.get("efforts"))),
             price=price,
+            intelligence=_cached_score(item.get(CACHE_SCORE_KEY)),
         )
     return result
+
+
+def _cached_score(value: object) -> int | None:
+    """分数只认整数，`null` 与其他类型都当作没有分数。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
 
 
 def _fetch_catalog() -> dict[str, _CatalogEntry]:
@@ -302,11 +340,14 @@ def _catalog(
 ) -> tuple[dict[str, _CatalogEntry], Origin]:
     """OpenRouter 目录：新鲜的缓存、在线取得、旧的缓存、没有数据，依次退。
 
-    `readonly` 为真时不在线取，也不写缓存，缓存不论新旧都用。
+    `readonly` 为真时不在线取，也不写缓存，缓存不论新旧都用。没有分数字段的旧格式
+    缓存当作过期：在线取不到时仍然使用，只是没有分数（设计 1.6）。
     """
     path = paths.openrouter_cache_file()
     stored = _read_json(path)
-    if stored is not None and (readonly or _fresh(stored.get("fetched_at"), refresh)):
+    if stored is not None and (
+        readonly or (_has_scores(stored) and _fresh(stored.get("fetched_at"), refresh))
+    ):
         return _catalog_from_cache(stored), "cache"
     if readonly:
         return {}, "none"
@@ -322,8 +363,8 @@ def _catalog(
 
 def _needs_catalog(config: Config) -> bool:
     has_openrouter = any(s.type == "openrouter" for s in config.sources.values())
-    has_price = any(m.price is not None for m in config.models.values())
-    return has_openrouter or has_price
+    has_catalog = any(m.catalog is not None for m in config.models.values())
+    return has_openrouter or has_catalog
 
 
 def _catalog_key(upstream_id: str) -> str:
@@ -374,6 +415,44 @@ def _definition_from_cache(raw: Mapping[str, object]) -> _Definition | None:
         efforts=effort.normalize(_string_list(raw.get("efforts"))),
         text=raw.get("text") is True,
     )
+
+
+def cached_definition_ids() -> dict[str, frozenset[str]]:
+    """网关模型定义的缓存里，各订阅通道有哪些模型 id；只读缓存，不访问网络。
+
+    返回
+    ----------
+    dict[str, frozenset[str]]
+        键是通道（订阅来源的类型），值是这个通道缓存过的文本模型的 id（与清单只取
+        文本模型同一口径）；没有缓存、缓存损坏或者某个通道没有缓存时，相应的键不
+        出现。
+
+    说明
+    ----------
+    供启动在网络请求之前把订阅来源的网关 id 换成模型引用（设计 1.5）：订阅来源的
+    网关 id 就是上游 id，只有定义里确实出现在某个通道的 id 才算这个通道的。缓存
+    不论新旧都用。
+    """
+    stored = _read_json(paths.definitions_cache_file()) or {}
+    channels = stored.get("channels")
+    if not isinstance(channels, dict):
+        return {}
+    result: dict[str, frozenset[str]] = {}
+    for channel, entry in cast("dict[str, object]", channels).items():
+        if not isinstance(entry, dict):
+            continue
+        models = cast("dict[str, object]", entry).get("models")
+        if not isinstance(models, list):
+            continue
+        result[channel] = frozenset(
+            item.model_id
+            for raw in cast("list[object]", models)
+            if isinstance(raw, dict)
+            and (item := _definition_from_cache(cast("dict[str, object]", raw)))
+            is not None
+            and item.text
+        )
+    return result
 
 
 def _definitions(
@@ -509,18 +588,20 @@ def _candidates(source: Source, definitions: list[_Definition]) -> list[str]:
     ]
 
 
-def _price(
+def _catalog_entry(
     config: Config, source: Source, upstream: str, catalog: Mapping[str, _CatalogEntry]
-) -> Price | None:
+) -> _CatalogEntry | None:
+    """模型对应的目录条目（设计 1.6）：写了 `catalog` 就取它；`openrouter` 类来源取
+    上游 id 去掉变体后缀；其余来源没有条目。参考单价与分数都取自这个条目。
+    """
     override = config.models.get(f"{source.name}/{upstream}")
-    if override is not None and override.price is not None:
-        key: str | None = override.price
+    if override is not None and override.catalog is not None:
+        key: str | None = override.catalog
     elif source.type == "openrouter":
         key = _catalog_key(upstream)
     else:
         key = None
-    entry = catalog.get(key) if key is not None else None
-    return entry.price if entry is not None else None
+    return catalog.get(key) if key is not None else None
 
 
 def _subscription_model(
@@ -541,6 +622,7 @@ def _subscription_model(
         context = context or found.context
         if efforts is None:
             efforts = found.efforts
+    entry = _catalog_entry(config, source, upstream, catalog)
     return Model(
         ref=ref,
         source=source.name,
@@ -550,9 +632,10 @@ def _subscription_model(
         name=name or upstream,
         context=context,
         efforts=efforts,
-        price=_price(config, source, upstream, catalog),
+        price=entry.price if entry is not None else None,
         input=override.input if override else None,
         behaves_as=override.behaves_as if override else None,
+        intelligence=entry.intelligence if entry is not None else None,
     )
 
 
@@ -616,6 +699,7 @@ def build_lineup(
             for upstream in source.models or ():
                 meta = _static(config, source, upstream, catalog)
                 override = config.models.get(f"{source.name}/{upstream}")
+                entry = _catalog_entry(config, source, upstream, catalog)
                 built.append(
                     Model(
                         ref=f"{source.name}/{upstream}",
@@ -626,9 +710,10 @@ def build_lineup(
                         name=meta.name or upstream,
                         context=meta.context,
                         efforts=meta.efforts,
-                        price=_price(config, source, upstream, catalog),
+                        price=entry.price if entry is not None else None,
                         input=meta.input,
                         behaves_as=override.behaves_as if override else None,
+                        intelligence=entry.intelligence if entry is not None else None,
                     )
                 )
         origins[source.name] = origin

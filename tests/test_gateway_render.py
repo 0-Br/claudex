@@ -43,6 +43,7 @@ type = "openrouter"
 models = ["vendor/model-c"]
 
 [profiles.main]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
@@ -246,7 +247,8 @@ def test_fast_rule_without_generic_sources(
 ) -> None:
     write_keys()
     text = '[sources.sub]\ntype = "codex"\n[profiles.main]\n' + "".join(
-        f'{tier} = "sub/model-a"\n' for tier in ("fable", "opus", "sonnet", "haiku")
+        f'{key} = "sub/model-a"\n'
+        for key in ("main", "fable", "opus", "sonnet", "haiku")
     )
     document = render.render(config.load_config(write_config(text)), {}).document
     assert _rules(document, "override") == [FAST_RULE]
@@ -293,7 +295,9 @@ def test_document_independent_of_profiles(
     write_keys("oa", "plan", "or")
     first = render.render(config.load_config(write_config(SOURCES)), META).document
     other = SOURCES.replace("[profiles.main]", "[profiles.other]") + (
-        '[profiles.main]\nsources = ["oa", "plan"]\nmain = "haiku"\n'
+        '[profiles.main]\nmain = "oa/model-h"\nfable = "plan/model-p"\n'
+        'opus = "plan/model-p"\nsonnet = "oa/model-h"\nhaiku = "oa/model-h"\n'
+        'menu = ["oa", "plan"]\n'
     )
     second = render.render(
         config.load_config(write_config('default_profile = "main"\n' + other)), META

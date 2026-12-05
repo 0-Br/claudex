@@ -9,6 +9,8 @@ import fcntl
 import json
 import os
 import stat
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -472,19 +474,248 @@ def test_uncomparable_settings_reset(main_claude: MainClaude, case: str) -> None
     assert _view_doc()["permissions"] == _main_doc(main_claude)["permissions"]
 
 
-def test_session_model_keys_not_kept() -> None:
+def test_session_model_dropped_and_model_settings_kept() -> None:
+    """会话保存的 model 与顶层 effortLevel 不保留；按模型保存的档位保留（设计 1.5）。"""
     view.sync()
     doc = _view_doc()
     doc["model"] = "gw/saved"
     doc["effortLevel"] = "low"
-    doc["modelSettings"] = {"gw/saved": {"maxEffortLevel": "low"}}
+    doc["modelSettings"] = {"gw/saved": {"effortLevel": "low"}}
     _write_view_settings(doc)
     report = view.sync()
     written = _view_doc()
     assert "model" not in written
     assert "effortLevel" not in written
-    assert "modelSettings" not in written
+    assert written["modelSettings"] == {"gw/saved": {"effortLevel": "low"}}
     assert report.dropped == ()
+    view.sync()
+    assert _view_doc()["modelSettings"] == {"gw/saved": {"effortLevel": "low"}}
+
+
+def _save_efforts(entries: dict[str, str]) -> None:
+    """扮演会话里的 /effort 保存：在视图用户设置的 modelSettings 里写档位。"""
+    doc = _view_doc()
+    block = doc.setdefault("modelSettings", {})
+    assert isinstance(block, dict)
+    for model, level in entries.items():
+        block[model] = {"effortLevel": level}
+    _write_view_settings(doc)
+
+
+def test_main_adds_model_settings_block(main_claude: MainClaude) -> None:
+    """主设置整块新增 modelSettings：同名条目按主设置，其余 claudex 一侧的条目保留。"""
+    view.sync()
+    _save_efforts({"gw/a": "low", "gw/b": "high"})
+    view.sync()
+    main = _main_doc(main_claude)
+    main["modelSettings"] = {"gw/b": {"effortLevel": "max"}, "native": {"x": 1}}
+    _edit_main(main_claude, main)
+    report = view.sync()
+    assert _view_doc()["modelSettings"] == {
+        "gw/b": {"effortLevel": "max"},
+        "native": {"x": 1},
+        "gw/a": {"effortLevel": "low"},
+    }
+    assert report.dropped == (("modelSettings", "gw/b"),)
+
+
+def test_main_removes_model_settings_block(main_claude: MainClaude) -> None:
+    """主设置整块删去 modelSettings：主设置的条目随之消失，claudex 一侧的条目保留。"""
+    main = _main_doc(main_claude)
+    main["modelSettings"] = {"native": {"x": 1}}
+    _edit_main(main_claude, main)
+    view.sync()
+    _save_efforts({"gw/a": "low"})
+    view.sync()
+    del main["modelSettings"]
+    _edit_main(main_claude, main)
+    report = view.sync()
+    assert _view_doc()["modelSettings"] == {"gw/a": {"effortLevel": "low"}}
+    assert report.dropped == ()
+
+
+def test_model_settings_same_entry_conflict_main_wins(main_claude: MainClaude) -> None:
+    main = _main_doc(main_claude)
+    main["modelSettings"] = {"gw/a": {"effortLevel": "high"}}
+    _edit_main(main_claude, main)
+    view.sync()
+    _save_efforts({"gw/a": "low"})
+    main["modelSettings"] = {"gw/a": {"effortLevel": "max"}}
+    _edit_main(main_claude, main)
+    report = view.sync()
+    assert _view_doc()["modelSettings"] == {"gw/a": {"effortLevel": "max"}}
+    assert report.dropped == (("modelSettings", "gw/a", "effortLevel"),)
+
+
+def test_diff_model_settings_by_entry() -> None:
+    before: Doc = {"a": 1}
+    after: Doc = {"a": 1, "modelSettings": {"m1": {"effortLevel": "low"}, "m2": {}}}
+    assert view.diff(before, after) == (
+        Change(("modelSettings", "m1"), "set", {"effortLevel": "low"}),
+        Change(("modelSettings", "m2"), "set", {}),
+    )
+    assert view.diff(after, before) == (
+        Change(("modelSettings", "m1"), "delete", None),
+        Change(("modelSettings", "m2"), "delete", None),
+    )
+
+
+def test_apply_creates_model_settings_block() -> None:
+    changes = (Change(("modelSettings", "m1"), "set", {"effortLevel": "low"}),)
+    assert view.apply({"a": 1}, changes) == {
+        "a": 1,
+        "modelSettings": {"m1": {"effortLevel": "low"}},
+    }
+
+
+def _saved(lock_timeout: float = view.VIEW_LOCK_TIMEOUT) -> str | None:
+    with view.pending_save(lock_timeout=lock_timeout, create_lock=False) as pending:
+        return pending.model
+
+
+def _lock_held() -> bool:
+    """另开一个描述符取视图目录的锁：取不到说明锁正被持有。"""
+    with _lock_path().open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+def _lock_path() -> Path:
+    return paths.ensure_private_dir(paths.views_root()) / f"{view.view_dir().name}.lock"
+
+
+def test_saved_model_read_without_change() -> None:
+    assert _saved() is None
+    view.sync()
+    assert _saved() is None
+    doc = _view_doc()
+    doc["model"] = "gw/saved"
+    _write_view_settings(doc)
+    before = (view.view_dir() / "settings.json").read_bytes()
+    assert _saved() == "gw/saved"
+    assert (view.view_dir() / "settings.json").read_bytes() == before
+    view.sync()
+    assert _saved() is None
+
+
+@pytest.mark.parametrize("value", [1, "", None])
+def test_saved_model_ignores_non_text(value: object) -> None:
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = value
+    _write_view_settings(doc)
+    assert _saved() is None
+
+
+def test_saved_model_unparsable_view_settings() -> None:
+    view.sync()
+    (view.view_dir() / "settings.json").write_text("{bad", encoding="utf-8")
+    assert _saved() is None
+
+
+def test_saved_model_without_view_creates_nothing(roots: Roots) -> None:
+    assert _saved() is None
+    assert not roots.state.exists()
+
+
+def test_saved_model_waits_for_lock() -> None:
+    view.sync()
+    with _lock_path().open("w") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(LaunchError):
+            _saved(lock_timeout=0.1)
+
+
+def test_saved_model_handled_under_lock() -> None:
+    """在 pending_save 之内视图目录的锁仍被持有：另一处取锁会失败。"""
+    view.sync()
+    with view.pending_save():
+        assert _lock_held() is True
+    assert _lock_held() is False
+
+
+def test_pending_save_lock_created_without_view(roots: Roots) -> None:
+    """要写记录的一方（create_lock 为真）在视图目录不存在时同样取锁。"""
+    with view.pending_save() as pending:
+        assert pending.model is None
+        assert _lock_held() is True
+        pending.drop()
+    assert roots.state.exists()
+
+
+def test_pending_save_drop_removes_only_model() -> None:
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/saved"
+    doc["modelSettings"] = {"gw/saved": {"effortLevel": "low"}}
+    _write_view_settings(doc)
+    with view.pending_save() as pending:
+        assert pending.model == "gw/saved"
+        pending.drop()
+    written = _view_doc()
+    assert "model" not in written
+    assert written["modelSettings"] == {"gw/saved": {"effortLevel": "low"}}
+    assert written["permissions"] == doc["permissions"]
+    assert _saved() is None
+
+
+def test_pending_save_drop_keeps_newer_save() -> None:
+    """C4R-3：读出之后另一场会话又保存了别的模型：drop 不删这个新保存。"""
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/first"
+    _write_view_settings(doc)
+    with view.pending_save() as pending:
+        assert pending.model == "gw/first"
+        newer = _view_doc()
+        newer["model"] = "gw/second"
+        _write_view_settings(newer)
+        pending.drop()
+    assert _view_doc()["model"] == "gw/second"
+
+
+def test_sync_hands_pending_save_before_rewrite() -> None:
+    """同步在锁内、重写用户设置之前把待读出的保存交给 before_rewrite。"""
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/late"
+    _write_view_settings(doc)
+    seen: list[tuple[str | None, bool, bool]] = []
+
+    def before_rewrite(saved: str | None) -> None:
+        still_there = "model" in _view_doc()
+        seen.append((saved, _lock_held(), still_there))
+
+    view.sync(before_rewrite=before_rewrite)
+    assert seen == [("gw/late", True, True)]
+    assert "model" not in _view_doc()
+
+
+def test_saved_model_handlers_do_not_interleave() -> None:
+    """两次启动同时处理保存：读改写在锁内逐个完成，两边的记录都留下。"""
+    view.sync()
+    record = view.view_dir().parent / "record-under-test.json"
+    record.write_text("{}", encoding="utf-8")
+    started = threading.Barrier(2)
+
+    def run(name: str) -> None:
+        started.wait()
+        with view.pending_save():
+            current = json.loads(record.read_text(encoding="utf-8"))
+            time.sleep(0.2)
+            current[name] = True
+            record.write_text(json.dumps(current), encoding="utf-8")
+
+    threads = [threading.Thread(target=run, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert json.loads(record.read_text(encoding="utf-8")) == {"a": True, "b": True}
 
 
 def test_session_permission_kept_and_main_addition_flows(
@@ -783,4 +1014,5 @@ def test_constants() -> None:
         "modelPicker",
         "apiKeyHelper",
     }
-    assert {"model", "effortLevel", "modelSettings"} <= set(view.MODEL_KEYS)
+    assert {"model", "effortLevel"} <= set(view.MODEL_KEYS)
+    assert "modelSettings" not in view.MODEL_KEYS

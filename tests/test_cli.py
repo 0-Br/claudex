@@ -14,7 +14,7 @@ from typing import cast
 
 import pytest
 
-from claudex import __version__, cli, launch, paths
+from claudex import __version__, cli, launch, lineup, paths, profiles, view
 from claudex.config import Config, Tier, load_config
 from claudex.gateway import process
 from conftest import (
@@ -26,7 +26,7 @@ from conftest import (
     install_version,
 )
 from fake_gateway import definition
-from fake_services import FakeServices
+from fake_services import OPENROUTER_CATALOG, FakeServices
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -45,21 +45,20 @@ type = "openai"
 base_url = "{base_url}"
 models = ["model-h"]
 
-[models."sub/model-a"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."oa/model-h"]
-tier = "haiku"
-
 [profiles.main]
-sources = ["sub", "oa"]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-b"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
+menu = ["sub", "oa"]
 
 [profiles.alt]
-models = ["oa/model-h"]
+main = "oa/model-h"
+fable = "oa/model-h"
+opus = "oa/model-h"
+sonnet = "oa/model-h"
+haiku = "oa/model-h"
 """
 
 
@@ -78,6 +77,7 @@ class LaunchCall:
 
     def __init__(self) -> None:
         self.calls: list[tuple[launch.Selection, bool, list[str]]] = []
+        self.saved_at_start: list[str | None] = []
 
     def __call__(
         self,
@@ -88,9 +88,11 @@ class LaunchCall:
         claude_args: list[str],
         gateway_extra: Mapping[str, object] | None = None,
         claude_extra: Mapping[str, object] | None = None,
+        saved_at_start: str | None = None,
     ) -> int:
         del config, gateway_extra, claude_extra
         self.calls.append((selection, fast, list(claude_args)))
+        self.saved_at_start.append(saved_at_start)
         return 0
 
 
@@ -163,7 +165,21 @@ def test_no_arguments_launches(launched: LaunchCall, write_config: WriteConfig) 
     _write(write_config)
     cli.main([])
     selection, fast, rest = launched.calls[0]
-    assert (selection.main, fast, rest) == ("fable", False, [])
+    assert (selection.main, fast, rest) == ("sub/model-a", False, [])
+
+
+def test_launch_passes_saved_at_start(
+    launched: LaunchCall, write_config: WriteConfig
+) -> None:
+    """C4R-2：启动入口把开头读出的保存交给 launch，同步之前的再读据此去重提示。"""
+    _write(write_config)
+    view.sync()
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["model"] = "model-b"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cli.main([])
+    assert launched.saved_at_start == ["model-b"]
 
 
 def test_arguments_after_double_dash_pass_through(
@@ -177,12 +193,12 @@ def test_arguments_after_double_dash_pass_through(
 @pytest.mark.parametrize(
     ("args", "main", "tiers"),
     [
-        (["--model", "opus"], "opus", {}),
+        (["--model", "opus"], "sub/model-b", {}),
         (["--model", "oa/model-h"], "oa/model-h", {}),
-        (["--fable", "oa/model-h"], "fable", {"fable": "oa/model-h"}),
-        (["--opus", "oa/model-h"], "fable", {"opus": "oa/model-h"}),
-        (["--sonnet", "oa/model-h"], "fable", {"sonnet": "oa/model-h"}),
-        (["--haiku", "sub/model-b"], "fable", {"haiku": "sub/model-b"}),
+        (["--fable", "oa/model-h"], "sub/model-a", {"fable": "oa/model-h"}),
+        (["--opus", "oa/model-h"], "sub/model-a", {"opus": "oa/model-h"}),
+        (["--sonnet", "oa/model-h"], "sub/model-a", {"sonnet": "oa/model-h"}),
+        (["--haiku", "sub/model-b"], "sub/model-a", {"haiku": "sub/model-b"}),
         (
             ["--all", "oa/model-h"],
             "oa/model-h",
@@ -256,19 +272,6 @@ def test_profile_option_needs_value(write_config: WriteConfig) -> None:
     assert cli.main(["--profile", "--", "x"]) == 2
 
 
-def test_unresolved_profile_stops_launch(
-    launched: LaunchCall,
-    write_config: WriteConfig,
-    roots: Roots,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _write(write_config)
-    assert cli.main(["--profile", "alt"]) == 1
-    assert "fable" in capsys.readouterr().err
-    assert launched.calls == []
-    _state_untouched(roots)
-
-
 def test_help_lists_profile_option(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["help"]) == 0
     out = capsys.readouterr().out
@@ -326,6 +329,7 @@ def test_tables() -> None:
     assert set(cli.COMMANDS) == {
         "init",
         "models",
+        "profile",
         "doctor",
         "quota",
         "probe",
@@ -557,17 +561,53 @@ def test_models_with_running_gateway(
     assert "medium→low" in out
     assert "档位 未核实" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
-    assert "级别 fable" in line_a
-    assert "fable 级的默认" in line_a
-    assert "sonnet 级的默认（借用）" in line_a
+    assert "[主模型、fable 级、sonnet 级、menu]" in line_a
     line_h = next(line for line in out.splitlines() if line.startswith("  oa/model-h"))
-    assert "haiku 级的默认" in line_h
+    assert "[haiku 级、menu]" in line_h
+    assert "  主模型：sub/model-a" in out
+    assert "  menu：sub、oa" in out
+    assert "记住的主模型" not in out
+    assert "AA" not in out
     assert "fable 档" not in out
     assert "profile main" in out
     assert CLIENT_KEY not in out
 
 
-def test_models_profile_option_marks_unresolved(
+def test_models_remembered_and_score(
+    gateway_ready: FakeGateway,
+    fake_services: FakeServices,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """记住的主模型列在 profile 之下；有目录条目的模型带智能指数。"""
+    fake_services.openrouter.reply("GET", "/api/v1/models", OPENROUTER_CATALOG)
+    monkeypatch.setattr(
+        lineup, "OPENROUTER_MODELS_URL", f"{fake_services.openrouter.url}/api/v1/models"
+    )
+    config_file = paths.config_file()
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8")
+        + '[models."sub/model-a"]\ncatalog = "vendor/model-c"\n',
+        encoding="utf-8",
+    )
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models"]) == 0
+    out = capsys.readouterr().out
+    assert "  记住的主模型：sub/model-b" in out
+    line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
+    assert "AA 61" in line_a
+    assert cli.main(["models", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["remembered_main"] == "sub/model-b"
+    by_ref = {m["ref"]: m for m in payload["models"]}
+    assert by_ref["sub/model-a"]["aa_intelligence"] == 61
+    assert by_ref["sub/model-b"]["aa_intelligence"] is None
+    del gateway_ready
+
+
+def test_models_profile_option(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(["gateway", "start"]) == 0
@@ -575,22 +615,20 @@ def test_models_profile_option_marks_unresolved(
     assert cli.main(["models", "--profile", "alt"]) == 0
     out = capsys.readouterr().out
     assert "profile alt" in out
-    assert any(
-        "fable 级" in line and "定不出" in line and "写明用哪个" in line
-        for line in out.splitlines()
-    )
+    assert "  fable 级：oa/model-h" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
-    assert "默认" not in line_a
+    assert "级" not in line_a
     assert cli.main(["models", "--profile", "nope"]) == 2
     assert cli.main(["models", "--profile"]) == 2
 
 
 DASH_PROFILE = """
 [profiles.-x]
-models = ["oa/model-h"]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-b"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
 """
 
 
@@ -653,13 +691,99 @@ def test_models_json(
     assert refs == ["sub/model-a", "sub/model-b"]
     first = payload["models"][0]
     assert first["rewrites"] == {"medium": "low", "xhigh": "high", "max": "high"}
-    assert first["tier"] == "fable"
-    assert first["defaults"] == ["fable", "sonnet"]
-    assert first["borrowed"] == ["sonnet"]
+    assert first["roles"] == ["main", "fable", "sonnet"]
+    assert first["menu"] is True
+    assert first["aa_intelligence"] is None
+    for gone in ("tier", "defaults", "borrowed"):
+        assert gone not in first
+    assert "unresolved" not in payload
+    assert payload["remembered_main"] is None
     assert payload["profile"] == "main"
-    assert payload["unresolved"] == {}
     assert payload["models"][1]["efforts"] is None
-    assert payload["models"][1]["defaults"] == ["opus"]
+    assert payload["models"][1]["roles"] == ["opus"]
+    assert cli.main(["models", "sub", "--json", "--profile", "alt"]) == 0
+    alt = json.loads(capsys.readouterr().out)
+    assert [(m["roles"], m["menu"]) for m in alt["models"]] == [
+        ([], False),
+        ([], False),
+    ]
+
+
+# --------------------------------------------------------------------------
+# profile reset
+
+
+def test_profile_reset_one(write_config: WriteConfig) -> None:
+    _write(write_config)
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    profiles.remember("alt", "oa/model-h", "oa/model-h")
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert set(profiles.read()) == {"alt"}
+    # 已有的 profile 没有记录：不报错
+    assert cli.main(["profile", "reset", "main"]) == 0
+
+
+def test_profile_reset_record_only_name(write_config: WriteConfig) -> None:
+    """配置里已经没有这个 profile、但留有记录时同样可以删。"""
+    _write(write_config)
+    profiles.remember("gone", "sub/model-b", "sub/model-b")
+    assert cli.main(["profile", "reset", "gone"]) == 0
+    assert profiles.read() == {}
+
+
+def test_profile_reset_name_starting_with_dash(write_config: WriteConfig) -> None:
+    """profile 名可以以 - 起头：reset 之后的取值原样当作名字。"""
+    _write(write_config)
+    config_file = paths.config_file()
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8") + DASH_PROFILE, encoding="utf-8"
+    )
+    profiles.remember("-x", "sub/model-b", "sub/model-a")
+    assert cli.main(["profile", "reset", "-x"]) == 0
+    assert profiles.read() == {}
+
+
+def test_profile_reset_all(write_config: WriteConfig) -> None:
+    _write(write_config)
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    profiles.remember("gone", "sub/model-b", "sub/model-b")
+    assert cli.main(["profile", "reset", "--all"]) == 0
+    assert profiles.read() == {}
+    assert not paths.profiles_file().exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["profile"], ["profile", "reset"], ["profile", "drop", "main"]],
+)
+def test_profile_usage_errors(write_config: WriteConfig, args: list[str]) -> None:
+    _write(write_config)
+    assert cli.main(args) == 2
+
+
+def test_profile_reset_unknown_name(
+    write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(write_config)
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    assert cli.main(["profile", "reset", "nope"]) == 2
+    err = capsys.readouterr().err
+    assert "nope" in err
+    assert "main" in err
+    assert set(profiles.read()) == {"main"}
+
+
+def test_models_with_unreadable_records(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """记录文件读不出：models 只提示，不中止。"""
+    path = paths.ensure_private_dir(paths.state_dir()) / "profiles.json"
+    path.write_text("{bad", encoding="utf-8")
+    assert cli.main(["models", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["remembered_main"] is None
+    assert str(path) in captured.err
+    del gateway_ready
 
 
 def test_models_without_gateway(

@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from claudex import keys, launch, lineup, paths, view
+from claudex import keys, launch, lineup, paths, profiles, view
 from claudex.config import (
     GENERIC_TYPES,
     SUBSCRIPTION_TYPES,
@@ -28,7 +28,6 @@ from claudex.config import (
     load_config,
     load_gateway_extra,
     parse_ref,
-    profile_defaults,
 )
 from claudex.gateway import process, render
 from claudex.gateway.client import GatewayClient
@@ -196,21 +195,20 @@ def _check_mode(
 
 
 def _default_sources(config: Config) -> set[str]:
-    """各 profile 定得出的默认所在的来源：key 有问题时选中这个 profile 的启动中止。"""
+    """各 profile 五个位置的模型所在的来源：key 有问题时选中这个 profile 的启动中止。"""
     result: set[str] = set()
-    for name in config.profiles:
-        refs = profile_defaults(config, name).refs.values()
+    for profile in config.profiles.values():
+        refs = (profile.main, *profile.tiers.values())
         result.update(parse_ref(ref)[0] for ref in refs)
     return result
 
 
 def _used_sources(config: Config) -> set[str]:
-    """全部 profile 的默认与成员所在来源的并集，只用于报告。"""
+    """全部 profile 的五个位置与 `menu` 所在来源的并集，只用于报告。"""
     result: set[str] = set()
     for profile in config.profiles.values():
-        result.update(profile.sources)
         result.update(
-            parse_ref(ref)[0] for ref in (*profile.models, *profile.defaults.values())
+            parse_ref(item)[0] if "/" in item else item for item in profile.menu
         )
     return result | _default_sources(config)
 
@@ -248,15 +246,16 @@ def _section_keys(ctx: _Context) -> None:
         return
     defaults = _default_sources(config)
     used = _used_sources(config)
+    files = _credential_list(ctx, section)
     for source in config.sources.values():
         if source.type in GENERIC_TYPES:
-            # key 不可用的来源都不写进网关配置；某个 profile 的默认在这个来源上时，
-            # 选中那个 profile 的启动中止，记 fail（profile 设计 1.4）
+            # key 不可用的来源都不写进网关配置；某个 profile 的五个位置用到这个来源
+            # 时，选中那个 profile 的启动中止，记 fail
             level: Level = "fail" if source.name in defaults else "warn"
             if source.name in defaults:
-                usage = "，某个 profile 的默认用到它，选中那个 profile 的启动会中止"
+                usage = "，某个 profile 的位置用到它，选中那个 profile 的启动会中止"
             elif source.name in used:
-                usage = "，只有 profile 里不当默认的成员用到它，它不写进网关配置"
+                usage = "，只有 profile 的 menu 用到它，它不写进网关配置"
             else:
                 usage = "，没有 profile 用到它，它不写进网关配置"
             path = paths.source_key_file(source.name)
@@ -277,17 +276,84 @@ def _section_keys(ctx: _Context) -> None:
             else:
                 _add(ctx, section, "ok", f"来源 {source.name} 的 key 正常")
         elif source.type in SUBSCRIPTION_TYPES:
-            _check_credential(ctx, section, source.name, source.type)
+            _check_credential(ctx, section, source.name, source.type, files)
+    _check_stray_keys(ctx, section, config)
+    _check_unowned_credentials(ctx, section, config, files)
 
 
-def _check_credential(ctx: _Context, section: str, name: str, source_type: str) -> None:
+def _credential_list(ctx: _Context, section: str) -> list[dict[str, object]] | None:
+    """经网关的管理接口取凭据清单；网关没有运行或者取不到时为 None。"""
+    if ctx.client is None:
+        return None
+    try:
+        return ctx.client.credentials()
+    except GatewayError as error:
+        _add(ctx, section, "warn", f"取不到网关的凭据清单：{error.message}")
+        return None
+
+
+def _check_stray_keys(ctx: _Context, section: str, config: Config) -> None:
+    """配置目录里没有对应通用来源的 key 文件（设计 1.7）。只报告，不删除。"""
+    directory = paths.keys_dir()
+    if not directory.is_dir():
+        return
+    generic = {s.name for s in config.sources.values() if s.type in GENERIC_TYPES}
+    for path in sorted(directory.glob("*.key")):
+        if path.is_file() and path.stem not in generic:
+            _add(
+                ctx,
+                section,
+                "warn",
+                f"key 文件 {path.name} 没有对应的通用来源",
+                f"配置里没有名为 {path.stem} 的通用来源；不再需要时删去 {path}",
+            )
+
+
+def _check_unowned_credentials(
+    ctx: _Context,
+    section: str,
+    config: Config,
+    files: list[dict[str, object]] | None,
+) -> None:
+    """网关里没有对应类型订阅来源的凭据，按类型报出份数（设计 1.7）。只报告，不删除。
+
+    凭据清单里的账户属于个人信息，不写进输出。
+    """
+    if ctx.client is None:
+        _add(ctx, section, "info", "网关没有运行，没有核对无主的凭据")
+        return
+    if files is None:
+        return
+    configured = {
+        s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES
+    }
+    counts: dict[str, int] = {}
+    for entry in files:
+        provider = entry.get("provider")
+        if isinstance(provider, str) and provider not in configured:
+            counts[provider] = counts.get(provider, 0) + 1
+    for provider, count in counts.items():
+        _add(
+            ctx,
+            section,
+            "warn",
+            f"网关里有 {count} 份 {provider} 类的凭据，配置里没有对应这一类的订阅来源",
+            "需要时在配置里加上这一类的订阅来源；不再需要时到网关的认证目录里删去"
+            "这些凭据，claudex 不替您删除",
+        )
+
+
+def _check_credential(
+    ctx: _Context,
+    section: str,
+    name: str,
+    source_type: str,
+    files: list[dict[str, object]] | None,
+) -> None:
     if ctx.client is None:
         _add(ctx, section, "info", f"网关没有运行，没有核对来源 {name} 的凭据")
         return
-    try:
-        files = ctx.client.credentials()
-    except GatewayError as error:
-        _add(ctx, section, "warn", f"取不到网关的凭据清单：{error.message}")
+    if files is None:
         return
     if any(entry.get("provider") == source_type for entry in files):
         _add(ctx, section, "ok", f"来源 {name} 有凭据")
@@ -475,27 +541,71 @@ def _section_models(ctx: _Context) -> None:
 
 
 def _check_profile(
+    ctx: _Context,
+    config: Config,
+    found: lineup.Lineup,
+    name: str,
+    remembered: profiles.Remembered | None,
+) -> None:
+    """列出一个 profile 的五个位置与 `menu`，核对它们在不在清单里（设计 1.7）。"""
+    section = "profile"
+    profile = config.profiles[name]
+    _check_slots(ctx, config, found, name)
+    if profile.menu:
+        _add(ctx, section, "info", f"profile {name} 的 menu：{'、'.join(profile.menu)}")
+    for item in profile.menu:
+        if "/" not in item or found.get(item) is not None:
+            continue
+        if ctx.client is None:
+            _add(
+                ctx,
+                section,
+                "info",
+                f"profile {name} 的 menu 里的 {item} 不在缓存的清单里；"
+                "网关没有运行，没有核对",
+            )
+        else:
+            _add(
+                ctx,
+                section,
+                "warn",
+                f"profile {name} 的 menu 里的 {item} 不在清单里，/model 里不列出它",
+                "改正 menu，或者运行 claudex models 查看清单",
+            )
+    if remembered is not None:
+        stale = (
+            "；配置里的 main 已经改过，下一次以这个 profile 启动、不带 --model 与"
+            " --all 时删去这条记录"
+            if remembered.main != profile.main
+            else ""
+        )
+        _add(
+            ctx,
+            section,
+            "info",
+            f"profile {name} 记住的主模型：{remembered.model}{stale}",
+            f"要回到 main，运行 claudex profile reset {name}",
+        )
+
+
+def _check_slots(
     ctx: _Context, config: Config, found: lineup.Lineup, name: str
 ) -> None:
-    """按 profile 设计 1.2 核对一个 profile 四个级别的默认，以及它们在不在清单里。"""
+    """核对一个 profile 的主模型与四个级别在不在清单里。"""
     section = "profile"
     profile = config.profiles[name]
     option = "" if name == config.default_profile else f"--profile {name} "
-    result = profile_defaults(config, name)
-    for tier in TIERS:
-        error = result.unresolved.get(tier)
-        if error is not None:
-            _add(ctx, section, "fail", error.message, error.fix)
-            continue
-        ref = result.refs[tier]
+    slots = [("主模型", "--model", profile.main)]
+    slots.extend((f"{tier} 级", f"--{tier}", profile.tiers[tier]) for tier in TIERS)
+    for label, flag, ref in slots:
         if found.get(ref) is not None:
-            _add(ctx, section, "ok", f"profile {name} 的 {tier} 级：{ref}")
+            _add(ctx, section, "ok", f"profile {name} 的{label}：{ref}")
         elif ctx.client is None:
             _add(
                 ctx,
                 section,
                 "info",
-                f"profile {name} 的 {tier} 级的 {ref} 不在缓存的清单里；"
+                f"profile {name} 的{label} {ref} 不在缓存的清单里；"
                 "网关没有运行，没有核对",
             )
         else:
@@ -503,25 +613,9 @@ def _check_profile(
                 ctx,
                 section,
                 "fail",
-                f"profile {name} 的 {tier} 级的 {ref} 不在清单里",
-                f"改正配置，或者临时替换：claudex {option}--{tier} <模型引用>",
+                f"profile {name} 的{label} {ref} 不在清单里",
+                f"改正配置，或者临时替换：claudex {option}{flag} <模型引用>",
             )
-        own = result.borrowed.get(tier)
-        if own is not None:
-            _add(
-                ctx,
-                section,
-                "info",
-                f"profile {name} 的 {tier} 级借用 {own} 级的模型 {ref}",
-            )
-    main_ref = result.refs.get(profile.main)
-    main_text = f"：{main_ref}" if main_ref is not None else "，这个级别定不出默认"
-    _add(
-        ctx,
-        section,
-        "info",
-        f"profile {name} 的主模型取 {profile.main} 级{main_text}",
-    )
 
 
 def _section_profiles(ctx: _Context) -> None:
@@ -531,17 +625,21 @@ def _section_profiles(ctx: _Context) -> None:
         _add(ctx, section, "info", "配置或清单取不到，没有检查 profile")
         return
     _add(ctx, section, "info", f"默认的 profile 是 {config.default_profile}")
+    try:
+        records = profiles.read()
+    except ClaudexError as error:
+        _add(ctx, section, "fail", error.message, error.fix)
+        records = {}
     for name in config.profiles:
-        _check_profile(ctx, config, found, name)
-    untiered = [m.ref for m in found.models if launch.model_tier(config, m.ref) is None]
-    if untiered:
+        _check_profile(ctx, config, found, name, records.get(name))
+    for orphan in (name for name in records if name not in config.profiles):
         _add(
             ctx,
             section,
-            "info",
-            f"清单里没有级别的模型：{'、'.join(untiered)}；它们可以在 /model 里选，"
-            "不能成为 profile 的默认",
-            '需要它当某个级别的默认时，在 [models."<引用>"] 里写 tier',
+            "warn",
+            f"配置里已经没有 profile {orphan}，{paths.profiles_file().name} 里留有它"
+            f"记住的主模型 {records[orphan].model}",
+            f"运行 claudex profile reset {orphan}",
         )
 
 

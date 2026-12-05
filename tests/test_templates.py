@@ -24,10 +24,13 @@ def test_starter_parses(tmp_path: Path) -> None:
     path = tmp_path / "claudex.toml"
     path.write_text(_template("claudex.toml"), encoding="utf-8")
     loaded = config.load_config(path)
-    for name in loaded.profiles:
-        result = config.profile_defaults(loaded, name)
-        assert set(result.refs) == set(config.TIERS), name
-        assert result.unresolved == {}
+    assert set(loaded.profiles) == {"daily", "sub"}
+    for name, profile in loaded.profiles.items():
+        assert tuple(profile.tiers) == config.TIERS, name
+    # 起步文件的 menu 两种写法各有一例：来源名与模型引用
+    menu = loaded.profiles["daily"].menu
+    assert any("/" in item for item in menu)
+    assert any("/" not in item for item in menu)
 
 
 def test_starter_covers_every_key() -> None:
@@ -83,6 +86,9 @@ def test_completion_knows_commands_and_options() -> None:
         (["claudex", "--fast", "--profile", "d"], ["daily"]),
         (["claudex", "models", "--pro"], ["--profile"]),
         (["claudex", "--pro"], ["--profile"]),
+        (["claudex", "profile", ""], ["reset"]),
+        (["claudex", "profile", "reset", ""], ["daily", "sub", "--all"]),
+        (["claudex", "profile", "reset", "-"], ["--all"]),
     ],
 )
 def test_completion_profile_names(
@@ -107,6 +113,48 @@ def test_completion_profile_names(
         env={**os.environ, "CLAUDEX_CONFIG_DIR": str(roots.config)},
         timeout=10,
     )
+    assert result.stdout.split() == expected
+
+
+def test_completion_refs_from_models_output(
+    roots: Roots, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """补全从 claudex models 的文本输出里只取模型一行的引用，不取 profile 的各行。"""
+    roots.config.mkdir(mode=0o700)
+    (roots.config / "claudex.toml").write_text(_template("claudex.toml"), "utf-8")
+    assert cli.main(["models"]) == 0
+    output = tmp_path / "models.txt"
+    output.write_text(capsys.readouterr().out, encoding="utf-8")
+    assert "  主模型：" in output.read_text(encoding="utf-8")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claudex"
+    fake.write_text(f"#!/bin/sh\ncat {shlex.quote(str(output))}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    script = tmp_path / "completion.bash"
+    script.write_text(_template("completion.bash"), encoding="utf-8")
+    driver = (
+        f"source {shlex.quote(str(script))}\n"
+        "COMP_WORDS=(claudex --opus '')\n"
+        "COMP_CWORD=2\n"
+        "_claudex\n"
+        'printf "%s\\n" "${COMPREPLY[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", driver],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        timeout=10,
+    )
+    # 网关没有运行、也没有缓存：清单只有配置里列明了 models 的来源的模型
+    loaded = config.load_config(roots.config / "claudex.toml")
+    expected = [
+        f"{source.name}/{upstream}"
+        for source in loaded.sources.values()
+        for upstream in source.models or ()
+    ]
     assert result.stdout.split() == expected
 
 

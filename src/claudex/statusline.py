@@ -364,10 +364,9 @@ def settle(
             model = _record_model(payload, record)
             cost = _response_cost(model, _dict(usage))
             if cost is not None:
+                # 单价一律取自 OpenRouter 目录的条目，是按标价折算的估算（设计 1.6）
                 total_value = (total_value or 0.0) + cost
-                estimated = estimated or (
-                    model is not None and model["source_type"] != "openrouter"
-                )
+                estimated = True
             _write_state(
                 path,
                 {"last": fingerprint, "total": total_value, "estimated": estimated},

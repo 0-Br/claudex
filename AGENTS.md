@@ -30,7 +30,7 @@ claudex 以一份专用的启动设置运行 Claude Code，将模型请求经本
 | 改了哪些目录就运行哪些测试 | 全量只需十几秒，任何改动都运行全量；定向的命令只在反复调试一个模块时使用。类型检查每次都对整个项目运行 |
 | 怎样检查与格式化 | `ruff check .` 与 `ruff format --check .`，规则集在仓库的 `ruff.toml`；`basedpyright --pythonpath .venv/bin/python`，standard 档，配置在 `pyproject.toml`；补全脚本 `shellcheck -x src/claudex/templates/completion.bash` 与 `shfmt -d -ln bash -i 2 -ci -bn src/claudex/templates/completion.bash`。都以零问题为准。ruff 与 basedpyright 不在项目环境里，使用 PATH 上的命令 |
 | 查引用时检索哪些目录 | `src/claudex/`（包括 `templates/`）、`tests/`、`examples/`、`docs/`、`README.md` 与本文件；扩展名 `.py`、`.md`、`.toml`、`.yaml`、`.json`、`.bash` |
-| 本机配置与数据在哪里 | 配置目录 `~/.config/claudex/`（`claudex.toml`、两份片段与 key 文件，由使用者维护）；数据目录 `~/.local/share/claudex/`（网关的 OAuth 凭据）；状态目录 `~/.local/state/claudex/`（网关配置、进程记录、会话的启动设置与记录、额度缓存、视图目录）；缓存目录 `~/.cache/claudex/`。各自先读取 `CLAUDEX_*_DIR`，前四个再读取对应的 `XDG_*_HOME`。claudex 依赖使用者的 Claude 配置目录（`CLAUDE_CONFIG_DIR` 或 `~/.claude`），只读取，不写入其中的用户设置 |
+| 本机配置与数据在哪里 | 配置目录 `~/.config/claudex/`（`claudex.toml`、两份片段与 key 文件，由使用者维护）；数据目录 `~/.local/share/claudex/`（网关的 OAuth 凭据）；状态目录 `~/.local/state/claudex/`（网关配置、进程记录、会话的启动设置与记录、额度缓存、各 profile 记住的主模型 `profiles.json`、视图目录）；缓存目录 `~/.cache/claudex/`。各自先读取 `CLAUDEX_*_DIR`，前四个再读取对应的 `XDG_*_HOME`。claudex 依赖使用者的 Claude 配置目录（`CLAUDE_CONFIG_DIR` 或 `~/.claude`），只读取，不写入其中的用户设置 |
 
 ## 只能用指定的办法修改的内容
 

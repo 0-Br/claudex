@@ -1,15 +1,16 @@
 # claudex
 
-claudex launches Claude Code through a local CLIProxyAPI gateway, so the models Claude Code requests by the names fable, opus, sonnet and haiku can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources, marks each model with one of those four levels, and groups models into profiles; the profile you start with decides which model answers each level. claudex generates the gateway configuration, starts the gateway when needed, fills Claude Code's `/model` picker with every model it can reach, and shows the effective reasoning effort, estimated cost and subscription quota in the status line. claudex sessions share your normal Claude Code configuration (transcripts, rules, skills, subagents, hooks, plugins) and never write to your user settings. It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
+claudex launches Claude Code through a local CLIProxyAPI gateway, so the models Claude Code requests by the names fable, opus, sonnet and haiku can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources and defines profiles; a profile names the model for each of the four levels and for the main session, plus the models to list in Claude Code's `/model` picker. claudex generates the gateway configuration, starts the gateway when needed, remembers the main model you save in `/model` for each profile, and shows the effective reasoning effort, an estimated cost and subscription quota in the status line, with the Artificial Analysis intelligence index (as republished by OpenRouter) in the model list. claudex sessions share your normal Claude Code configuration (transcripts, rules, skills, subagents, hooks, plugins) and never write to your user settings. It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
 
 ## 1. 这是什么
 
 claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回环地址上的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 网关（一个开源的模型 API 代理程序）转到您选定的后端。claudex 能做的事：
 
-- Claude Code 按 fable、opus、sonnet、haiku 四个名字请求模型，本文把这四个名字称为“级别”。您在配置里给模型标上级别，把模型编成 profile；启动时选一个 profile，它决定四个级别各使用哪个模型。`/model` 里列出全部接入的模型，您可以随时切换。
+- Claude Code 按 fable、opus、sonnet、haiku 四个名字请求模型，本文将这四个名字称为“级别”。profile 写明主会话与四个级别各使用哪个模型，以及 `/model` 里另外列出哪些模型；启动时选一个 profile。级别只是 profile 里的位置，同一个模型在不同的 profile 里可以放在不同的级别，也可以同时占几个级别。
+- 会话里在 `/model` 按回车保存的主模型，按 profile 记住，下一次使用同一个 profile 启动时从这个主模型开始；`/effort` 保存的推理强度按模型记住。
 - 模型的显示名、上下文长度与支持的推理档位由 claudex 在运行时取得，配置里只写选择。
 - 后端不支持所选的推理档位时，按固定的规则换成不超过它的最高一档，并在状态栏里显示实际使用的档位。
-- 状态栏显示按 OpenRouter 标价折算的费用，以及订阅来源的额度。
+- 状态栏显示按 OpenRouter 标价折算的参考费用与订阅来源的额度；`/model` 与 `claudex models` 显示 Artificial Analysis 的智能指数，取自 OpenRouter 的目录，只作参考。
 - 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、`CLAUDE.md` 与规则、skill、subagent、hook、插件都是同一份；claudex 不改写您的用户设置。
 
 本项目处在 0.x 阶段：配置的格式、命令与文件的布局可能在任何一次发布里改变，不承诺向后兼容。
@@ -56,19 +57,15 @@ claudex gateway install      # 下载最新的正式发布，核对校验和，�
 type = "openrouter"
 models = ["vendor/model-c", "vendor/model-d"]
 
-[models."or/vendor/model-d"]
-tier = "fable"
-
-[models."or/vendor/model-c"]
-tier = "sonnet"
-
 [profiles.daily]
-sources = ["or"]
+main = "or/vendor/model-d"
+fable = "or/vendor/model-d"
 opus = "or/vendor/model-d"
+sonnet = "or/vendor/model-c"
 haiku = "or/vendor/model-c"
 ```
 
-fable 级与 sonnet 级各有一个标了这个级别的成员，自动取它；opus 级与 haiku 级没有，写明用哪个。写明的这两个模型自身的级别是 fable 与 sonnet，与所在的级别不同，所以算借用：照常运行，`claudex models` 与 `claudex doctor` 会把它们标为借用。
+主会话、fable 级与 opus 级使用 `model-d`，sonnet 级与 haiku 级使用 `model-c`。只有一个 profile 时它就是默认的 profile；没有写 `menu`，`/model` 里只列出这两个模型。
 
 写入 key，然后启动：
 
@@ -83,7 +80,7 @@ claudex                        # 启动一个 Claude Code 会话
 
 | 文件 | 内容 |
 | --- | --- |
-| `claudex.toml` | 来源、逐模型的例外与级别、profile、状态栏，必需 |
+| `claudex.toml` | 来源、逐模型的例外、profile、状态栏，必需 |
 | `gateway.extra.yaml` | 可选，并入生成的网关配置，CLIProxyAPI v8 的原生格式 |
 | `claude.extra.json` | 可选，作为 Claude Code 启动设置的基底，Claude Code 设置文件的原生格式 |
 | `client.key`、`management.key` | 网关的下游 key 与管理密钥，由 `claudex init` 生成 |
@@ -117,27 +114,23 @@ models = ["model-e", "model-f"]
 context = 256000
 efforts = ["low", "high"]
 name = "Model F"
-price = "vendor/model-f"
-tier = "sonnet"                  # 模型的级别：fable、opus、sonnet、haiku 之一
+catalog = "vendor/model-f"       # 对应的 OpenRouter 目录条目：参考单价与分数取自它
 
-[models."sub/model-b"]
-tier = "opus"
-
-[models."or/vendor/model-d:floor"]
-tier = "fable"
-
-[models."or/vendor/model-c"]
-tier = "haiku"
-
-[profiles.daily]                 # 成员都由 models 列出，四个级别各有一个，自动取得
-models = ["or/vendor/model-d:floor", "sub/model-b", "plan/model-f", "or/vendor/model-c"]
-
-[profiles.sub]                   # 成员是来源 sub 的全部模型，再加上写明的默认
-sources = ["sub"]
-main = "opus"                    # 可选：主模型取哪一个级别的默认，缺省 fable
+[profiles.daily]                 # 五个位置都必填，各写一个模型引用
+main = "sub/model-b"             # 主会话的起点
 fable = "or/vendor/model-d:floor"
+opus = "sub/model-b"             # 同一个模型可以占几个位置
 sonnet = "plan/model-f"
 haiku = "or/vendor/model-c"
+menu = ["plan", "sub/model-a"]   # 可选：/model 里另外列出的来源或模型
+
+[profiles.sub]
+main = "sub/model-b"
+fable = "sub/model-b"
+opus = "sub/model-b"
+sonnet = "plan/model-f"
+haiku = "or/vendor/model-c"
+menu = ["sub"]
 
 [statusline]                     # 可选
 renderer = "my-statusline"
@@ -149,31 +142,30 @@ extras = "line"                  # 可选，取 line 或 slots，缺省 line
 - 顶层只接受 `compact_factor`、`default_profile`、`gateway`、`sources`、`models`、`profiles`、`statusline`。任何一层出现不认识的键都报错，并指出键的位置。
 - 来源名取 `[a-z0-9-]+`。订阅来源不写 `models` 时取网关给出的这个通道的全部文本模型；写 `models` 时只取所列的；写 `exclude` 时从全部里去掉匹配的，支持 `*` 通配。通用来源必须写 `models`，`openai` 与 `anthropic` 类还要写 `base_url`。
 - 模型引用写作 `<来源名>/<上游的模型 id>`，在第一个 `/` 处切开。
-- `[models."<引用>"]` 的键都是例外，只在自动取到的值不对或者取不到时写：`context` 是上下文长度；`efforts` 是受支持的推理档位，取 `low`、`medium`、`high`、`xhigh`、`max` 的子集，空列表表示不支持推理档位；`name` 是显示名；`price` 是计价时借用的 OpenRouter 目录条目；`input` 是接受的输入类型，只用于 `openrouter` 与 `openai` 类来源；`behaves_as` 让 Claude Code 按某个 Claude 型号的规格对待这个模型；`tier` 是模型的级别，取 `fable`、`opus`、`sonnet`、`haiku` 之一。级别只写在配置里，claudex 不按模型名推断。没有级别的模型照常进清单，可以在 `/model` 里选，也可以用启动选项临时放进某个级别，但不能成为 profile 某个级别的默认。
-- `[profiles.<名>]` 是一组模型，名字取 `[a-z0-9-]+`。可以写的键：`sources`（来源名的列表），`models`（模型引用的列表），`main`（主模型取哪一个级别的默认，缺省 `fable`），以及 `fable`、`opus`、`sonnet`、`haiku`（这个级别写明的默认，一个模型引用）。成员是三者的并集：`sources` 所列来源的模型（受这个来源的 `models` 与 `exclude` 的选择）、`models` 所列的模型与写明的默认；三种写法都没有写时报错。
+- `[models."<引用>"]` 的键都是例外，只在自动取到的值不对或者取不到时写：`context` 是上下文长度；`efforts` 是受支持的推理档位，取 `low`、`medium`、`high`、`xhigh`、`max` 的子集，空列表表示不支持推理档位；`name` 是显示名；`catalog` 是这个模型对应的 OpenRouter 目录条目，参考单价与分数都取自它；`input` 是接受的输入类型，只用于 `openrouter` 与 `openai` 类来源；`behaves_as` 让 Claude Code 按某个 Claude 型号的规格对待这个模型。
+- `[profiles.<名>]` 写明这一次怎样使用模型，名字取 `[a-z0-9-]+`。`main`、`fable`、`opus`、`sonnet`、`haiku` 五个键都必填，各是一个模型引用：`main` 是主会话的起点，其余四个是四个级别各自使用的模型。同一个模型可以出现在几个键里。级别只存在于 profile 里，模型本身没有级别。
+- `menu` 可选，是一个非空的列表，列出 `/model` 里另外可见的模型：每一项是来源名或模型引用，含 `/` 的是模型引用，不含的是来源名；来源名表示这个来源在清单里的全部模型。
 - 至少要有一个 profile。只有一个时它就是默认的 profile；有两个以上时必须写 `default_profile`。
 
-每个级别的默认按下面的办法从配置确定，不看网关此刻给出哪些模型：
-
-1. profile 写明了这个级别，就取写明的模型。这个模型必须在 `[models]` 里带级别；它的级别与这个级别不同时叫作“借用”，照常运行，`claudex models` 与 `claudex doctor` 标出借用。
-2. 没有写明时，取成员里标为这个级别的模型。恰好一个时取它；一个也没有，或者有几个时报错，请您在 profile 里写明用哪一个。claudex 不替您挑。
-3. 主模型取 `main` 那个级别的默认。
-
-配置有语法错误、不认识的键、不合规则的取值、模型引用或 `sources` 指向配置里没有的来源、`main` 或 `tier` 不是级别名、`default_profile` 不是已有的 profile，或者 profile 没有成员时，claudex 在任何网络请求之前报错，不启动会话。所选的 profile 有一个级别定不出默认时同样在网络请求之前报错；其他 profile 的这类问题不拦启动，由 `claudex doctor` 报告。
+下面的错误在任何网络请求之前报错，不启动会话，报错写明位置与改法：语法错误；不认识的键；不合规则的取值；profile 缺了五个键之一；模型引用或 `menu` 指向配置里没有的来源；profile 引用了来源已经排除的模型（通用来源的 `models` 里没有这个模型，或者订阅来源写了 `models` 而其中没有这个模型、或者这个模型被 `exclude` 匹配）；`default_profile` 不是已有的 profile。旧版本的写法（模型条目里的 `tier` 与 `price`，profile 里的 `sources`、`models`，把 `main` 写成级别名，顶层的 `[tiers]`）各有专门的报错，写明 0.4 的写法。
 
 ### 5.3 模型的元数据
 
-每个模型都有五项元数据，每一项都按下表的次序取第一个有值的。取不到某一项不是错误：没有上下文长度的模型按 Claude Code 缺省的窗口运行，没有计价条目的模型不显示费用。`claudex doctor` 逐个列出缺了哪一项。
+每个模型都有五项元数据，每一项都按下表的次序取第一个有值的。取不到某一项不是错误：没有上下文长度的模型按 Claude Code 缺省的窗口运行，没有目录条目的模型不显示费用与分数。`claudex doctor` 逐个列出缺了哪一项。
 
 | 元数据 | 取值的次序 |
 | --- | --- |
 | 显示名 | 配置里的 `name`；网关的模型定义或 OpenRouter 目录里的名字；模型的 id |
 | 上下文长度 | 配置里的 `context`；订阅来源取网关的模型定义；`openrouter` 类来源取目录；其余没有 |
 | 推理档位 | 配置里的 `efforts`；订阅来源取网关的模型定义；`openrouter` 类来源取目录写明的档位；其余没有 |
-| 计价条目 | 配置里的 `price`；`openrouter` 类来源取模型 id 去掉 `:` 之后的变体后缀；其余没有 |
+| 目录条目（参考单价与分数） | 配置里的 `catalog`；`openrouter` 类来源取模型 id 去掉 `:` 之后的变体后缀；其余没有 |
 | 输入类型 | 配置里的 `input`；其余没有 |
 
-网关的模型定义与 OpenRouter 目录各缓存 24 小时；在线取不到时使用缓存，不论缓存有多旧。
+目录条目没有来源一级的对应规则：直连的来源与 OpenRouter 上的名字往往不同（例如版本后缀），claudex 不按名字猜测，要显示费用与分数的模型逐个写 `catalog`。
+
+分数是这个条目的 `benchmarks.artificial_analysis.intelligence_index`，即 [Artificial Analysis](https://artificialanalysis.ai)（一家独立的模型评测机构）的智能指数，由 OpenRouter 在目录里转载。一个模型只有一个值，不区分推理档位，只作参考；目录里没有就不显示。
+
+网关的模型定义与 OpenRouter 目录各缓存 24 小时；在线取不到时使用缓存，不论缓存有多旧。没有分数字段的旧格式目录缓存当作过期。
 
 ### 5.4 两份片段
 
@@ -186,7 +178,7 @@ extras = "line"                  # 可选，取 line 或 slots，缺省 line
 ```bash
 claudex                              # 用默认的 profile 启动
 claudex --profile sub                # 这一次用 profile sub
-claudex --model opus                 # 主模型取 opus 级的默认，四个级别不变
+claudex --model opus                 # 主模型取这一次 opus 级上的模型，四个级别不变
 claudex --model sub/model-b          # 主模型取这个模型
 claudex --sonnet or/vendor/model-c   # 只这一次把 sonnet 级换成这个模型
 claudex --all plan/model-e           # 四个级别与主模型都取这个模型
@@ -199,18 +191,33 @@ claudex 只在完全识别输入时才启动会话：第一个参数是命令名
 | 启动选项 | 作用（只对这一次启动生效） |
 | --- | --- |
 | `--profile <名>` | 这一次用这个 profile；不写时用默认的 profile。名字不存在是用法错误，报错列出已有的 profile |
-| `--model <级别名或模型引用>` | 主模型取所选 profile 这个级别的默认，或者取这个模型；四个级别不变 |
-| `--fable <模型引用>`，`--opus`、`--sonnet`、`--haiku` 同形 | 这个级别换成所给的模型；被换掉的级别不再要求 profile 定得出默认 |
-| `--all <模型引用>` | 四个级别与主模型都取这个模型，不确定任何默认；不与 `--model` 与四个级别的选项同用，可以与 `--profile` 同用 |
+| `--model <级别名或模型引用>` | 主模型取这一次所给级别上的模型，或者取这个模型；四个级别不变 |
+| `--fable <模型引用>`，`--opus`、`--sonnet`、`--haiku` 同形 | 这个级别换成所给的模型 |
+| `--all <模型引用>` | 四个级别与主模型都取这个模型；不与 `--model` 与四个级别的选项同用，可以与 `--profile` 同用 |
 | `--fast` | 这一次会话里落到 Codex 来源的请求使用 Fast |
 
-启动选项给出的模型不要求有级别，也不要求是 profile 的成员。所选的 profile 缺了某个级别时，用 `--<级别>` 临时替换就能启动。
+启动选项给出的模型可以是清单里的任何模型，不受 `menu` 限制。
 
-启动的次序：读取并校验配置与两份片段；按所选的 profile 与启动选项确定四个级别与主模型（第 5.2 节）；按需生成网关配置，网关没有运行时拉起它；取得模型的清单与元数据；核对这一次用到的模型在清单里；同步视图目录（第 8 节）；写出启动设置，然后运行 `claude`。
+主模型按下面的次序取第一个有的：`--model` 或 `--all`；所选 profile 记住的主模型（下面的“记住主模型”），前提是它此刻可用；profile 的 `main`。启动时打印一行，写明这一次的 profile、主模型及其来由（启动选项、上次保存或 `main`），以及主模型保存过的推理强度（没有保存过时写“缺省”），例如 `claudex：这一次：profile daily · 主模型 sub/model-b（上次保存） · 推理强度 medium`。
 
-`/model` 只列清单里的模型，次序是：主模型；四个级别这一次所用的模型；所选 profile 的其余成员，按 fable、opus、sonnet、haiku、无级别分组；其余模型按来源排列。每一行都写明显示名、来源、来源类型、模型的级别，以及它是哪个级别的默认、是不是主模型；被启动选项换进来的模型写成这一次的替换，例如“这一次的 opus 级”。成员不在清单里时不列出，也不拦启动，除非它是这一次用到的模型。只写 `--all` 时，`/model` 按默认的 profile 分组。会话里在 `/model` 里切换照常生效，但按回车保存的选择不会带到下一次启动：主模型每次都由 profile 与启动选项决定。
+启动的次序：读取并校验配置与两份片段；读出上一次会话在 `/model` 里保存的模型并记录（下面的“记住主模型”）；按所选的 profile 与启动选项确定四个级别与主模型；按需生成网关配置，网关没有运行时拉起它；取得模型的清单与元数据；核对这一次用到的模型在清单里；同步视图目录（第 8 节）；写出启动设置，然后运行 `claude`。
 
-下面几种情形中止启动，报错写明原因与解决的办法：配置的结构错误；所选的 profile 有一个级别定不出默认（被启动选项替换的级别不算）；这一次的四个级别、主模型或启动选项给出的模型不在清单里（列出相近的模型与临时替换的写法）；这些模型所在的通用来源缺少 key 文件，或者 key 文件的权限、格式不对；数据目录不存在；您的 Claude 配置目录不存在，或者您的用户设置有内容而不能解析；网关的二进制不存在、端口被别的程序占用、正在运行的网关所用的端口与配置不同，或者网关在限定的时间内没有就绪；`claude` 不在 `PATH` 上，或者 `claudex-client-key` 找不到。其余的问题不拦启动，由 `claudex doctor` 报告，例如其他 profile 定不出默认、profile 里不当默认的成员所在来源的 key 有问题、借用与没有级别的模型。
+`/model` 只列出下面这些模型，依次为：主模型；fable、opus、sonnet、haiku 四个级别这一次所用的模型；`menu` 各项按书写的次序，来源展开成这个来源在清单里的模型。同一个模型只列一次，说明里写出这个模型这一次担任的全部角色（例如“主模型”“opus 级”“这一次的 opus 级”）、来源与来源类型，有分数时写“AA <智能指数>”。`menu` 里此刻不在清单的模型不列出，由 `claudex doctor` 报告。在会话的 `/model` 里切换照常生效；按回车保存的选择按下面的规则记住。
+
+**记住主模型**。在会话的 `/model` 里选一行并按回车，Claude Code 将这个选择存入 claudex 一侧的设置副本（第 8 节）；按 `s` 只对这一场会话生效，不保存。下一次启动 claudex 时，claudex 在视图目录的锁之下读出这次保存，按下面的规则记入状态目录的 `profiles.json`：
+
+- 恰好只有一个 profile 的五个位置或 `menu` 含有这个模型，就记在那个 profile 名下，下一次使用这个 profile 启动时主模型从这个模型开始；
+- 有几个 profile 含有这个模型、一个都没有，或者保存的是 `/model opus` 这类级别名（只表示那一场会话的某个级别，对应不到具体的模型）时，不记录，启动时提示一行；
+- 在 `/model` 里选 Default 一行时，Claude Code 删去保存的值，与“没有保存”无法区分，已有的记录不变；
+- 记住的主模型此刻不可用（所在的来源缺少 key、不在清单里，或者已经不在这个 profile 的五个位置与 `menu` 里）时，这一次从 `main` 开始并提示一行，记录保留，下一次照常使用；
+- 您改了这个 profile 的 `main` 时，记录删去，提示一行；
+- `claudex profile reset <名>` 删去一个 profile 的记录，`claudex profile reset --all` 删去全部；还没有被读出的保存属于被重置的 profile 时（`--all` 时不论属于谁），一并去掉，所以下一次启动从 `main` 开始。
+- 订阅来源的模型 id 与来源名无关，几个订阅来源可能有同名的 id，所以订阅来源的保存按网关模型定义的缓存判断属于哪个来源；缓存还没有建立（例如刚删去缓存目录）时不记，正常启动一次之后恢复。
+- `profiles.json` 读不出时，这一次从 `main` 开始，提示一行，写明文件的位置与删去它的办法，不中止启动。
+
+两场会话在下一次启动之前先后保存时，只留下最后一次保存。几个 profile 共用的模型不能靠回车记住，请使用 `--model` 或者修改 `main`。
+
+下面几种情形中止启动，报错写明原因与解决的办法：配置的结构错误；这一次的四个级别、主模型或启动选项给出的模型不在清单里（列出相近的模型与临时替换的写法，记住的主模型除外，它回到 `main`）；这些模型所在的通用来源缺少 key 文件，或者 key 文件的权限、格式不对；数据目录不存在；您的 Claude 配置目录不存在，或者您的用户设置有内容而不能解析；网关的二进制不存在、端口被别的程序占用、正在运行的网关所用的端口与配置不同，或者网关在限定的时间内没有就绪；`claude` 不在 `PATH` 上，或者 `claudex-client-key` 找不到。其余的问题不拦启动，由 `claudex doctor` 报告，例如其他 profile 用到的模型不在清单里、只被 `menu` 用到的来源，其 key 有问题。
 
 ## 7. 推理强度
 
@@ -222,6 +229,7 @@ Claude Code 有 `low`、`medium`、`high`、`xhigh`、`max` 五个推理档位�
 - `claudex models` 对每个模型列出受支持的档位与五个档位各自的换算结果。
 - 配置里写 `efforts = []` 时，网关不向上游发送档位，状态栏不显示档位。这只对通用来源成立：订阅来源的模型不在网关配置里，档位照常发出，状态栏显示原来的档位并加问号。
 - 取不到档位集合的模型，档位原样发给上游；可以使用 `claudex probe` 探测之后写入 `[models]`。
+- 会话里 `/effort` 保存的档位，Claude Code 按模型的 id 存入 claudex 一侧的设置副本（第 8 节），claudex 保留这个档位：每个模型各记各的档位，同一个模型在几个 profile 里共用。带 `behaves_as` 的模型同样按自己的 id 保存，不会落到所写的 Claude 型号上。从没保存过档位的模型按 Claude Code 的缺省发送：不带 `behaves_as` 的是 `high`，带的取所写 Claude 型号的缺省。`claude.extra.json` 里为某个模型写的档位压过会话里保存的档位。
 
 ## 8. 与普通 Claude 会话的关系
 
@@ -231,7 +239,7 @@ claudex 的会话与您直接运行 `claude` 启动的会话（以下简称普�
 
 - 每一份 Claude 配置各有一个视图目录，在 claudex 状态目录的 `claude-view/` 下。视图目录里，您 Claude 配置目录（`CLAUDE_CONFIG_DIR` 所指的目录，没有设置时是 `~/.claude`）的每个条目、以及配套的 `.claude.json`，各有一个同名的链接；只有 `settings.json` 由 claudex 写出。
 - 视图目录的 `settings.json` 是您的用户设置去掉模型一类的键（`model`、`availableModels`、`modelOverrides`、`modelPicker`、`apiKeyHelper`、`env` 里的 `ANTHROPIC_*`）之后，再叠加上 claudex 一侧的改动。
-- 在 claudex 的会话里存入用户设置的内容（例如权限规则）只在 claudex 一侧生效，下一次启动时保留；要让普通会话也使用这些内容，请您自己写入用户设置。`/model` 与 `/effort` 的保存不保留。
+- 在 claudex 的会话里存入用户设置的内容（例如权限规则，以及 `/effort` 按模型保存的档位）只在 claudex 一侧生效，下一次启动时保留；要让普通会话也使用这些内容，请您自己写入用户设置。`modelSettings` 按模型逐条比较：您在普通会话里给 Claude 型号保存档位，与 claudex 一侧给网关模型保存的档位互不影响。`/model` 回车保存的模型不留在设置副本里，claudex 在下一次启动时读出它、按 profile 记住（第 6 节）。
 - 您在用户设置里的新改动，下一次启动 claudex 时流入 claudex 一侧。同一项设置两边都改过而取值不同时，以您的用户设置为准，claudex 一侧的改动丢弃，启动时提示一行（只写设置项的名字，不写取值）。列表按逐条的新增与删去处理，两边改了不同的条目时各自生效。
 - 要放弃 claudex 一侧的全部设置改动，删去视图目录里的 `settings.json`，下一次启动照您的用户设置重新写出；`claudex doctor` 写出这个 `settings.json` 的完整路径。
 - Claude Code 在视图目录里新建的真实文件或目录，下一次启动时整个并入您的 Claude 配置目录、在原处换成链接，并入不覆盖已有的内容；不能并入的（例如您的配置里已有同名的文件）留在原处，启动时提示一行，`claudex doctor` 写明是哪一种情形。处理的办法是比较两份，将要留的内容放入您的配置，再删去视图目录里的那一份。
@@ -250,7 +258,8 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 | --- | --- |
 | `claudex init` | 建立配置目录、数据目录与其中的 `auth/`，生成两枚本机 key，写出起步的 `claudex.toml`；已有的文件不覆盖 |
 | `claudex doctor [--fix] [--json]` | 分节的诊断（第 10 节） |
-| `claudex models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]` | 列出各来源的模型、元数据、模型的级别与推理档位的换算，标明数据出自在线还是缓存；标出默认 profile 四个级别的默认与借用，定不出的级别标为“定不出”并写明原因，带 `--profile` 时改为标出那个 profile 的；带 `--upstream` 时列出一个通用来源的上游实际提供的模型 |
+| `claudex models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]` | 列出各来源的模型、元数据、推理档位的换算与智能指数，标明数据出自在线还是缓存；标出默认 profile 的五个位置、`menu` 与记住的主模型，带 `--profile` 时改为标出那个 profile 的；带 `--upstream` 时列出一个通用来源的上游实际提供的模型 |
+| `claudex profile reset <名>`、`claudex profile reset --all` | 删去一个 profile 或全部 profile 记住的主模型（第 6 节）；配置里已经没有、只留有记录的 profile 名同样可以删去 |
 | `claudex quota [--refresh] [--json]` | 订阅额度与余额（第 11 节） |
 | `claudex key set <来源名>` | 从标准输入读入通用来源的 key |
 | `claudex login <来源名>` | 订阅来源的 OAuth 登录，凭据由网关写入数据目录的 `auth/` |
@@ -269,10 +278,10 @@ claudex 对您的 Claude 配置只有上面这一种写入，任何时候都不�
 | 节 | 检查的内容 |
 | --- | --- |
 | 配置 | `claudex.toml` 与两份片段能否解析；0.1 留下的文件 |
-| key 与登录 | 各 key 文件是否存在、权限与格式；各订阅来源有没有凭据 |
+| key 与登录 | 各 key 文件是否存在、权限与格式（被某个 profile 的五个位置用到的来源有问题记为问题，只被 `menu` 用到的记为提醒）；配置目录里没有对应来源的 key 文件；各订阅来源有没有凭据，以及网关里没有对应订阅来源的凭据（经网关的管理接口核对，网关没有运行时写“没有核对”；只报告，不删除） |
 | 网关 | 二进制与版本；进程与端口；健康检查；生成的配置是否与输入一致 |
 | 模型 | 各来源的数据出自哪一层；清单之外的引用；缺少元数据的模型 |
-| profile | 逐个 profile 确定四个级别的默认，核对它们在不在清单里（定不出或不在清单里是问题，借用是说明，这些都不拦启动）；主模型是谁；清单里没有级别的模型 |
+| profile | 逐个 profile 列出五个位置与 `menu`，标出不在清单里的模型（不拦启动）；各 profile 记住的主模型；配置里已经删去、只剩记录的 profile |
 | Claude Code | `claude` 是否在 `PATH` 上及其版本；状态栏的渲染器能否运行 |
 | 视图 | 视图目录里的链接是否完整；没能并入您配置的条目与处理的办法；claudex 一侧的设置改动（只写键的路径与改动的种类）；您的用户设置里的 `model` 是不是网关的模型 id；用户设置里有没有从主目录启动时会作为项目设置生效的模型一类的键 |
 
@@ -300,7 +309,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 
 没有渲染器，或者渲染器失败、超时、没有输出时，适配器自己输出一行（显示名、推理强度与费用）代替，并按 `line` 的办法另起一行写出特有的内容。
 
-**费用**按模型的计价条目在 OpenRouter 目录里的单价计算，缓存的读写按目录里缓存的单价计入。模型不在 `openrouter` 类来源上时，结果是按标价折算的等价花费，状态栏标明是估算。状态栏只结算主对话的每一次响应，所以显示的是会话花费的下限。
+**费用**按模型对应的 OpenRouter 目录条目（第 5.3 节）的单价计算，缓存的读写按目录里缓存的单价计入，一律标明是估算（`slots` 里 `cost_prefix` 为“≈”）。它是参考价：订阅来源不按 token 计费，结果是这些用量按标价值多少；`openrouter` 类来源的实际扣费取决于每次请求落到哪家托管商，可能与目录里的单价不同；直连的来源按各自的价目计费。没有目录条目的模型不显示费用。状态栏只结算主对话的每一次响应，所以显示的是会话花费的下限。
 
 **额度**由 `claudex quota` 读取：Codex 来源的用量窗口与 credits，以及网关最近一次记下的图像额度信号；Antigravity 来源的额度；`openrouter` 类来源的账户余额。订阅来源的额度经网关的管理接口以已存的凭据代发请求取得。Antigravity 的额度按模型家族分组，每组都有 5 小时与每周两个桶，桶里不列出模型，所以当前模型在 Antigravity 来源上时，状态栏显示这个来源的全部桶，窗口名带组名。结果写入额度缓存，某个来源失败时保留上一次成功的数据；状态栏只读缓存，缓存比 60 秒更旧时在后台刷新一次。
 
@@ -321,7 +330,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | --- | --- | --- | --- |
 | 配置目录 | `~/.config/claudex/` | `CLAUDEX_CONFIG_DIR` | `claudex.toml`，两份片段，key 文件 |
 | 数据目录 | `~/.local/share/claudex/` | `CLAUDEX_DATA_DIR` | 网关的 OAuth 凭据目录 `auth/` |
-| 状态目录 | `~/.local/state/claudex/` | `CLAUDEX_STATE_DIR` | 网关配置、进程记录与锁、网关日志、启动设置与会话记录、额度缓存、费用结算状态、视图目录的根 `claude-view/` |
+| 状态目录 | `~/.local/state/claudex/` | `CLAUDEX_STATE_DIR` | 网关配置、进程记录与锁、网关日志、启动设置与会话记录、额度缓存、费用结算状态、各 profile 记住的主模型 `profiles.json`、视图目录的根 `claude-view/` |
 | 缓存目录 | `~/.cache/claudex/` | `CLAUDEX_CACHE_DIR` | 网关模型定义与 OpenRouter 目录的缓存 |
 | 网关的各个版本 | `~/.local/lib/cliproxyapi/` | `CLAUDEX_GATEWAY_DIR` | 每个版本一个子目录 |
 | 网关的链接 | `~/.local/bin/` | `CLAUDEX_BIN_DIR` | 指向当前版本二进制的链接 `cli-proxy-api` |
@@ -332,32 +341,35 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 
 ## 14. 升级
 
-### 14.1 从 0.2 升级
+升级与改写配置要在同一步做完：重装 0.4 之后、改写配置之前，claudex 的每个命令都在读配置时报错，状态栏后台刷新额度的命令也一样，额度会停在旧的缓存上。
 
-0.3 去掉了 0.2 的 `[tiers]` 表，改为在模型上标级别、由 profile 决定四个级别的默认。配置里出现 `[tiers]` 时报错，并写明新的写法。
+### 14.1 从 0.3 升级
 
-| 内容 | 变化 | 升级之后要做的事 |
-| --- | --- | --- |
-| `claudex.toml` | `[tiers]` 换成 `[profiles.<名>]`；`[models]` 新增 `tier`；顶层新增 `default_profile` | 按表下的两步改写 |
-| 启动的写法 | 新增 `--profile <名>`；`--all` 可以与 `--profile` 同用 | 无 |
-| `claudex models --json` | 每个模型的 `tiers` 改为 `defaults`（它是哪几个级别的默认），新增 `tier` 与 `borrowed`；顶层新增 `profile` 与 `unresolved` | 读取这份输出的脚本改用新的键 |
-| `claudex doctor` | “四档”一节改为“profile”，逐个 profile 核对 | 无 |
-| 启动设置、会话记录、网关配置、状态栏的输入 | 不变 | 无 |
-
-改写 `claudex.toml` 的两步：
-
-1. 把 `[tiers]` 改写成一个 profile，例如 `[profiles.default]`，四个级别的键与 `main` 原样搬进去。
-2. 给这四个模型在 `[models."<引用>"]` 里各写 `tier`。模型的级别与所在的键不同时算借用，照常运行。只做第一步时，启动报“写明的默认没有级别”。
-
-之后要改由成员自动取得默认，先用 `sources` 或 `models` 列出成员，再删去写明的键。
-
-### 14.2 从 0.1 升级
-
-0.2 整体重写，与 0.1 不兼容；0.3 又改了配置里选模型的写法，下表写的是升到 0.3 时要做的事。
+0.4 将级别从模型移到 profile 里：模型不再带级别，profile 直接写明主会话与四个级别各使用哪个模型。0.3 的写法在读配置时报错，并写明 0.4 的写法。
 
 | 内容 | 变化 | 升级之后要做的事 |
 | --- | --- | --- |
-| `claudex.toml` | 格式更换：`default_profile` 与 `profiles` 保留，含义不变，但各个级别的默认改为按模型的级别确定（第 5.2 节）；模型不再逐个手写元数据 | 按第 5 节重写；旧的键报错并写明新的写法。只用字符串列表与四个级别的键写成的 0.1 profile 能被读入，启动时报“写明的默认没有级别”，给这些模型写上 `tier` 即可 |
+| `claudex.toml` 的模型条目 | `tier` 去掉；`price` 改名 `catalog` | 删去 `tier`；`price` 改写成 `catalog` |
+| `claudex.toml` 的 profile | `sources`、`models` 去掉；`main` 与 `fable`、`opus`、`sonnet`、`haiku` 五个键都必填，`main` 由级别名改为模型引用；新增可选的 `menu` | 按表下的步骤改写 |
+| `/model` | 只列主模型、四个级别与 `menu`，不再列出全部模型 | 想在 `/model` 里看到的来源或模型写入 `menu` |
+| 主模型与推理强度 | `/model` 回车保存的主模型按 profile 记住，`/effort` 保存的档位按模型保留（第 6、7 节） | 无 |
+| 费用与分数 | 费用一律标为估算；`/model` 与 `claudex models` 显示智能指数 | 直连来源的模型要显示费用与分数时写 `catalog` |
+| `claudex models --json` | 每个模型去掉 `tier`、`defaults`、`borrowed`，新增 `roles`、`menu`、`aa_intelligence`；顶层去掉 `unresolved`，新增 `remembered_main` | 读取这份输出的脚本改用新的键 |
+| 命令 | 新增 `claudex profile reset` | 无 |
+
+改写 profile 的步骤：
+
+1. 对每个 profile，写出 `main` 与四个级别的键，每个键写一个模型引用。0.3 里自动取得的默认，可以在升级之前使用 0.3 的 `claudex models` 查出；`main` 写成原来那个级别上的模型。
+2. 原来使用 `sources` 列出的来源，如果还想在 `/model` 里看到它们的全部模型，写入 `menu`；原来使用 `models` 列出的单个模型同样写入 `menu`。
+3. 删去 `sources`、`models` 与模型条目里的 `tier`。
+
+### 14.2 从 0.2 或 0.1 升级
+
+从 0.2 升级：配置里的 `[tiers]` 表报错，并写明 0.4 的写法，即将表里的四个级别搬进一个 profile、`main` 写模型引用；其余的步骤照 14.1 进行。从 0.1 升级还要做下表的改动；0.1 的模型键 `openrouter` 报错时指向 `catalog`。
+
+| 内容 | 变化 | 升级之后要做的事 |
+| --- | --- | --- |
+| `claudex.toml` | 格式更换，模型不再逐个手写元数据 | 按第 5 节重写 |
 | `gateway.base.yaml`、`settings.base.json` | 改为可选的 `gateway.extra.yaml`（v8 布局）与 `claude.extra.json`；Fast 的规则改由 claudex 生成 | 改名并改写，删去其中 Fast 的规则；不需要的可以不建 |
 | key 文件与 OAuth 凭据 | 不变 | 无 |
 | 状态目录里的快照、缓存与升级记录 | 0.2 起不读取 | `claudex doctor --fix` 删去 |

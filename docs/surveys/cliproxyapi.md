@@ -10,7 +10,7 @@
 - §6“`requests.payload` 的规则”：`override` 与 `filter` 规则按什么匹配、在什么时候作用。
 - §7“管理接口与 `/v1/models` 的应答形状”：模型定义、凭据清单、`requests/api-call` 与 `/v1/models` 各返回什么。
 - §8“订阅额度与余额的上游接口”：Codex 的用量接口、Antigravity 的额度汇总与 OpenRouter 的 credits 返回什么。
-- §9“OpenRouter 的公开模型目录”：目录条目的上下文长度、单价与推理档位写在哪里。
+- §9“OpenRouter 的公开模型目录”：目录条目的上下文长度、单价、推理档位与转载的 Artificial Analysis 指数写在哪里。
 - §10“易变的读数”：计数与时长一类的读数。
 
 Claude Code 一侧怎样对待网关的模型 id、启动设置与状态栏的输入不在本档案里，见调研档案“Claude Code 在专用启动设置与视图目录下的行为”。先读 §1“要点”。
@@ -262,8 +262,9 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 - 推理档位在 `reasoning`，部分条目是对象、部分是 `null`。对象的键组合有六种：`{default_effort, default_enabled, mandatory, supported_efforts}`，再加 `supports_max_tokens`，`{default_effort, mandatory, supported_efforts}`，`{default_enabled, mandatory}`，`{default_enabled, mandatory, supports_max_tokens}`，`{mandatory}`。`supported_efforts` 是字符串的列表，出现过的取值是 `max`、`xhigh`、`high`、`medium`、`low`、`minimal`、`none`，按从高到低排列。例子：`{"mandatory": false, "default_enabled": false, "supported_efforts": ["high", "medium", "low", "none"], "default_effort": "medium"}`；`{"mandatory": false, "default_enabled": false}`。
 - `supported_parameters` 是字符串的列表，其中与推理有关的有 `reasoning`、`reasoning_effort`、`include_reasoning`，不列出档位。
 - `architecture` 里有 `input_modalities` 与 `output_modalities`，都是字符串的列表。
+- `benchmarks` 是对象，只有部分条目带它。其中 `artificial_analysis` 一组是 OpenRouter 转载的 Artificial Analysis（一家独立的模型评测机构）的指数，键有 `intelligence_index`、`coding_index`、`agentic_index` 与若干分领域的指数，取值是整数或 `null`；`benchmarks` 另有 `design_arena` 一组，取值是列表（实测，2026-12-05；来源 10）。`intelligence_index` 只在一部分带 `benchmarks` 的条目里有值；`coding_index` 与 `agentic_index` 在全部条目里都是 `null`（实测，2026-12-05；来源 10）。带 `benchmarks` 的条目不都有 `artificial_analysis` 一组：267 个里有 216 个有；`design_arena` 一组在这 267 个条目里都有，可以是空列表，元素是带 `arena`、`category`、`elo`、`rank`、`win_rate` 五个键的对象（实测，2026-12-05；来源 10）。
 
-由此，一个条目受支持的推理档位只能从 `reasoning.supported_efforts` 读出；其中 `none`、`minimal` 两个取值不属于 Claude Code 的五个档位，`reasoning` 为 `null` 或没有 `supported_efforts` 的条目读不出档位。
+由此，一个条目受支持的推理档位只能从 `reasoning.supported_efforts` 读出；其中 `none`、`minimal` 两个取值不属于 Claude Code 的五个档位，`reasoning` 为 `null` 或没有 `supported_efforts` 的条目读不出档位。智能指数从 `benchmarks.artificial_analysis.intelligence_index` 读出，一个条目只有一个值，不分推理档位；没有 `benchmarks`、没有这一组或者取值为 `null` 的条目读不出指数。
 
 ## 10. 易变的读数
 
@@ -277,6 +278,7 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 | Codex 凭据 `quota.signals` 的键数 | 12 | 2026-12-01，8.1.8（来源 6）；2026-11-08，7.3.20 同为 12（来源 7） |
 | 改动配置文件到 `/v1/models` 出现新模型的时间 | 约 0.3 秒，改名替换与就地覆写相同 | 2026-12-01，8.1.8（来源 5） |
 | OpenRouter 目录的条目数 | 472，其中 `reasoning` 是对象的 353 个、是 `null` 的 119 个 | 2026-12-01（来源 9） |
+| OpenRouter 目录里带指数的条目 | 470 个条目里带 `benchmarks` 的 267 个，其中有 `artificial_analysis` 一组的 216 个，`intelligence_index` 有值的 114 个 | 2026-12-05（来源 10） |
 
 ## 来源
 
@@ -289,3 +291,4 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 7. 实测：经网关的管理接口 `api-call` 代发额度请求，并读取 v0 管理接口的凭据清单，只取键名与不属于账户的标量，2026-09-24（CLIProxyAPI 7.3.2）与 2026-11-08（CLIProxyAPI 7.3.20）；原始记录不随仓库保存。
 8. 官方文档：OpenRouter 的 API 参考（`/api/v1/credits` 与 `/api/v1/key`），2026-11-08；网址未摘录。
 9. 实测：`GET https://openrouter.ai/api/v1/models`，不带凭据，2026-12-01。
+10. 实测：OpenRouter 的官方接口 `GET https://openrouter.ai/api/v1/models`，不带凭据，只统计 `benchmarks` 的键与取值的类型，2026-12-05；原始记录不随仓库保存。
