@@ -14,7 +14,7 @@ from typing import cast
 
 import pytest
 
-from claudex import __version__, cli, launch, lineup, paths, profiles
+from claudex import __version__, cli, launch, lineup, paths, profiles, view
 from claudex.config import Config, Tier, load_config
 from claudex.gateway import process
 from conftest import (
@@ -77,6 +77,7 @@ class LaunchCall:
 
     def __init__(self) -> None:
         self.calls: list[tuple[launch.Selection, bool, list[str]]] = []
+        self.saved_at_start: list[str | None] = []
 
     def __call__(
         self,
@@ -89,8 +90,9 @@ class LaunchCall:
         claude_extra: Mapping[str, object] | None = None,
         saved_at_start: str | None = None,
     ) -> int:
-        del config, gateway_extra, claude_extra, saved_at_start
+        del config, gateway_extra, claude_extra
         self.calls.append((selection, fast, list(claude_args)))
+        self.saved_at_start.append(saved_at_start)
         return 0
 
 
@@ -164,6 +166,20 @@ def test_no_arguments_launches(launched: LaunchCall, write_config: WriteConfig) 
     cli.main([])
     selection, fast, rest = launched.calls[0]
     assert (selection.main, fast, rest) == ("sub/model-a", False, [])
+
+
+def test_launch_passes_saved_at_start(
+    launched: LaunchCall, write_config: WriteConfig
+) -> None:
+    """C4R-2：启动入口把开头读出的保存交给 launch，同步之前的再读据此去重提示。"""
+    _write(write_config)
+    view.sync()
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["model"] = "model-b"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cli.main([])
+    assert launched.saved_at_start == ["model-b"]
 
 
 def test_arguments_after_double_dash_pass_through(

@@ -490,7 +490,8 @@ def _view_model() -> object:
         ("opus", {}, "级别名"),  # 直接输入 /model opus 保存的是级别名
         ("or/vendor-model-c", {}, "main、wide"),  # 两个 profile 都含有
         ("oa/model-zz", {}, "不对应"),  # 通用来源的 id 形状而 oa 没有列出
-        ("model-q", {}, "不对应"),  # 不在订阅通道的定义缓存里
+        # 不在订阅通道的定义缓存里：说出真实的原因（C4R-4）
+        ("model-q", {}, "网关模型定义的缓存里没有它"),
         (None, {}, None),  # 菜单里选 Default：键被删去，什么都不做
     ],
 )
@@ -589,8 +590,38 @@ def test_absorb_two_subscriptions(
     }
     capsys.readouterr()
     launch.absorb_saved_model(two, "opusplan")
-    assert "不对应" in capsys.readouterr().err
+    assert "网关模型定义的缓存里没有它" in capsys.readouterr().err
     assert set(profiles.read()) == {"cx-p", "ag-p"}
+
+
+def test_absorb_one_profile_two_sources_same_id(
+    write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-4：同一个 profile 的 menu 列了两个订阅来源，两边都提供这个 id：不记，
+    提示说清是哪个 profile 的几个来源。"""
+    text = TWO_SUBSCRIPTIONS.replace('menu = ["cx"]', 'menu = ["cx", "ag"]').replace(
+        'menu = ["ag"]\n', ""
+    )
+    two = config.load_config(write_config(text))
+    _cache_definitions({"codex": ["model-x"], "antigravity": ["model-x"]})
+    launch.absorb_saved_model(two, "model-x")
+    assert profiles.read() == {}
+    assert "cx-p 的几个来源都提供它，不知道是哪一个" in capsys.readouterr().err
+
+
+def test_use_remembered_subscription_not_in_cache(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-4：记住的订阅模型只经 menu 的来源带来，而定义缓存里没有它：
+
+    提示说出真实的原因。
+    """
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    profiles.remember("main", "sub/model-q", "sub/model-a")
+    assert _use(cfg).remembered is None
+    err = capsys.readouterr().err
+    assert "sub/model-q" in err
+    assert "网关模型定义的缓存里没有它" in err
 
 
 def _use(
@@ -612,6 +643,65 @@ def test_use_remembered_candidate(cfg: Config) -> None:
     assert _use(cfg, model="haiku").remembered is None
     assert _use(cfg, all_ref="oa/model-big").remembered is None
     assert _use(cfg, profile="lean").remembered is None
+
+
+def _lock_is_held() -> bool:
+    root = paths.ensure_private_dir(paths.views_root())
+    lock = root / f"{view.view_dir().name}.lock"
+    with lock.open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+def test_use_remembered_main_changed_forgets_under_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4R-2：main 改了而删去记录时，视图目录的锁被持有。"""
+    profiles.remember("main", "sub/model-b", "sub/model-old")
+    held: list[bool] = []
+    original = profiles.forget
+
+    def forget(name: str | None) -> None:
+        held.append(_lock_is_held())
+        original(name)
+
+    monkeypatch.setattr(profiles, "forget", forget)
+    assert _use(cfg).remembered is None
+    assert held == [True]
+    assert "main" not in profiles.read()
+
+
+def test_use_remembered_rereads_under_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C4R-3：锁外读到的记录与 main 不一致，锁内再读时另一个启动已记下有效的记录：
+    不删它，并照它继续。"""
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    original = profiles.read
+    calls: list[int] = []
+
+    def read() -> dict[str, profiles.Remembered]:
+        calls.append(1)
+        if len(calls) == 1:
+            return {"main": profiles.Remembered("sub/model-b", "sub/model-old")}
+        return original()
+
+    monkeypatch.setattr(profiles, "read", read)
+    chosen = _use(cfg)
+    assert len(calls) >= 2
+    assert original()["main"] == profiles.Remembered("sub/model-b", "sub/model-a")
+    assert chosen.remembered == "sub/model-b"
+
+
+def test_reset_keeps_pending_save_held_by_several(cfg: Config) -> None:
+    """C4R-2：保存的模型同时属于被重置的与别的 profile（不归属）：reset 不去掉它。"""
+    _save_in_view("or/vendor-model-c")
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert _view_model() == "or/vendor-model-c"
 
 
 def test_use_remembered_bad_key_file(
@@ -661,18 +751,53 @@ def test_reset_other_profile_keeps_pending_save(cfg: Config) -> None:
     assert profiles.read()["main"].model == "sub/model-b"
 
 
-def test_reset_all_drops_any_pending_save(cfg: Config) -> None:
+def test_reset_all_drops_any_pending_save(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
     _save_in_view("model-q")
     profiles.remember("main", "sub/model-b", "sub/model-a")
     assert cli.main(["profile", "reset", "--all"]) == 0
     assert _view_model() is None
     assert profiles.read() == {}
+    # C4R-6：与名字一种同样提示去掉了待读出的保存
+    assert "已去掉会话里还没有读出的保存 model-q" in capsys.readouterr().out
+    del cfg
+
+
+def test_late_absorber_redoes_same_value_after_reset(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-1 情形甲：读出之后 reset 删了记录与保存，会话又以同一个模型保存；
+    同步前的再读仍按归属记下它，只是不重复打印提示。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    _save_in_view("model-b")
+    assert launch.absorb_from_view(cfg) == "model-b"
+    assert cli.main(["profile", "reset", "main"]) == 0
+    assert profiles.read() == {}
+    capsys.readouterr()
+    launch.late_absorber(cfg, "model-b")("model-b")
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert capsys.readouterr().err == ""
+
+
+def test_late_absorber_records_once_cache_arrives(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-1 情形乙：启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
+    同一个值这时按归属记下，不重复打印开头那条提示。"""
+    launch.absorb_saved_model(cfg, "model-b")
+    assert profiles.read() == {}
+    assert "没有记下" in capsys.readouterr().err
+    _cache_definitions({"codex": ["model-a", "model-b"]})
+    launch.late_absorber(cfg, "model-b")("model-b")
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert capsys.readouterr().err == ""
 
 
 def test_late_absorber_records_only_new_saves(
     cfg: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """同步前在锁内再读一次：与启动开头读到的相同就不再处理，新的保存按规则记下。"""
+    """同步前在锁内再读一次：与启动开头读到的相同时不重复提示，新的保存按规则记下。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
     absorb = launch.late_absorber(cfg, "opus")
     absorb("opus")
@@ -1331,6 +1456,66 @@ def test_launch_prints_one_line(
     assert code == 0, err
     assert "主模型 oa/model-h（启动选项）" in _launch_line(err)
     assert len(fake_claude.runs()) == 3
+    del ready
+
+
+class _Execd(Exception):  # noqa: N818  用例里代替 exec 的信号，不是错误
+    """替身 `os.execve` 抛出它，使进程内的启动在 exec 处停下。"""
+
+
+def test_launch_sync_records_save_made_after_start_read(
+    ready: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C4R-2：launch 把同步前的再读接到 view.sync 上。启动开头读出之后、同步之前
+    另一场会话保存的模型，在同步时记下（进程内运行启动，exec 换成替身）。"""
+    cfg = config.load_config(paths.config_file())
+    real_sync = view.sync
+
+    def sync(
+        *,
+        lock_timeout: float = view.VIEW_LOCK_TIMEOUT,
+        before_rewrite: Callable[[str | None], None] | None = None,
+    ) -> view.SyncReport:
+        # 另一场会话在这次启动读出之后回车保存了 model-b
+        if not (view.view_dir() / "settings.json").exists():
+            real_sync()
+        path = view.view_dir() / "settings.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["model"] = "model-b"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return real_sync(lock_timeout=lock_timeout, before_rewrite=before_rewrite)
+
+    def execve(*_args: object) -> None:
+        raise _Execd
+
+    monkeypatch.setattr(view, "sync", sync)
+    monkeypatch.setattr(launch.os, "execve", execve)
+    selection = launch.resolve_selection(
+        cfg, profile=None, model=None, overrides={}, all_ref=None
+    )
+    with pytest.raises(_Execd):
+        launch.launch(cfg, selection, fast=False, claude_args=[], saved_at_start=None)
+    assert profiles.read()["main"].model == "sub/model-b"
+    assert _view_model() is None
+    capsys.readouterr()
+    del ready
+
+
+def test_launch_line_shows_effort_after_rewrite(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """C4R-5：保存的档位换算之后不同时写成“保存值→实际值”。
+
+    model-b 的定义只支持 low、medium、high，保存的 max 实际发 high。
+    """
+    _warm(run_claudex, fake_claude)
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["modelSettings"] = {"model-b": {"effortLevel": "max"}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    code, _out, err = _run(run_claudex, "--model", "opus")
+    assert code == 0, err
+    assert "推理强度 max→high" in _launch_line(err)
     del ready
 
 

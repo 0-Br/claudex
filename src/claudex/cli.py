@@ -427,7 +427,10 @@ def _profile(args: list[str]) -> int:
     if name == "--all":
         with view.pending_save() as pending:
             profiles.forget(None)
+            dropped = pending.model
             pending.drop()
+        if dropped is not None:
+            emit(f"已去掉会话里还没有读出的保存 {dropped}")
         emit("已删去全部 profile 记住的主模型，下一次各从 main 开始")
         return 0
     config = _config()

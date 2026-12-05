@@ -178,6 +178,31 @@ def test_refs_for_gateway_id(cfg: Config, gateway_id: str, refs: list[str]) -> N
     assert profiles.refs_for(cfg, gateway_id, CHANNELS) == refs
 
 
+LISTED = """
+[sources.cx]
+type = "codex"
+models = ["model-a", "model-k"]
+
+[profiles.p]
+main = "cx/model-a"
+fable = "cx/model-a"
+opus = "cx/model-a"
+sonnet = "cx/model-a"
+haiku = "cx/model-a"
+menu = ["cx"]
+"""
+
+
+def test_listed_subscription_models_offered_without_cache(
+    write_config: WriteConfig,
+) -> None:
+    """C4R-4：订阅来源写了 models 时，列出的 id 同样算这个来源提供，不必在缓存里。"""
+    loaded = config.load_config(write_config(LISTED))
+    assert profiles.refs_for(loaded, "model-k", {}) == ["cx/model-k"]
+    assert profiles.holders(loaded, "cx/model-k", {}) == ["p"]
+    assert profiles.refs_for(loaded, "model-z", {"codex": frozenset({"model-z"})}) == []
+
+
 TWO_SUBSCRIPTIONS = """
 default_profile = "cx-p"
 

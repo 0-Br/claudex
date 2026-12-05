@@ -761,12 +761,16 @@ class PendingSave:
     view: Path | None
 
     def drop(self) -> None:
-        """从视图用户设置里去掉这个保存，其余的键不动；没有保存时什么都不做。"""
+        """从视图用户设置里去掉这个保存，其余的键不动；没有保存时什么都不做。
+
+        只在视图里的值仍等于读出的值时删去：仍在运行的会话不受 claudex 的锁约束，
+        读出之后它又保存的别的模型是一次新保存，留给下一次启动读出。
+        """
         if self.model is None or self.view is None:
             return
         path = self.view / SETTINGS_NAME
         document = _read_optional(path)
-        if isinstance(document, dict) and "model" in document:
+        if isinstance(document, dict) and document.get("model") == self.model:
             del document["model"]
             _write_if_changed(path, document)
         self.model = None

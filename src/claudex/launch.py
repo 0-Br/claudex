@@ -41,6 +41,9 @@ from claudex.output import ConfigError, KeyFileError, LaunchError, UsageError, n
 
 type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
+# 订阅 id 不在网关模型定义的缓存里时，提示里写的原因（设计 1.5）
+CACHE_MISS = "网关模型定义的缓存里没有它（缓存还没有建立，或者模型已下线）"
+
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
 # 启动之前从继承来的环境里清掉的变量
@@ -216,23 +219,37 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
             f"这一次从 main（{profile.main}）开始"
         )
         return selection
-    if record is None:
-        return selection
-    if record.main != profile.main:
+    if record is not None and record.main != profile.main:
+        # 在锁内再读一次，仍不一致才删：另一个启动可能刚在锁内记下了有效的记录
         with view.pending_save():
-            profiles.forget(name)
-        note(
-            f"claudex：profile {name} 的 main 改成了 {profile.main}，删去了它记住的"
-            f"主模型 {record.model}，这一次从 main 开始"
-        )
+            try:
+                record = profiles.read().get(name)
+            except profiles.RecordsError as error:
+                note(
+                    f"claudex：{error.message}；{error.fix}；"
+                    f"这一次从 main（{profile.main}）开始"
+                )
+                return selection
+            stale = record is not None and record.main != profile.main
+            if stale:
+                profiles.forget(name)
+        if stale and record is not None:
+            note(
+                f"claudex：profile {name} 的 main 改成了 {profile.main}，删去了它"
+                f"记住的主模型 {record.model}，这一次从 main 开始"
+            )
+            return selection
+    if record is None:
         return selection
     start = f"这一次从 main（{profile.main}）开始；记录保留"
     channels = lineup.cached_definition_ids()
     if not profiles.contains(config, profile, record.model, channels):
-        note(
-            f"claudex：profile {name} 记住的主模型 {record.model} 已经不在这个 "
-            f"profile 的五个位置与 menu 里，{start}"
+        where = (
+            CACHE_MISS
+            if profiles.missing_from_cache(config, record.model, channels)
+            else "已经不在这个 profile 的五个位置与 menu 里"
         )
+        note(f"claudex：profile {name} 记住的主模型 {record.model} {where}，{start}")
         return selection
     source = config.sources[parse_ref(record.model)[0]]
     if source.type in GENERIC_TYPES:
@@ -278,13 +295,14 @@ def absorb_from_view(config: Config) -> str | None:
 def late_absorber(config: Config, already: str | None) -> Callable[[str | None], None]:
     """给 `view.sync` 的 `before_rewrite`：同步之前在锁内再读一次待读出的保存。
 
-    与启动开头读到的 `already` 相同就不再处理（避免重复的提示），不同的新保存按
-    `absorb_saved_model` 的规则记下，只影响下一次启动（设计 1.5）。
+    读到的保存一律按 `absorb_saved_model` 的规则重做归属与记录（幂等），使读出之后
+    被 reset 删去而又以同一个值重新保存的、或者启动开头因定义缓存缺失而换不出引用
+    的保存，都在同步删去它之前记下；只在值等于启动开头读到的 `already` 时不重复
+    打印提示。记下的只影响下一次启动（设计 1.5）。
     """
 
     def absorb(saved: str | None) -> None:
-        if saved is not None and saved != already:
-            absorb_saved_model(config, saved)
+        absorb_saved_model(config, saved, quiet=saved == already)
 
     return absorb
 
@@ -303,43 +321,68 @@ def saved_owner(
     return refs, owners
 
 
-def absorb_saved_model(config: Config, saved: str | None) -> None:
+def _unmapped_reason(config: Config, saved: str, channels: profiles.ChannelIds) -> str:
+    """换不出引用的原因：订阅 id 不在定义缓存里时说出这一点，否则说不对应任何模型。"""
+    source = config.sources.get(saved.partition("/")[0])
+    if source is None or source.type not in GENERIC_TYPES:
+        for candidate in config.sources.values():
+            if candidate.type in GENERIC_TYPES:
+                continue
+            if profiles.missing_from_cache(
+                config, f"{candidate.name}/{saved}", channels
+            ):
+                return CACHE_MISS
+    return f"网关的 id {saved} 不对应配置里的任何模型"
+
+
+def absorb_saved_model(
+    config: Config, saved: str | None, *, quiet: bool = False
+) -> None:
     """把会话保存的主模型记到唯一含有它的 profile 名下（设计 1.5）。
 
     `saved` 是视图用户设置里读出的 `model`（网关里的 id）；为 None（没有保存，或者
     在菜单里选了 Default）时什么都不做，已有的记录不动。换不出模型引用（级别名、
     不在网关模型定义缓存里的订阅 id、通用来源没有列出的 id）、没有或有几个 profile
-    含有它时不记，提示一行；记录文件读不出时同样不记，提示一行。调用方持有视图
-    目录的锁。
+    含有它、同一个 profile 的几个来源都提供它时不记，提示一行；记录文件读不出时
+    同样不记，提示一行。`quiet` 为真时只归属与记录，不打印提示。调用方持有视图
+    目录的锁；对同一个值重做是幂等的。
     """
     if saved is None:
         return
-    refs, owners = saved_owner(config, saved, lineup.cached_definition_ids())
+    channels = lineup.cached_definition_ids()
+    refs, owners = saved_owner(config, saved, channels)
+
+    def tell(text: str) -> None:
+        if not quiet:
+            note(text)
+
     if len(owners) == 1:
         name, ref = owners[0]
         try:
             profiles.remember(name, ref, config.profiles[name].main)
         except profiles.RecordsError as error:
-            note(
+            tell(
                 f"claudex：会话里保存的主模型 {ref} 没有记下：{error.message}；"
                 f"{error.fix}"
             )
         return
     if not refs and saved in TIERS:
-        note(
+        tell(
             f"claudex：会话里保存的主模型是级别名 {saved}，它不对应具体的模型，"
             "没有记下；要记住主模型，请在 /model 的菜单里选具体的模型"
         )
         return
     shown = refs[0] if len(refs) == 1 else saved
+    names = list(dict.fromkeys(name for name, _ref in owners))
     if not refs:
-        reason = f"网关的 id {saved} 不对应配置里的任何模型"
+        reason = _unmapped_reason(config, saved, channels)
     elif not owners:
         reason = "它不在任何 profile 的五个位置与 menu 里"
+    elif len(names) == 1:
+        reason = f"{names[0]} 的几个来源都提供它，不知道是哪一个"
     else:
-        names = "、".join(dict.fromkeys(name for name, _ref in owners))
-        reason = f"{names} 都含有它"
-    note(
+        reason = f"{'、'.join(names)} 都含有它"
+    tell(
         f"claudex：会话里保存的主模型 {shown} 没有记下：{reason}；要从它开始，"
         "用 --model，或者改 profile 的 main"
     )
@@ -820,13 +863,26 @@ _MAIN_ORIGINS: dict[MainFrom, str] = {
 }
 
 
+def _effort_text(saved: str | None, model: Model) -> str:
+    """启动那一行里推理强度的写法：缺省、保存值，或者“保存值→实际值”。"""
+    if saved is None:
+        return "缺省"
+    if saved not in effort.LEVELS:
+        return saved
+    actual = effort.resolve(cast("effort.EffortLevel", saved), model.efforts)
+    if actual is None:
+        return f"{saved}→不发送档位"
+    return saved if actual == saved else f"{saved}→{actual}"
+
+
 def _announce(selection: Selection, main_model: Model) -> None:
     """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度。
 
     推理强度取视图用户设置里按网关 id 保存的档位，没有时写“缺省”（设计 1.5）；在
-    视图同步之后读取，同步保留 claudex 一侧保存的档位。
+    视图同步之后读取，同步保留 claudex 一侧保存的档位。保存的档位按这个模型的档位
+    集合换算（`effort.resolve`）之后不同时写成“保存值→实际值”。
     """
-    level = view.saved_effort(main_model.gateway_id) or "缺省"
+    level = _effort_text(view.saved_effort(main_model.gateway_id), main_model)
     note(
         f"claudex：这一次：profile {selection.profile} · 主模型 {selection.main}"
         f"（{_MAIN_ORIGINS[selection.main_from]}） · 推理强度 {level}"

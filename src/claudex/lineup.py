@@ -423,8 +423,9 @@ def cached_definition_ids() -> dict[str, frozenset[str]]:
     返回
     ----------
     dict[str, frozenset[str]]
-        键是通道（订阅来源的类型），值是这个通道缓存过的模型 id；没有缓存、缓存
-        损坏或者某个通道没有缓存时，相应的键不出现。
+        键是通道（订阅来源的类型），值是这个通道缓存过的文本模型的 id（与清单只取
+        文本模型同一口径）；没有缓存、缓存损坏或者某个通道没有缓存时，相应的键不
+        出现。
 
     说明
     ----------
@@ -449,6 +450,7 @@ def cached_definition_ids() -> dict[str, frozenset[str]]:
             if isinstance(raw, dict)
             and (item := _definition_from_cache(cast("dict[str, object]", raw)))
             is not None
+            and item.text
         )
     return result
 

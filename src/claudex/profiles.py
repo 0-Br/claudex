@@ -146,12 +146,32 @@ def orphans(config: Config) -> list[str]:
 
 
 def _offers(source: Source, upstream: str, channels: ChannelIds) -> bool:
-    """来源是否带来这个上游 id：先过来源自己的选择，订阅来源另须出现在通道的缓存里。"""
+    """来源是否带来这个上游 id（设计 1.5）。
+
+    先过来源自己的选择（`models` 与 `exclude`）。通用来源与写了 `models` 的订阅
+    来源，列出的 id 就算它提供，与清单按 `models` 原样列出同一口径；不写 `models`
+    的订阅来源另须这个 id 出现在其通道的定义缓存里。
+    """
     if excluded_by(source, upstream) is not None:
         return False
-    if source.type in GENERIC_TYPES:
+    if source.type in GENERIC_TYPES or source.models is not None:
         return True
     return upstream in channels.get(source.type, ())
+
+
+def missing_from_cache(config: Config, ref: str, channels: ChannelIds) -> bool:
+    """引用的来源是不写 `models` 的订阅来源、而定义缓存里没有这个 id。
+
+    这时换不出引用、`menu` 的来源也不带来它，真实的原因是缓存还没有建立或者模型已经
+    下线，提示要说出这一点（设计 1.5）。
+    """
+    source_name, upstream = parse_ref(ref)
+    source = config.sources.get(source_name)
+    if source is None or source.type in GENERIC_TYPES or source.models is not None:
+        return False
+    if excluded_by(source, upstream) is not None:
+        return False
+    return upstream not in channels.get(source.type, ())
 
 
 def contains(config: Config, profile: Profile, ref: str, channels: ChannelIds) -> bool:

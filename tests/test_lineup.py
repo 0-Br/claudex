@@ -505,7 +505,8 @@ def test_cached_definition_ids(write_config: WriteConfig) -> None:
     before = paths.definitions_cache_file().read_bytes()
     ids = lineup.cached_definition_ids()
     assert set(ids) == {"codex"}
-    assert ids["codex"] == frozenset(str(d["id"]) for d in CODEX_DEFINITIONS)
+    # C4R-4：与清单同一口径，只收文本模型（不收 model-image 与 model-mixed）
+    assert ids["codex"] == frozenset({"model-a", "model-b", "model-x-1", "model-x-2"})
     assert paths.definitions_cache_file().read_bytes() == before
 
 

@@ -663,6 +663,21 @@ def test_pending_save_drop_removes_only_model() -> None:
     assert _saved() is None
 
 
+def test_pending_save_drop_keeps_newer_save() -> None:
+    """C4R-3：读出之后另一场会话又保存了别的模型：drop 不删这个新保存。"""
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/first"
+    _write_view_settings(doc)
+    with view.pending_save() as pending:
+        assert pending.model == "gw/first"
+        newer = _view_doc()
+        newer["model"] = "gw/second"
+        _write_view_settings(newer)
+        pending.drop()
+    assert _view_doc()["model"] == "gw/second"
+
+
 def test_sync_hands_pending_save_before_rewrite() -> None:
     """同步在锁内、重写用户设置之前把待读出的保存交给 before_rewrite。"""
     view.sync()
