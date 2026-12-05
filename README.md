@@ -353,7 +353,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 | `claudex.toml` 的 profile | `sources`、`models` 去掉；`main` 与 `fable`、`opus`、`sonnet`、`haiku` 五个键都必填，`main` 由级别名改为模型引用；新增可选的 `menu` | 按表下的步骤改写 |
 | `/model` | 只列主模型、四个级别与 `menu`，不再列出全部模型 | 想在 `/model` 里看到的来源或模型写入 `menu` |
 | 主模型与推理强度 | `/model` 回车保存的主模型按 profile 记住，`/effort` 保存的档位按模型保留（第 6、7 节） | 无 |
-| 费用与分数 | 费用一律标为估算；`/model` 与 `claudex models` 显示智能指数 | 直连来源的模型要显示费用与分数时写 `catalog` |
+| 费用与分数 | 费用一律标为估算，`slots` 的 `cost_prefix` 对 `openrouter` 类模型由空变为“≈”；`/model` 与 `claudex models` 显示智能指数 | 直连来源的模型要显示费用与分数时写 `catalog` |
 | `claudex models --json` | 每个模型去掉 `tier`、`defaults`、`borrowed`，新增 `roles`、`menu`、`aa_intelligence`；顶层去掉 `unresolved`，新增 `remembered_main` | 读取这份输出的脚本改用新的键 |
 | 命令 | 新增 `claudex profile reset` | 无 |
 
@@ -389,6 +389,7 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 - 费用是按 OpenRouter 标价折算的估算，不是账单；额度只接入 Codex、Antigravity 与 OpenRouter（第 11 节）。
 - 后端不支持的推理档位按第 7 节的规则换算，订阅来源上的换算没有保证。
 - 与普通会话共用配置带来的几处后果见第 8 节末尾。
+- 记住主模型有两处限制：两场会话在下一次启动之前先后保存时，只留下最后一次保存；几个 profile 共用的模型不能靠回车记住（第 6 节）。
 
 安全与备份：
 
