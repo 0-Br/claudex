@@ -29,6 +29,7 @@ from claudex import (
     paths,
     probe,
     quota,
+    view,
 )
 from claudex.config import (
     GENERIC_TYPES,
@@ -182,6 +183,10 @@ def _launch(args: list[str]) -> int:
     selection = launch.resolve_selection(
         config, profile=profile, model=model, overrides=overrides, all_ref=all_ref
     )
+    # 会话里回车保存的主模型在确定这一次的主模型之前读出并归属，刚保存的选择在这一次
+    # 就生效（设计 1.5）
+    launch.absorb_saved_model(config, view.saved_model())
+    selection = launch.use_remembered(config, selection)
     launch.launch(
         config,
         selection,

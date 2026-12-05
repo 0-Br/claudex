@@ -176,7 +176,7 @@ def test_arguments_after_double_dash_pass_through(
 @pytest.mark.parametrize(
     ("args", "main", "tiers"),
     [
-        (["--model", "opus"], "opus", {}),
+        (["--model", "opus"], "sub/model-b", {}),
         (["--model", "oa/model-h"], "oa/model-h", {}),
         (["--fable", "oa/model-h"], "sub/model-a", {"fable": "oa/model-h"}),
         (["--opus", "oa/model-h"], "sub/model-a", {"opus": "oa/model-h"}),

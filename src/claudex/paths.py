@@ -158,6 +158,11 @@ def quota_lock_file() -> Path:
     return state_dir() / "quota-refresh.lock"
 
 
+def profiles_file() -> Path:
+    """各 profile 记住的主模型 `profiles.json`。"""
+    return state_dir() / "profiles.json"
+
+
 def definitions_cache_file() -> Path:
     """网关模型定义的缓存 `model-definitions.json`。"""
     return cache_dir() / "model-definitions.json"

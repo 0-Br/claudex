@@ -1,0 +1,174 @@
+"""`claudex.profiles`：各 profile 记住的主模型（设计 1.5）。"""
+
+import json
+import stat
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from claudex import config, paths, profiles
+from claudex.config import Config
+from claudex.output import LaunchError
+
+type WriteConfig = Callable[[str], Path]
+
+CONFIG = """
+default_profile = "a"
+
+[sources.sub]
+type = "codex"
+exclude = ["model-x-*"]
+
+[sources.or]
+type = "openrouter"
+models = ["vendor/model-c", "vendor/model-d"]
+
+[profiles.a]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-b"
+sonnet = "sub/model-b"
+haiku = "or/vendor/model-c"
+menu = ["or"]
+
+[profiles.b]
+main = "sub/model-b"
+fable = "sub/model-b"
+opus = "sub/model-b"
+sonnet = "sub/model-b"
+haiku = "sub/model-b"
+menu = ["sub/model-e"]
+
+[profiles.c]
+main = "sub/model-b"
+fable = "sub/model-b"
+opus = "sub/model-b"
+sonnet = "sub/model-b"
+haiku = "sub/model-b"
+menu = ["sub"]
+"""
+
+
+@pytest.fixture
+def cfg(write_config: WriteConfig) -> Config:
+    return config.load_config(write_config(CONFIG))
+
+
+# --------------------------------------------------------------------------
+# 记录的读写
+
+
+def test_read_without_file_is_empty() -> None:
+    assert profiles.read() == {}
+    assert not paths.profiles_file().exists()
+
+
+def test_remember_round_trip_and_mode() -> None:
+    profiles.remember("a", "sub/model-b", "sub/model-a")
+    path = paths.profiles_file()
+    assert path.parent == paths.state_dir()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert profiles.read() == {"a": profiles.Remembered("sub/model-b", "sub/model-a")}
+
+
+def test_remember_replaces_only_that_profile() -> None:
+    profiles.remember("a", "sub/model-b", "sub/model-a")
+    profiles.remember("b", "sub/model-e", "sub/model-b")
+    profiles.remember("a", "or/vendor/model-d", "sub/model-a")
+    assert profiles.read() == {
+        "a": profiles.Remembered("or/vendor/model-d", "sub/model-a"),
+        "b": profiles.Remembered("sub/model-e", "sub/model-b"),
+    }
+
+
+def test_forget_one_and_all() -> None:
+    profiles.remember("a", "sub/model-b", "sub/model-a")
+    profiles.remember("b", "sub/model-e", "sub/model-b")
+    profiles.forget("a")
+    assert set(profiles.read()) == {"b"}
+    profiles.forget("nope")
+    assert set(profiles.read()) == {"b"}
+    profiles.forget(None)
+    assert profiles.read() == {}
+    assert not paths.profiles_file().exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{bad",
+        "[]",
+        '{"a": "sub/model-b"}',
+        '{"a": {"model": "sub/model-b"}}',
+        '{"a": {"model": 1, "main": "sub/model-a"}}',
+        '{"a": {"model": "model-b", "main": "sub/model-a"}}',
+    ],
+)
+def test_read_bad_file(text: str) -> None:
+    path = paths.ensure_private_dir(paths.state_dir()) / "profiles.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(LaunchError) as caught:
+        profiles.read()
+    assert str(path) in caught.value.message
+    assert "删去" in (caught.value.fix or "")
+
+
+def test_file_shape() -> None:
+    profiles.remember("a", "sub/model-b", "sub/model-a")
+    stored = json.loads(paths.profiles_file().read_text(encoding="utf-8"))
+    assert stored == {"a": {"model": "sub/model-b", "main": "sub/model-a"}}
+
+
+# --------------------------------------------------------------------------
+# 归属
+
+
+@pytest.mark.parametrize(
+    ("ref", "holders"),
+    [
+        ("or/vendor/model-c", ["a"]),  # a 的 haiku 级
+        ("sub/model-a", ["a", "c"]),  # a 的位置上；c 的 menu 含来源 sub
+        ("or/vendor/model-d", ["a"]),  # 经 a 的 menu 里的来源名
+        ("sub/model-e", ["b", "c"]),  # b 的 menu 点名，c 的 menu 含来源 sub
+        ("sub/model-b", ["a", "b", "c"]),
+        ("sub/model-x-1", []),  # sub 的 exclude 排除了它，c 的 menu 不带来它
+        ("or/vendor/model-z", []),
+    ],
+)
+def test_holders(cfg: Config, ref: str, holders: list[str]) -> None:
+    assert profiles.holders(cfg, ref) == holders
+
+
+@pytest.mark.parametrize(
+    ("ref", "owner"),
+    [
+        ("or/vendor/model-c", "a"),
+        ("or/vendor/model-d", "a"),
+        ("sub/model-a", None),
+        ("sub/model-e", None),
+        ("or/vendor/model-z", None),
+    ],
+)
+def test_attribute_only_single_holder(cfg: Config, ref: str, owner: str | None) -> None:
+    assert profiles.attribute(cfg, ref) == owner
+
+
+@pytest.mark.parametrize(
+    ("gateway_id", "refs"),
+    [
+        ("or/vendor-model-d", ["or/vendor/model-d"]),
+        ("model-a", ["sub/model-a"]),
+        ("model-x-1", []),  # 订阅来源排除了它
+        ("or/vendor-model-z", []),  # 通用来源的 id 形状，但 or 没有列出这个模型
+    ],
+)
+def test_refs_for_gateway_id(cfg: Config, gateway_id: str, refs: list[str]) -> None:
+    assert profiles.refs_for(cfg, gateway_id) == refs
+
+
+def test_orphans(cfg: Config) -> None:
+    profiles.remember("gone", "sub/model-b", "sub/model-b")
+    profiles.remember("a", "sub/model-b", "sub/model-a")
+    profiles.remember("old", "sub/model-b", "sub/model-b")
+    assert profiles.orphans(cfg) == ["gone", "old"]

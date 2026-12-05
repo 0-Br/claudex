@@ -1,10 +1,10 @@
 """启动：四个级别的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
 
-启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，四个级别与主模型已经
-由 `resolve_selection` 按所选 profile 与启动选项确定；这里
-依次取不依赖网关的元数据、准备网关、取清单、核对这次用到的模型在清单里，再同步
-视图目录、写出启动设置与记录文件、整理环境变量，最后
-`exec claude --settings <文件> <其余参数>`。
+启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，会话保存的主模型已经由
+`absorb_saved_model` 记下，四个级别与主模型已经由 `resolve_selection` 与
+`use_remembered` 确定；这里依次取不依赖网关的元数据、准备网关、取清单、按第一次
+取到的清单核对记住的主模型、核对这次用到的模型在清单里，再同步视图目录、写出启动
+设置与记录文件、整理环境变量，最后 `exec claude --settings <文件> <其余参数>`。
 
 启动时的提示与报错只写级别、模型引用、条目的名字与设置的键路径，不写设置的取值。
 """
@@ -20,11 +20,11 @@ import shutil
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import NoReturn, TypedDict, cast
+from typing import Literal, NoReturn, TypedDict, cast
 
-from claudex import effort, keys, lineup, paths, view
+from claudex import effort, keys, lineup, paths, profiles, view
 from claudex.config import (
     GENERIC_TYPES,
     TIERS,
@@ -37,7 +37,9 @@ from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
 from claudex.gateway.render import FAST_HEADER
 from claudex.lineup import Lineup, Model
-from claudex.output import ConfigError, LaunchError, UsageError, note
+from claudex.output import ConfigError, KeyFileError, LaunchError, UsageError, note
+
+type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
@@ -72,17 +74,21 @@ _SESSION_NAME = re.compile(
 
 @dataclass(frozen=True)
 class Selection:
-    """这次启动的 profile、四个级别与主模型。`main` 是级别名，或者一个模型引用。
+    """这次启动的 profile、四个级别与主模型，都是模型引用。
 
     带 `--all` 时 `profile` 仍是所选或默认的 profile，但四个级别与主模型不取它的。
     `replaced` 是被启动选项替换的级别，`/model` 里把这些级别的模型写成这一次的
-    替换，不写成 profile 的级别。
+    替换，不写成 profile 的级别。`main_from` 是主模型的出处：`--model`、`--all`、
+    profile 的 `main` 或者 profile 记住的主模型。`remembered` 是还没有与清单核对的
+    记住的主模型：核对之后换上，或者丢下而留在 `main`（设计 1.5）。
     """
 
     profile: str
-    main: Tier | str
+    main: str
     tiers: Mapping[Tier, str]
     replaced: frozenset[Tier] = frozenset()
+    main_from: MainFrom = "main"
+    remembered: str | None = None
 
 
 class RecordModel(TypedDict):
@@ -132,11 +138,13 @@ def resolve_selection(
     model: str | None,
     overrides: Mapping[Tier, str],
     all_ref: str | None,
+    remembered: str | None = None,
 ) -> Selection:
     """按所选 profile 与启动选项确定这次启动的四个级别与主模型，不访问网络。
 
     四个级别取 profile 的四个键，被启动选项替换的级别取选项的值；主模型取
-    `--model`，没有时取 profile 的 `main`；带 `--all` 时五者都取 `--all` 的值。
+    `--model`（级别名取这一次那个位置上的模型），没有时取 profile 的 `main`；带
+    `--all` 时五者都取 `--all` 的值（设计 1.3）。启动选项给出的模型不受 `menu` 限制。
 
     参数
     ----------
@@ -150,6 +158,9 @@ def resolve_selection(
         `--fable` 等四个选项给出的替换。
     all_ref : str | None
         `--all` 的取值。
+    remembered : str | None
+        这个 profile 记住、并且此刻可用（`use_remembered` 核对过）的主模型；只在
+        没有 `--model` 与 `--all` 时作为候选记下。
 
     异常
     ----------
@@ -170,23 +181,118 @@ def resolve_selection(
         )
     if all_ref is not None:
         ref = _option_ref(config, all_ref, "--all")
-        return Selection(name, ref, dict.fromkeys(TIERS, ref), frozenset(TIERS))
+        return Selection(
+            name, ref, dict.fromkeys(TIERS, ref), frozenset(TIERS), main_from="--all"
+        )
     replaced: dict[Tier, str] = {
         tier: _option_ref(config, ref, f"--{tier}") for tier, ref in overrides.items()
     }
     chosen = config.profiles[name]
-    main: Tier | str = chosen.main
-    if model is not None:
-        main = model if model in TIERS else _option_ref(config, model, "--model")
     tiers: dict[Tier, str] = {
         tier: replaced.get(tier, chosen.tiers[tier]) for tier in TIERS
     }
-    return Selection(name, main, tiers, frozenset(replaced))
+    if model is None:
+        return Selection(
+            name, chosen.main, tiers, frozenset(replaced), remembered=remembered
+        )
+    if model in TIERS:
+        main = tiers[cast("Tier", model)]
+    else:
+        main = _option_ref(config, model, "--model")
+    return Selection(name, main, tiers, frozenset(replaced), main_from="--model")
 
 
-def _main_ref(selection: Selection) -> str:
-    main = selection.main
-    return selection.tiers[cast("Tier", main)] if main in TIERS else main
+def use_remembered(config: Config, selection: Selection) -> Selection:
+    """主模型取 profile 的 `main` 时，记下这个 profile 记住的主模型作为候选。
+
+    配置里的 `main` 与记录里的不同时删去记录；记住的模型已经不在 profile 的五个
+    位置与 `menu` 里，或者所在的通用来源缺少可用的 key 时，这一次从 `main` 开始，
+    记录保留。这几种情形各提示一行。是否在清单里留到 `settle_remembered` 核对
+    （设计 1.5）。
+    """
+    if selection.main_from != "main":
+        return selection
+    name = selection.profile
+    record = profiles.read().get(name)
+    if record is None:
+        return selection
+    profile = config.profiles[name]
+    if record.main != profile.main:
+        profiles.forget(name)
+        note(
+            f"claudex：profile {name} 的 main 改成了 {profile.main}，删去了它记住的"
+            f"主模型 {record.model}，这一次从 main 开始"
+        )
+        return selection
+    start = f"这一次从 main（{profile.main}）开始；记录保留"
+    if not profiles.contains(config, profile, record.model):
+        note(
+            f"claudex：profile {name} 记住的主模型 {record.model} 已经不在这个 "
+            f"profile 的五个位置与 menu 里，{start}"
+        )
+        return selection
+    source = config.sources[parse_ref(record.model)[0]]
+    if source.type in GENERIC_TYPES:
+        try:
+            usable = keys.read_source_key(source.name) is not None
+        except KeyFileError:
+            usable = False
+        if not usable:
+            note(
+                f"claudex：profile {name} 记住的主模型 {record.model} 所在的来源 "
+                f"{source.name} 没有可用的 key，{start}"
+            )
+            return selection
+    return replace(selection, remembered=record.model)
+
+
+def settle_remembered(selection: Selection, found: Lineup) -> Selection:
+    """按清单核对记住的主模型：在清单里就换上，不在就丢下并提示一行，记录保留。"""
+    ref = selection.remembered
+    if ref is None:
+        return selection
+    if found.get(ref) is None:
+        note(
+            f"claudex：profile {selection.profile} 记住的主模型 {ref} 此刻不在清单里，"
+            f"这一次从 main（{selection.main}）开始；记录保留"
+        )
+        return replace(selection, remembered=None)
+    return replace(selection, main=ref, main_from="remembered", remembered=None)
+
+
+def absorb_saved_model(config: Config, saved: str | None) -> None:
+    """把会话保存的主模型记到唯一含有它的 profile 名下（设计 1.5）。
+
+    `saved` 是视图用户设置里读出的 `model`（网关里的 id）；为 None（没有保存，或者
+    在菜单里选了 Default）时什么都不做，已有的记录不动。级别名、对应不到配置里的
+    模型、没有或有几个 profile 含有它时不记，提示一行。
+    """
+    if saved is None:
+        return
+    if saved in TIERS:
+        note(
+            f"claudex：会话里保存的主模型是级别名 {saved}，它不对应具体的模型，"
+            "没有记下；要记住主模型，请在 /model 的菜单里选具体的模型"
+        )
+        return
+    refs = profiles.refs_for(config, saved)
+    owners = [(name, ref) for ref in refs for name in profiles.holders(config, ref)]
+    if len(owners) == 1:
+        name, ref = owners[0]
+        profiles.remember(name, ref, config.profiles[name].main)
+        return
+    shown = refs[0] if len(refs) == 1 else saved
+    if not refs:
+        reason = f"网关的 id {saved} 不对应配置里的任何模型"
+    elif not owners:
+        reason = "它不在任何 profile 的五个位置与 menu 里"
+    else:
+        names = "、".join(dict.fromkeys(name for name, _ref in owners))
+        reason = f"{names} 都含有它"
+    note(
+        f"claudex：会话里保存的主模型 {shown} 没有记下：{reason}；要从它开始，"
+        "用 --model，或者改 profile 的 main"
+    )
 
 
 def _require(found: Lineup, ref: str) -> Model:
@@ -208,13 +314,12 @@ def _describe(model: Model, labels: Sequence[str]) -> str:
 
 
 def _labels(selection: Selection, ref: str) -> list[str]:
-    labels = [
+    labels = ["主模型"] if selection.main == ref else []
+    labels.extend(
         f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级"
         for t in TIERS
         if selection.tiers[t] == ref
-    ]
-    if _main_ref(selection) == ref:
-        labels.append("主模型")
+    )
     return labels
 
 
@@ -229,22 +334,29 @@ def _model_settings(config: Config, model: Model) -> dict[str, object]:
     return entry
 
 
-def _picker(selection: Selection, found: Lineup) -> dict[str, object]:
-    """`/model` 的各行。
+def _picker(config: Config, selection: Selection, found: Lineup) -> dict[str, object]:
+    """`/model` 的各行（设计 1.4）。
 
-    次序：主模型；四个级别这一次所用的模型；其余模型按清单的次序。只列清单里的
-    模型。
+    次序：主模型；四个级别这一次所用的模型；所选 profile 的 `menu` 各项按书写的
+    次序，来源展开成它在清单里的模型、按清单的次序。同一个模型只列一次；`menu`
+    里此刻不在清单的模型不列出。
     """
-    order: list[str] = [_main_ref(selection)]
+    order: list[str] = [selection.main]
     order.extend(selection.tiers[tier] for tier in TIERS)
-    order.extend(model.ref for model in found.models)
+    for item in config.profiles[selection.profile].menu:
+        if "/" in item:
+            order.append(item)
+        else:
+            order.extend(m.ref for m in found.models if m.source == item)
     rows: list[dict[str, object]] = []
     seen: set[str] = set()
     for ref in order:
         if ref in seen:
             continue
         seen.add(ref)
-        model = _require(found, ref)
+        model = found.get(ref)
+        if model is None:
+            continue
         row: dict[str, object] = {
             "model": model.gateway_id,
             "label": model.name,
@@ -338,7 +450,7 @@ def build_record(
             },
         }
     return {
-        "main": _require(lineup, _main_ref(selection)).gateway_id,
+        "main": _require(lineup, selection.main).gateway_id,
         "fast": fast,
         "renderer": renderer,
         "extras": extras,
@@ -377,10 +489,9 @@ def build_settings(
         env[prefix] = model.gateway_id
         env[f"{prefix}_NAME"] = model.name
         env[f"{prefix}_DESCRIPTION"] = _describe(model, [])
-    main = selection.main
-    main_value = main if main in TIERS else _require(lineup, main).gateway_id
-    settings["model"] = main_value
-    env["ANTHROPIC_DEFAULT_MODEL"] = main_value
+    main_id = _require(lineup, selection.main).gateway_id
+    settings["model"] = main_id
+    env["ANTHROPIC_DEFAULT_MODEL"] = main_id
     env["CLAUDEX_MAIN_CLAUDE_DIR"] = str(view.main_claude_dir().resolve())
     env["CLAUDEX_MAIN_CLAUDE_JSON"] = str(view.main_claude_json().resolve())
     if fast:
@@ -390,7 +501,7 @@ def build_settings(
         lines = [line for line in (inherited, FAST_HEADER_LINE) if line]
         env[CUSTOM_HEADERS_ENV] = "\n".join(lines)
     settings["env"] = env
-    settings["modelPicker"] = _picker(selection, lineup)
+    settings["modelPicker"] = _picker(config, selection, lineup)
     base_model_settings = settings.get("modelSettings")
     model_settings: dict[str, object] = (
         dict(cast("dict[str, object]", base_model_settings))
@@ -551,51 +662,64 @@ def _check_data_dirs() -> None:
             raise LaunchError(f"数据目录 {directory} 不存在", "运行 claudex init")
 
 
-def _used_refs(selection: Selection) -> list[str]:
-    refs = [selection.tiers[tier] for tier in TIERS]
-    main = _main_ref(selection)
-    return [*refs, main] if main not in refs else refs
+def _slots(selection: Selection) -> list[tuple[str, str, str]]:
+    """这一次用到的主模型与四个级别：(出处, 临时替换用的选项, 模型引用)。"""
+    name = selection.profile
+    origins: dict[MainFrom, str] = {
+        "--model": "--model 给出的主模型",
+        "--all": "--all 给出的主模型",
+        "main": f"profile {name} 的 main 键",
+        "remembered": f"profile {name} 记住的主模型",
+    }
+    result = [(origins[selection.main_from], "--model", selection.main)]
+    for tier in TIERS:
+        if tier in selection.replaced:
+            option = "--all" if selection.main_from == "--all" else f"--{tier}"
+            label = f"{option} 给出的 {tier} 级"
+        else:
+            label = f"profile {name} 的 {tier} 键"
+        result.append((label, f"--{tier}", selection.tiers[tier]))
+    return result
 
 
-def _check_keys(config: Config, selection: Selection) -> None:
-    for ref in _used_refs(selection):
+def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> None:
+    """这一次用到的模型所在的通用来源都要有 key；`include_main` 为假时不查主模型。"""
+    for index, (label, _option, ref) in enumerate(_slots(selection)):
+        if index == 0 and not include_main:
+            continue
         source = config.sources[parse_ref(ref)[0]]
         if source.type in GENERIC_TYPES and keys.read_source_key(source.name) is None:
             raise LaunchError(
-                f"这次启动用到的来源 {source.name!r} 缺少 key 文件",
+                f"{label} {ref} 所在的来源 {source.name!r} 缺少 key 文件",
                 f"运行 claudex key set {source.name}，从标准输入给出它的 key",
             )
 
 
-def _missing(selection: Selection, found: Lineup) -> list[tuple[str, str]]:
-    """不在清单里的四个级别与主模型：(说明, 引用)。"""
-    result = [
-        (f"{tier} 级", selection.tiers[tier])
-        for tier in TIERS
-        if found.get(selection.tiers[tier]) is None
-    ]
-    main = selection.main
-    if main not in TIERS and found.get(main) is None:
-        result.append(("主模型", main))
-    return result
+def _missing(selection: Selection, found: Lineup) -> list[tuple[str, str, str]]:
+    """不在清单里的主模型与四个级别：(出处, 临时替换用的选项, 引用)。"""
+    return [slot for slot in _slots(selection) if found.get(slot[2]) is None]
 
 
 def _lineup_for(
-    config: Config, client: GatewayClient, selection: Selection, *, wait: bool
+    config: Config,
+    client: GatewayClient,
+    selection: Selection,
+    found: Lineup,
+    *,
+    wait: bool,
 ) -> Lineup:
-    found = lineup.build_lineup(config, client)
+    """从已经取到的清单 `found` 开始，按需等待这一次用到的模型出现在清单里。"""
     deadline = time.monotonic() + LINEUP_WAIT
     while wait and _missing(selection, found) and time.monotonic() < deadline:
         time.sleep(LINEUP_POLL)
         found = lineup.build_lineup(config, client)
     missing = _missing(selection, found)
     if missing:
-        label, ref = missing[0]
+        label, option, ref = missing[0]
         close = difflib.get_close_matches(ref, [m.ref for m in found.models], n=3)
         similar = "、".join(close) if close else "没有相近的"
-        option = "--model" if label == "主模型" else f"--{label.split()[0]}"
         raise LaunchError(
-            f"{label}引用的模型 {ref} 不在清单里；清单里相近的模型：{similar}",
+            f"{label} {ref} 不在清单里；清单里相近的模型：{similar}",
             f"改正配置，或者临时替换：claudex {option} <模型引用>；"
             "运行 claudex models 查看清单",
         )
@@ -657,14 +781,19 @@ def launch(
     claude = claude_binary()
     _check_client_key_helper()
     _check_data_dirs()
-    _check_keys(config, selection)
+    # 有记住的主模型作为候选时，main 只是后备，等核对清单之后再查它的 key
+    _check_keys(config, selection, include_main=selection.remembered is None)
     metadata = lineup.static_metadata(config)
     running = process.ensure_running(config, metadata, extra=gateway_extra)
     client = GatewayClient(
         config.port, keys.read_client_key(), keys.read_management_key()
     )
-    found = _lineup_for(config, client, selection, wait=running.rewritten)
-    main_model = _require(found, _main_ref(selection))
+    first = lineup.build_lineup(config, client)
+    # 记住的主模型只按第一次取到的清单核对，不为它等待网关（设计 1.5）
+    selection = settle_remembered(selection, first)
+    _check_keys(config, selection, include_main=True)
+    found = _lineup_for(config, client, selection, first, wait=running.rewritten)
+    main_model = _require(found, selection.main)
     if fast and main_model.source_type != "codex":
         note(
             f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 在 "

@@ -7,7 +7,9 @@ claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用
 
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
-算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。
+算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。会话保存的 `model` 不保留，
+启动时先经 `saved_model` 在同一把锁之下读出；按模型保存的 `modelSettings` 按条目
+保留（设计 1.5）。
 """
 
 import copy
@@ -55,9 +57,12 @@ DROPPED_KEYS: tuple[str, ...] = (
 MODEL_KEYS: tuple[str, ...] = (
     "model",
     "effortLevel",
-    "modelSettings",
     *DROPPED_KEYS[1:],
 )
+# 按条目求差异的顶层键：整块的新增与删去拆成逐个条目，冲突只在同一个条目上判断
+ENTRY_KEYS: tuple[str, ...] = ("modelSettings",)
+# 一个条目的键路径长度：顶层键加条目名
+_ENTRY_DEPTH = 2
 DROPPED_ENV_PREFIX = "ANTHROPIC_"
 _LIST_KINDS = ("add_items", "remove_items")
 
@@ -239,10 +244,21 @@ def diff(base: Document, other: Document) -> tuple[Change, ...]:
 
     两边都是映射时逐键比较：新增的键记为 `set`，删去的记为 `delete`；两边都是列表
     时按元素比较，元素以内容判等、相同的只算一个，记为 `add_items` 与
-    `remove_items`；其余情形取值不同时记为 `replace`。
+    `remove_items`；其余情形取值不同时记为 `replace`。`ENTRY_KEYS` 里的顶层键在
+    两边都是映射或者缺失时按条目比较，缺失当作空的映射，所以整块的新增与删去记为
+    逐个条目的 `set` 与 `delete`。
     """
     out: list[Change] = []
-    _diff_into(base, other, (), out)
+    entry_keys = [
+        key
+        for key in ENTRY_KEYS
+        if isinstance(base.get(key, {}), dict) and isinstance(other.get(key, {}), dict)
+    ]
+    plain_base = {k: v for k, v in base.items() if k not in entry_keys}
+    plain_other = {k: v for k, v in other.items() if k not in entry_keys}
+    _diff_into(plain_base, plain_other, (), out)
+    for key in entry_keys:
+        _diff_into(base.get(key, {}), other.get(key, {}), (key,), out)
     return tuple(out)
 
 
@@ -297,7 +313,17 @@ def reconcile(
 
 
 def _apply_one(document: Document, change: Change) -> bool:
-    """把一处改动套到 `document` 上；上一级不存在或类型不符时返回 False。"""
+    """把一处改动套到 `document` 上；上一级不存在或类型不符时返回 False。
+
+    `ENTRY_KEYS` 里的顶层键缺失时，写入其中一个条目会先建立这个键。
+    """
+    if (
+        len(change.path) == _ENTRY_DEPTH
+        and change.path[0] in ENTRY_KEYS
+        and change.kind in ("set", "replace")
+        and change.path[0] not in document
+    ):
+        document[change.path[0]] = {}
     parent: object = document
     for key in change.path[:-1]:
         if not isinstance(parent, dict) or key not in parent:
@@ -685,6 +711,30 @@ def inspect() -> ViewState:
                 broken.append(entry.name)
     changes, _reset = _claudex_changes(view) if view.is_dir() else ((), False)
     return ViewState(tuple(broken), tuple(stranded), changes)
+
+
+def saved_model(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> str | None:
+    """在视图目录的锁之下读出视图用户设置里会话保存的 `model`，不改动任何文件。
+
+    会话里 `/model` 回车保存的选择写在这里（设计 1.5）；随后的 `sync` 按底稿重写
+    用户设置、不带 `model`，所以每一次保存只被读出一次。视图目录或用户设置不存在、
+    不能解析成对象，或者 `model` 不是非空的字符串时返回 None；视图目录不存在时不建立
+    任何目录与锁文件。
+
+    异常
+    ----------
+    LaunchError
+        等锁超时。
+    """
+    view = view_dir()
+    if not view.is_dir():
+        return None
+    with _locked(view, lock_timeout):
+        document = _read_optional(view / SETTINGS_NAME)
+    if not isinstance(document, dict):
+        return None
+    value = document.get("model")
+    return value if isinstance(value, str) and value else None
 
 
 def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:
