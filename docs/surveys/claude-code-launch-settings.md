@@ -159,13 +159,13 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - `ConfigChange` 在设置文件变动之后触发，阻止的是新设置应用到运行中的会话，不阻止写文件；并且本会话自己的保存不触发 `ConfigChange`：“Rules and settings you save with **Yes, and don't ask again**, `/permissions`, or `/model`, in the session you saved them from. If another open session loads the same file, the hooks run there.”（官方文档，hooks 页，2026-12-01；来源 8）。实测中，启动设置里登记一条 `ConfigChange` 的 hook，三种权限规则的写入（本地项目设置、共享项目设置、用户设置）发生之后等 5 秒，hook 一次都没有触发（实测，2026-12-01，2.1.332，非交互会话；来源 14）。
 - `PreModelSwitch` 在切换模型之前运行，可以拦下切换，自 2.1.251 起；文档写明目标没有规范名时，例如只有网关认识的 id，每个 `PreModelSwitch` hook 都运行，不看匹配器（官方文档，hooks 页，2026-12-01；来源 8）。文档没有写 `PreModelSwitch` 能将保存改成只对当前会话生效。
 
-经 `CLAUDE_CONFIG_DIR` 改指到视图目录、以 `--settings` 传入写了 `model`、`modelPicker`（`replaceBuiltInOptions` 为真）与 `modelSettings` 的启动设置之后，交互会话里的保存读到下面这些（实测，2026-12-05，2.1.336；来源 18）：
+经 `CLAUDE_CONFIG_DIR` 改指到视图目录、以 `--settings` 传入写了 `model`、`modelPicker`（`replaceBuiltInOptions` 为真）与 `modelSettings` 的启动设置时，交互会话里保存的读数如下（实测，2026-12-05，2.1.336；来源 18）：
 
-- `/model` 里选一行按回车，`model` 写进视图目录里的用户设置，值是这一行的网关 id；启动设置里写了 `model` 不妨碍写入，主配置目录的用户设置与启动设置都不变。按 `s` 不写入。
+- `/model` 里选一行按回车，`model` 写入视图目录里的用户设置，值是这一行的网关 id；启动设置里写了 `model` 不妨碍写入，主配置目录的用户设置与启动设置都不变。按 `s` 时不写入。
 - 直接输入 `/model <级别别名>`（例如 `/model opus`）时，界面写“Set model to <这一级别的显示名> and saved as your default”，用户设置里写入的是别名本身（`"model": "opus"`），不是解析之后的 id。
 - 在选择器里选 Default 一行按回车，用户设置里的 `model` 键被删去。
-- 直接输入一个网关不认识的 id 时，Claude Code 先以这个 id 向网关发一次验证请求；验证失败时界面报错，不写入。
-- `/effort` 的保存写进同一份用户设置的 `modelSettings`，键是当时主模型的网关 id，带 `behavesAs` 的行同样如此。
+- 直接输入一个网关不认识的 id 时，Claude Code 先以这个 id 向网关发送一次验证请求；验证失败时界面报错而不写入。
+- `/effort` 的保存写入同一份用户设置的 `modelSettings`，键是当时主模型的网关 id，带 `behavesAs` 的行同样如此。
 - 从没保存过档位的网关模型，请求里的档位是 `high`；带 `behavesAs: "claude-opus-5-5"` 的行是 `medium`，即所写 Claude 型号的缺省。
 
 信任对话框写在哪里，未核实。文档对 `CLAUDE_CONFIG_DIR` 只写“All settings, session history, and plugins are stored under this path.”（官方文档，env-vars 页，2026-12-01；来源 4）。变更说明 2.1.327 有一条“Fixed `/statusline` writing to `~/.claude/settings.json` when `CLAUDE_CONFIG_DIR` points to another folder”（变更说明，2026-11-29；来源 11），说明较早的版本里至少有一个命令不跟随这个变量。
@@ -310,4 +310,4 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 15. 实测：视图目录的实验，含 `--continue` 互相接续、全新 `.claude.json` 经链接的改写与 `.claude.json` 键名的两次比较，2026-12-01，Claude Code 2.1.332；原始记录不随仓库保存。
 16. 实测：插件目录的实验，四种放法，不联网，2026-12-01，Claude Code 2.1.332；原始记录不随仓库保存。
 17. 源码：Claude Code 2.1.280 与 2.1.281 的程序里状态栏载荷的构造段，`LC_ALL=C grep -aoE '.{80}model_scoped.{120}' <程序>`，2026-09-24。
-18. 实测：交互会话里的保存实验，两轮，假主目录、视图目录与本地的假网关，维护者在终端里操作，另有一个进程每 0.2 秒记录视图目录用户设置的变化，2026-12-05，Claude Code 2.1.336；原始记录不随仓库保存。
+18. 实测：交互会话里的保存实验，共两轮，使用假主目录、视图目录与本地的假网关，由维护者在终端里操作，另有一个进程每 0.2 秒记录一次视图目录用户设置的变化，2026-12-05，Claude Code 2.1.336；原始记录不随仓库保存。
