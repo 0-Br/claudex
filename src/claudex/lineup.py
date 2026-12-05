@@ -322,8 +322,8 @@ def _catalog(
 
 def _needs_catalog(config: Config) -> bool:
     has_openrouter = any(s.type == "openrouter" for s in config.sources.values())
-    has_price = any(m.price is not None for m in config.models.values())
-    return has_openrouter or has_price
+    has_catalog = any(m.catalog is not None for m in config.models.values())
+    return has_openrouter or has_catalog
 
 
 def _catalog_key(upstream_id: str) -> str:
@@ -513,8 +513,8 @@ def _price(
     config: Config, source: Source, upstream: str, catalog: Mapping[str, _CatalogEntry]
 ) -> Price | None:
     override = config.models.get(f"{source.name}/{upstream}")
-    if override is not None and override.price is not None:
-        key: str | None = override.price
+    if override is not None and override.catalog is not None:
+        key: str | None = override.catalog
     elif source.type == "openrouter":
         key = _catalog_key(upstream)
     else:

@@ -39,7 +39,6 @@ from claudex.config import (
     Tier,
     load_claude_extra,
     load_config,
-    profile_defaults,
 )
 from claudex.gateway import install, process, render
 from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
@@ -239,21 +238,12 @@ def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
     return rest, args[index + 1]
 
 
-def _profile_marks(
-    config: Config, name: str
-) -> tuple[dict[str, list[Tier]], dict[str, list[Tier]], dict[Tier, ConfigError]]:
-    """一个 profile 的默认标在哪些模型上：(默认, 借用, 定不出的级别与原因)。"""
-    result = profile_defaults(config, name)
-    defaults: dict[str, list[Tier]] = {}
-    borrowed: dict[str, list[Tier]] = {}
-    for tier in TIERS:
-        ref = result.refs.get(tier)
-        if ref is None:
-            continue
-        defaults.setdefault(ref, []).append(tier)
-        if tier in result.borrowed:
-            borrowed.setdefault(ref, []).append(tier)
-    return defaults, borrowed, dict(result.unresolved)
+def _profile_marks(config: Config, name: str) -> dict[str, list[Tier]]:
+    """一个 profile 的四个级别标在哪些模型上：模型引用与它占的级别。"""
+    marks: dict[str, list[Tier]] = {}
+    for tier, ref in config.profiles[name].tiers.items():
+        marks.setdefault(ref, []).append(tier)
+    return marks
 
 
 def _models(args: list[str]) -> int:
@@ -284,13 +274,12 @@ def _models(args: list[str]) -> int:
             config.port, keys.read_client_key(), keys.read_management_key()
         )
     found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
-    defaults, borrowed, unresolved = _profile_marks(config, profile_name)
+    marks = _profile_marks(config, profile_name)
     models = [m for m in found.models if source_name in (None, m.source)]
     if "--json" in flags:
         payload = {
             "gateway": "running" if status.healthy else "not_running",
             "profile": profile_name,
-            "unresolved": {tier: error.message for tier, error in unresolved.items()},
             "origins": dict(found.origins),
             "missing": list(found.missing),
             "models": [
@@ -301,9 +290,7 @@ def _models(args: list[str]) -> int:
                     "context": m.context,
                     "efforts": None if m.efforts is None else list(m.efforts),
                     "rewrites": dict(effort.rewrites(m.efforts)) if m.efforts else {},
-                    "tier": launch.model_tier(config, m.ref),
-                    "defaults": defaults.get(m.ref, []),
-                    "borrowed": borrowed.get(m.ref, []),
+                    "defaults": marks.get(m.ref, []),
                 }
                 for m in models
             ],
@@ -313,14 +300,11 @@ def _models(args: list[str]) -> int:
     if not status.healthy:
         note("claudex：网关没有运行，清单只取自缓存，没有与网关核对")
     which = "默认的 profile" if profile is None else "--profile 所选"
-    emit(f"profile {profile_name}（{which}）的四个级别：")
+    chosen = config.profiles[profile_name]
+    emit(f"profile {profile_name}（{which}）的主模型与四个级别：")
+    emit(f"  主模型：{chosen.main}")
     for tier in TIERS:
-        error = unresolved.get(tier)
-        if error is not None:
-            emit(f"  [!] {tier} 级定不出：{error.message}；{error.fix}")
-        else:
-            ref = next(r for r, tiers in defaults.items() if tier in tiers)
-            emit(f"  {tier} 级：{ref}")
+        emit(f"  {tier} 级：{chosen.tiers[tier]}")
     layer = {"live": "在线", "cache": "缓存", "none": "没有数据"}
     for source in config.sources.values():
         if source_name not in (None, source.name):
@@ -332,11 +316,7 @@ def _models(args: list[str]) -> int:
             if m.context is not None:
                 parts.append(f"上下文 {m.context}")
             parts.append(_efforts_text(m.efforts))
-            parts.append(f"级别 {launch.model_tier(config, m.ref) or '无'}")
-            roles = [
-                f"{t} 级的默认" + ("（借用）" if t in borrowed.get(m.ref, []) else "")
-                for t in defaults.get(m.ref, [])
-            ]
+            roles = [f"{t} 级" for t in marks.get(m.ref, [])]
             if roles:
                 parts.append("[" + "、".join(roles) + "]")
             emit("  ".join(parts))

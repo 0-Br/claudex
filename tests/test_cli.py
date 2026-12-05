@@ -45,21 +45,20 @@ type = "openai"
 base_url = "{base_url}"
 models = ["model-h"]
 
-[models."sub/model-a"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."oa/model-h"]
-tier = "haiku"
-
 [profiles.main]
-sources = ["sub", "oa"]
+main = "sub/model-a"
+fable = "sub/model-a"
+opus = "sub/model-b"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
+menu = ["sub", "oa"]
 
 [profiles.alt]
-models = ["oa/model-h"]
+main = "oa/model-h"
+fable = "oa/model-h"
+opus = "oa/model-h"
+sonnet = "oa/model-h"
+haiku = "oa/model-h"
 """
 
 
@@ -163,7 +162,7 @@ def test_no_arguments_launches(launched: LaunchCall, write_config: WriteConfig) 
     _write(write_config)
     cli.main([])
     selection, fast, rest = launched.calls[0]
-    assert (selection.main, fast, rest) == ("fable", False, [])
+    assert (selection.main, fast, rest) == ("sub/model-a", False, [])
 
 
 def test_arguments_after_double_dash_pass_through(
@@ -179,10 +178,10 @@ def test_arguments_after_double_dash_pass_through(
     [
         (["--model", "opus"], "opus", {}),
         (["--model", "oa/model-h"], "oa/model-h", {}),
-        (["--fable", "oa/model-h"], "fable", {"fable": "oa/model-h"}),
-        (["--opus", "oa/model-h"], "fable", {"opus": "oa/model-h"}),
-        (["--sonnet", "oa/model-h"], "fable", {"sonnet": "oa/model-h"}),
-        (["--haiku", "sub/model-b"], "fable", {"haiku": "sub/model-b"}),
+        (["--fable", "oa/model-h"], "sub/model-a", {"fable": "oa/model-h"}),
+        (["--opus", "oa/model-h"], "sub/model-a", {"opus": "oa/model-h"}),
+        (["--sonnet", "oa/model-h"], "sub/model-a", {"sonnet": "oa/model-h"}),
+        (["--haiku", "sub/model-b"], "sub/model-a", {"haiku": "sub/model-b"}),
         (
             ["--all", "oa/model-h"],
             "oa/model-h",
@@ -254,19 +253,6 @@ def test_profile_option_needs_value(write_config: WriteConfig) -> None:
     _write(write_config)
     assert cli.main(["--profile"]) == 2
     assert cli.main(["--profile", "--", "x"]) == 2
-
-
-def test_unresolved_profile_stops_launch(
-    launched: LaunchCall,
-    write_config: WriteConfig,
-    roots: Roots,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _write(write_config)
-    assert cli.main(["--profile", "alt"]) == 1
-    assert "fable" in capsys.readouterr().err
-    assert launched.calls == []
-    _state_untouched(roots)
 
 
 def test_help_lists_profile_option(capsys: pytest.CaptureFixture[str]) -> None:
@@ -557,17 +543,16 @@ def test_models_with_running_gateway(
     assert "medium→low" in out
     assert "档位 未核实" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
-    assert "级别 fable" in line_a
-    assert "fable 级的默认" in line_a
-    assert "sonnet 级的默认（借用）" in line_a
+    assert "[fable 级、sonnet 级]" in line_a
     line_h = next(line for line in out.splitlines() if line.startswith("  oa/model-h"))
-    assert "haiku 级的默认" in line_h
+    assert "[haiku 级]" in line_h
+    assert "  主模型：sub/model-a" in out
     assert "fable 档" not in out
     assert "profile main" in out
     assert CLIENT_KEY not in out
 
 
-def test_models_profile_option_marks_unresolved(
+def test_models_profile_option(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(["gateway", "start"]) == 0
@@ -575,22 +560,20 @@ def test_models_profile_option_marks_unresolved(
     assert cli.main(["models", "--profile", "alt"]) == 0
     out = capsys.readouterr().out
     assert "profile alt" in out
-    assert any(
-        "fable 级" in line and "定不出" in line and "写明用哪个" in line
-        for line in out.splitlines()
-    )
+    assert "  fable 级：oa/model-h" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
-    assert "默认" not in line_a
+    assert "级" not in line_a
     assert cli.main(["models", "--profile", "nope"]) == 2
     assert cli.main(["models", "--profile"]) == 2
 
 
 DASH_PROFILE = """
 [profiles.-x]
-models = ["oa/model-h"]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-b"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
 """
 
 
@@ -653,11 +636,8 @@ def test_models_json(
     assert refs == ["sub/model-a", "sub/model-b"]
     first = payload["models"][0]
     assert first["rewrites"] == {"medium": "low", "xhigh": "high", "max": "high"}
-    assert first["tier"] == "fable"
     assert first["defaults"] == ["fable", "sonnet"]
-    assert first["borrowed"] == ["sonnet"]
     assert payload["profile"] == "main"
-    assert payload["unresolved"] == {}
     assert payload["models"][1]["efforts"] is None
     assert payload["models"][1]["defaults"] == ["opus"]
 

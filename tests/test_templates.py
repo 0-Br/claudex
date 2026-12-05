@@ -24,10 +24,13 @@ def test_starter_parses(tmp_path: Path) -> None:
     path = tmp_path / "claudex.toml"
     path.write_text(_template("claudex.toml"), encoding="utf-8")
     loaded = config.load_config(path)
-    for name in loaded.profiles:
-        result = config.profile_defaults(loaded, name)
-        assert set(result.refs) == set(config.TIERS), name
-        assert result.unresolved == {}
+    assert set(loaded.profiles) == {"daily", "sub"}
+    for name, profile in loaded.profiles.items():
+        assert tuple(profile.tiers) == config.TIERS, name
+    # 起步文件的 menu 两种写法各有一例：来源名与模型引用
+    menu = loaded.profiles["daily"].menu
+    assert any("/" in item for item in menu)
+    assert any("/" not in item for item in menu)
 
 
 def test_starter_covers_every_key() -> None:

@@ -1,7 +1,7 @@
 """启动：四个级别的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
 
 启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，四个级别与主模型已经
-由 `resolve_selection` 按所选 profile 与启动选项确定（profile 设计 1.2、1.3）；这里
+由 `resolve_selection` 按所选 profile 与启动选项确定；这里
 依次取不依赖网关的元数据、准备网关、取清单、核对这次用到的模型在清单里，再同步
 视图目录、写出启动设置与记录文件、整理环境变量，最后
 `exec claude --settings <文件> <其余参数>`。
@@ -30,10 +30,8 @@ from claudex.config import (
     TIERS,
     Config,
     Tier,
-    is_member,
     load_claude_extra,
     parse_ref,
-    profile_defaults,
 )
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
@@ -76,9 +74,9 @@ _SESSION_NAME = re.compile(
 class Selection:
     """这次启动的 profile、四个级别与主模型。`main` 是级别名，或者一个模型引用。
 
-    `profile` 决定 `/model` 里先列哪些成员；带 `--all` 时它仍是所选或默认的 profile，
-    但四个级别不取它的默认。`replaced` 是被启动选项替换的级别，`/model` 里把这些
-    级别的模型写成这一次的替换，不写成 profile 的默认。
+    带 `--all` 时 `profile` 仍是所选或默认的 profile，但四个级别与主模型不取它的。
+    `replaced` 是被启动选项替换的级别，`/model` 里把这些级别的模型写成这一次的
+    替换，不写成 profile 的级别。
     """
 
     profile: str
@@ -137,7 +135,8 @@ def resolve_selection(
 ) -> Selection:
     """按所选 profile 与启动选项确定这次启动的四个级别与主模型，不访问网络。
 
-    被启动选项替换的级别不按设计 1.2 确定默认；带 `--all` 时不确定任何默认。
+    四个级别取 profile 的四个键，被启动选项替换的级别取选项的值；主模型取
+    `--model`，没有时取 profile 的 `main`；带 `--all` 时五者都取 `--all` 的值。
 
     参数
     ----------
@@ -157,8 +156,6 @@ def resolve_selection(
     UsageError
         profile 名不存在，引用的写法不对、指向配置里没有的来源，或者 `--all` 与
         `--model`、`--fable` 等选项同用。
-    ConfigError
-        所选 profile 有一个需要确定的级别定不出默认。
     """
     if all_ref is not None and (model is not None or overrides):
         raise UsageError(
@@ -177,18 +174,14 @@ def resolve_selection(
     replaced: dict[Tier, str] = {
         tier: _option_ref(config, ref, f"--{tier}") for tier, ref in overrides.items()
     }
-    main: Tier | str = config.profiles[name].main
+    chosen = config.profiles[name]
+    main: Tier | str = chosen.main
     if model is not None:
         main = model if model in TIERS else _option_ref(config, model, "--model")
-    defaults = profile_defaults(config, name, skip=tuple(replaced))
-    for tier in TIERS:
-        if tier in defaults.unresolved:
-            raise defaults.unresolved[tier]
     tiers: dict[Tier, str] = {
-        tier: replaced[tier] if tier in replaced else defaults.refs[tier]
-        for tier in TIERS
+        tier: replaced.get(tier, chosen.tiers[tier]) for tier in TIERS
     }
-    return Selection(name, cast("Tier | str", main), tiers, frozenset(replaced))
+    return Selection(name, main, tiers, frozenset(replaced))
 
 
 def _main_ref(selection: Selection) -> str:
@@ -214,20 +207,12 @@ def _describe(model: Model, labels: Sequence[str]) -> str:
     return text
 
 
-def model_tier(config: Config, ref: str) -> Tier | None:
-    """模型在 `[models]` 里写明的级别；没有写时为 None。"""
-    override = config.models.get(ref)
-    return override.tier if override is not None else None
-
-
-def _labels(config: Config, selection: Selection, ref: str) -> list[str]:
-    tier = model_tier(config, ref)
-    labels = [f"级别 {tier or '无'}"]
-    labels.extend(
-        f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级的默认"
+def _labels(selection: Selection, ref: str) -> list[str]:
+    labels = [
+        f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级"
         for t in TIERS
         if selection.tiers[t] == ref
-    )
+    ]
     if _main_ref(selection) == ref:
         labels.append("主模型")
     return labels
@@ -244,19 +229,14 @@ def _model_settings(config: Config, model: Model) -> dict[str, object]:
     return entry
 
 
-def _picker(config: Config, selection: Selection, found: Lineup) -> dict[str, object]:
-    """`/model` 的各行（设计 1.5）。
+def _picker(selection: Selection, found: Lineup) -> dict[str, object]:
+    """`/model` 的各行。
 
-    次序：主模型；四个级别这一次所用的模型；所选 profile 的其余成员，按 fable、
-    opus、sonnet、haiku、无级别分组；其余模型按来源。只列清单里的模型。
+    次序：主模型；四个级别这一次所用的模型；其余模型按清单的次序。只列清单里的
+    模型。
     """
-    profile = config.profiles[selection.profile]
-    members = [m.ref for m in found.models if is_member(config, profile, m.ref)]
-    groups: tuple[Tier | None, ...] = (*TIERS, None)
     order: list[str] = [_main_ref(selection)]
     order.extend(selection.tiers[tier] for tier in TIERS)
-    for group in groups:
-        order.extend(ref for ref in members if model_tier(config, ref) == group)
     order.extend(model.ref for model in found.models)
     rows: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -268,7 +248,7 @@ def _picker(config: Config, selection: Selection, found: Lineup) -> dict[str, ob
         row: dict[str, object] = {
             "model": model.gateway_id,
             "label": model.name,
-            "description": _describe(model, _labels(config, selection, ref)),
+            "description": _describe(model, _labels(selection, ref)),
         }
         if model.behaves_as is not None:
             row["behavesAs"] = model.behaves_as
@@ -410,7 +390,7 @@ def build_settings(
         lines = [line for line in (inherited, FAST_HEADER_LINE) if line]
         env[CUSTOM_HEADERS_ENV] = "\n".join(lines)
     settings["env"] = env
-    settings["modelPicker"] = _picker(config, selection, lineup)
+    settings["modelPicker"] = _picker(selection, lineup)
     base_model_settings = settings.get("modelSettings")
     model_settings: dict[str, object] = (
         dict(cast("dict[str, object]", base_model_settings))
@@ -596,7 +576,7 @@ def _missing(selection: Selection, found: Lineup) -> list[tuple[str, str]]:
     ]
     main = selection.main
     if main not in TIERS and found.get(main) is None:
-        result.append(("--model 给出的主模型", main))
+        result.append(("主模型", main))
     return result
 
 
@@ -613,7 +593,7 @@ def _lineup_for(
         label, ref = missing[0]
         close = difflib.get_close_matches(ref, [m.ref for m in found.models], n=3)
         similar = "、".join(close) if close else "没有相近的"
-        option = "--model" if label.startswith("--model") else f"--{label.split()[0]}"
+        option = "--model" if label == "主模型" else f"--{label.split()[0]}"
         raise LaunchError(
             f"{label}引用的模型 {ref} 不在清单里；清单里相近的模型：{similar}",
             f"改正配置，或者临时替换：claudex {option} <模型引用>；"

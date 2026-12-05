@@ -22,6 +22,7 @@ type WriteConfig = Callable[[str], Path]
 
 PROFILE = """
 [profiles.main]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
@@ -142,7 +143,7 @@ def test_subscription_price_from_config(
     write_config: WriteConfig, catalog: FakeServices
 ) -> None:
     del catalog
-    extra = '[models."sub/model-a"]\nprice = "vendor/model-f"\n'
+    extra = '[models."sub/model-a"]\ncatalog = "vendor/model-f"\n'
     cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
     client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
     model = lineup.build_lineup(cfg, client).get("sub/model-a")
@@ -476,7 +477,7 @@ efforts = []
 
 [models."oa/model-h"]
 efforts = ["high", "low"]
-price = "vendor/model-f"
+catalog = "vendor/model-f"
 input = ["text", "image"]
 behaves_as = "claude-model-alpha"
 

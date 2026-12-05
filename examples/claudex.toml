@@ -44,34 +44,27 @@ models = ["model-e", "model-f"]
 context = 256000                # 上下文长度
 efforts = ["low", "high"]       # 受支持的推理档位；空列表表示不支持推理档位
 name = "Model C"                # 显示名
-price = "vendor/model-c"        # 计价时借用的 OpenRouter 目录条目
+catalog = "vendor/model-c"      # 对应的 OpenRouter 目录条目：参考单价与分数取自它
 input = ["text", "image"]       # 接受的输入类型，只用于 openrouter 与 openai 类来源
 behaves_as = "claude-model-id"  # 让 Claude Code 按这个 Claude 型号的规格对待它
-tier = "haiku"                  # 模型的级别：fable、opus、sonnet、haiku 之一
 
-[models."or/vendor/model-d:floor"]
-tier = "fable"
-
-[models."sub/model-b"]
-tier = "opus"
-
-[models."plan/model-e"]
-tier = "sonnet"
-
-# profile 是一组模型，决定 fable、opus、sonnet、haiku 四个级别各自的默认。
-# 成员是 sources 所列来源的模型、models 所列的模型与写明的默认三者的并集。
-# 没有写明的级别取成员里标为这个级别的唯一一个模型；没有或者有几个时报错，
-# 这时在 profile 里写明这个级别用哪个模型。main 指明主模型取哪一个级别，缺省 fable。
+# profile 写明主模型与 fable、opus、sonnet、haiku 四个级别各用哪个模型，五个键都必填，
+# 各是一个模型引用；同一个模型可以占几个位置。main 是主会话的起点。
+# menu 可选，列出 /model 里另外可见的来源名或模型引用；来源名表示它的全部模型。
 # 启动时用 --profile <名> 选 profile；临时换模型用启动选项：
 # --model、--fable、--opus、--sonnet、--haiku、--all。
 [profiles.daily]
-models = ["or/vendor/model-d:floor", "plan/model-e", "or/vendor/model-c"]
+main = "or/vendor/model-d:floor"
+fable = "or/vendor/model-d:floor"
 opus = "sub/model-b"
+sonnet = "plan/model-e"
+haiku = "or/vendor/model-c"
+menu = ["plan", "mine/model-h"]
 
 [profiles.sub]
-sources = ["sub"]
-main = "opus"
+main = "sub/model-b"
 fable = "or/vendor/model-d:floor"
+opus = "sub/model-b"
 sonnet = "plan/model-e"
 haiku = "or/vendor/model-c"
 

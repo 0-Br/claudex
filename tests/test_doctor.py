@@ -39,15 +39,14 @@ models = ["model-h"]
 [models."oa/model-h"]
 efforts = ["low", "high"]
 context = 90000
-tier = "haiku"
-
-[models."sub/model-a"]
-tier = "fable"
 
 [profiles.main]
-sources = ["sub", "oa"]
+main = "sub/model-a"
+fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
+haiku = "oa/model-h"
+menu = ["sub", "oa"]
 """
 
 
@@ -214,7 +213,7 @@ def test_generated_files_permission_fixed(
 
 
 def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
-    """oa/model-h 是 haiku 级的默认：它的来源缺 key 会拦下启动，记 fail。"""
+    """oa/model-h 占 haiku 级：它的来源缺 key 会拦下启动，记 fail。"""
     (roots.config / "keys" / "oa.key").unlink()
     findings = _of(_run(ready), "key 与登录")
     assert any(f.level == "fail" and "oa" in f.message for f in findings)
@@ -222,10 +221,9 @@ def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
 
 
 def test_missing_source_key_of_member_only(ready: Path, roots: Roots) -> None:
-    """来源只带来不当默认的成员时缺 key 不拦启动，记 warn。"""
-    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
-    text = text.replace(
-        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
+    """来源只经 menu 用到、不占任何位置时缺 key 不拦启动，记 warn。"""
+    text = ready.read_text(encoding="utf-8").replace(
+        'haiku = "oa/model-h"', 'haiku = "sub/model-a"'
     )
     ready.write_text(text, encoding="utf-8")
     (roots.config / "keys" / "oa.key").unlink()
@@ -341,10 +339,6 @@ def test_profile_section(ready: Path) -> None:
     findings = _of(_run(ready), "profile")
     assert "fail" not in {f.level for f in findings}
     assert any("主模型" in f.message for f in findings)
-    # opus、sonnet 写明的默认都是 fable 级的模型：借用记 info
-    borrowed = [f for f in findings if "借用" in f.message]
-    assert {f.level for f in borrowed} == {"info"}
-    assert any("opus" in f.message for f in borrowed)
     assert "档" not in _text(findings)
     ready.write_text(
         ready.read_text(encoding="utf-8").replace(
@@ -360,43 +354,33 @@ def test_profile_section(ready: Path) -> None:
 
 
 def test_profile_section_other_profiles(ready: Path) -> None:
-    """不是默认的 profile 同样逐个核对：定不出与不在清单里记 fail。"""
+    """不是默认的 profile 同样逐个核对：主模型或级别不在清单里记 fail。"""
     text = ready.read_text(encoding="utf-8")
     text = (
         'default_profile = "main"\n'
         + text
         + (
-            '[models."sub/model-zz"]\ntier = "opus"\n'
-            '[profiles.thin]\nmodels = ["oa/model-h"]\n'
-            '[profiles.gone]\nsources = ["sub", "oa"]\nopus = "sub/model-zz"\n'
-            'sonnet = "sub/model-a"\n'
+            '[profiles.thin]\nmain = "sub/model-yy"\nfable = "sub/model-a"\n'
+            'opus = "sub/model-a"\nsonnet = "sub/model-a"\nhaiku = "oa/model-h"\n'
+            '[profiles.gone]\nmain = "sub/model-a"\nfable = "sub/model-a"\n'
+            'opus = "sub/model-zz"\nsonnet = "sub/model-a"\nhaiku = "oa/model-h"\n'
         )
     )
     ready.write_text(text, encoding="utf-8")
     findings = _of(_run(ready), "profile")
     fails = [f for f in findings if f.level == "fail"]
-    assert any("thin" in f.message and "fable" in f.message for f in fails)
+    assert any(
+        "thin" in f.message and "主模型" in f.message and "sub/model-yy" in f.message
+        for f in fails
+    )
     assert any(
         "gone" in f.message
+        and "opus" in f.message
         and "sub/model-zz" in f.message
         and "不在清单里" in f.message
         for f in fails
     )
-    assert not any(f.message.startswith("profile main ") for f in fails)
-
-
-def test_profile_section_untiered_models(ready: Path) -> None:
-    text = ready.read_text(encoding="utf-8").replace('tier = "haiku"\n', "")
-    text = text.replace(
-        'sonnet = "sub/model-a"', 'sonnet = "sub/model-a"\nhaiku = "sub/model-a"'
-    )
-    ready.write_text(text, encoding="utf-8")
-    findings = _of(_run(ready), "profile")
-    untiered = [f for f in findings if "没有级别" in f.message]
-    assert untiered
-    assert {f.level for f in untiered} == {"info"}
-    assert "oa/model-h" in _text(untiered)
-    assert "sub/model-a" not in _text(untiered)
+    assert not any(f.message.startswith("profile main") for f in fails)
 
 
 # --------------------------------------------------------------------------

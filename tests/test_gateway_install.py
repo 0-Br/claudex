@@ -224,6 +224,7 @@ _CONFIG = """
 type = "codex"
 
 [profiles.main]
+main = "sub/model-a"
 fable = "sub/model-a"
 opus = "sub/model-a"
 sonnet = "sub/model-a"
