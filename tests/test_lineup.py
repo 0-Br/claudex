@@ -4,10 +4,12 @@
 OpenRouter 目录由进程内的假服务给出。
 """
 
+import copy
 import json
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -464,6 +466,47 @@ def test_old_format_catalog_cache_used_offline(
     assert model is not None
     assert model.price is not None
     assert model.intelligence is None
+
+
+def test_scores_only_from_integer_index(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """缺 artificial_analysis 一组、组不是对象、指数是字符串或浮点：都没有分数。"""
+    payload = copy.deepcopy(OPENROUTER_CATALOG)
+    entries = {
+        cast("dict[str, object]", e)["id"]: cast("dict[str, object]", e)
+        for e in cast("list[object]", payload["data"])
+    }
+    entries["vendor/model-c"]["benchmarks"] = {"artificial_analysis": [61]}
+    entries["vendor/model-n"]["benchmarks"] = {"design_arena": []}
+    entries["vendor/model-m"]["benchmarks"] = {
+        "artificial_analysis": {"intelligence_index": "61"}
+    }
+    entries["vendor/model-z"]["benchmarks"] = {
+        "artificial_analysis": {"intelligence_index": 61.5}
+    }
+    catalog.openrouter.reply("GET", "/api/v1/models", payload)
+    result = _or_lineup(write_config)
+    for ref in ("or/vendor/model-c", "or/vendor/model-n", "or/vendor/model-m"):
+        model = result.get(ref)
+        assert model is not None
+        assert model.intelligence is None, ref
+    model_z = result.get("or/vendor/model-z")
+    assert model_z is not None
+    assert model_z.intelligence is None
+
+
+def test_cached_definition_ids(write_config: WriteConfig) -> None:
+    """定义缓存里各订阅通道的 id；只读缓存，没有缓存时为空。"""
+    assert lineup.cached_definition_ids() == {}
+    assert not paths.definitions_cache_file().exists()
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    lineup.build_lineup(cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS}))
+    before = paths.definitions_cache_file().read_bytes()
+    ids = lineup.cached_definition_ids()
+    assert set(ids) == {"codex"}
+    assert ids["codex"] == frozenset(str(d["id"]) for d in CODEX_DEFINITIONS)
+    assert paths.definitions_cache_file().read_bytes() == before
 
 
 def test_no_catalog_request_when_not_needed(

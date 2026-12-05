@@ -569,7 +569,19 @@ def test_apply_creates_model_settings_block() -> None:
 
 
 def _saved(lock_timeout: float = view.VIEW_LOCK_TIMEOUT) -> str | None:
-    return view.handle_saved_model(lambda saved: saved, lock_timeout=lock_timeout)
+    with view.pending_save(lock_timeout=lock_timeout, create_lock=False) as pending:
+        return pending.model
+
+
+def _lock_held() -> bool:
+    """另开一个描述符取视图目录的锁：取不到说明锁正被持有。"""
+    with _lock_path().open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+        return False
 
 
 def _lock_path() -> Path:
@@ -619,20 +631,53 @@ def test_saved_model_waits_for_lock() -> None:
 
 
 def test_saved_model_handled_under_lock() -> None:
-    """交给 handle 时视图目录的锁仍被持有：另一处取锁会失败。"""
+    """在 pending_save 之内视图目录的锁仍被持有：另一处取锁会失败。"""
     view.sync()
+    with view.pending_save():
+        assert _lock_held() is True
+    assert _lock_held() is False
 
-    def handle(saved: str | None) -> bool:
-        del saved
-        with _lock_path().open("a") as other:
-            try:
-                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-            return False
 
-    assert view.handle_saved_model(handle) is True
+def test_pending_save_lock_created_without_view(roots: Roots) -> None:
+    """要写记录的一方（create_lock 为真）在视图目录不存在时同样取锁。"""
+    with view.pending_save() as pending:
+        assert pending.model is None
+        assert _lock_held() is True
+        pending.drop()
+    assert roots.state.exists()
+
+
+def test_pending_save_drop_removes_only_model() -> None:
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/saved"
+    doc["modelSettings"] = {"gw/saved": {"effortLevel": "low"}}
+    _write_view_settings(doc)
+    with view.pending_save() as pending:
+        assert pending.model == "gw/saved"
+        pending.drop()
+    written = _view_doc()
+    assert "model" not in written
+    assert written["modelSettings"] == {"gw/saved": {"effortLevel": "low"}}
+    assert written["permissions"] == doc["permissions"]
+    assert _saved() is None
+
+
+def test_sync_hands_pending_save_before_rewrite() -> None:
+    """同步在锁内、重写用户设置之前把待读出的保存交给 before_rewrite。"""
+    view.sync()
+    doc = _view_doc()
+    doc["model"] = "gw/late"
+    _write_view_settings(doc)
+    seen: list[tuple[str | None, bool, bool]] = []
+
+    def before_rewrite(saved: str | None) -> None:
+        still_there = "model" in _view_doc()
+        seen.append((saved, _lock_held(), still_there))
+
+    view.sync(before_rewrite=before_rewrite)
+    assert seen == [("gw/late", True, True)]
+    assert "model" not in _view_doc()
 
 
 def test_saved_model_handlers_do_not_interleave() -> None:
@@ -642,19 +687,13 @@ def test_saved_model_handlers_do_not_interleave() -> None:
     record.write_text("{}", encoding="utf-8")
     started = threading.Barrier(2)
 
-    def handle_for(name: str) -> Callable[[str | None], None]:
-        def handle(saved: str | None) -> None:
-            del saved
+    def run(name: str) -> None:
+        started.wait()
+        with view.pending_save():
             current = json.loads(record.read_text(encoding="utf-8"))
             time.sleep(0.2)
             current[name] = True
             record.write_text(json.dumps(current), encoding="utf-8")
-
-        return handle
-
-    def run(name: str) -> None:
-        started.wait()
-        view.handle_saved_model(handle_for(name))
 
     threads = [threading.Thread(target=run, args=(name,)) for name in ("a", "b")]
     for thread in threads:

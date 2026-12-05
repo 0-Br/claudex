@@ -324,7 +324,9 @@ def _check_unowned_credentials(
         return
     if files is None:
         return
-    configured = {s.type for s in config.sources.values()}
+    configured = {
+        s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES
+    }
     counts: dict[str, int] = {}
     for entry in files:
         provider = entry.get("provider")
@@ -572,7 +574,8 @@ def _check_profile(
             )
     if remembered is not None:
         stale = (
-            "；配置里的 main 已经改过，下一次启动时删去这条记录"
+            "；配置里的 main 已经改过，下一次以这个 profile 启动、不带 --model 与"
+            " --all 时删去这条记录"
             if remembered.main != profile.main
             else ""
         )

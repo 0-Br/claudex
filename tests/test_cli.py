@@ -87,8 +87,9 @@ class LaunchCall:
         claude_args: list[str],
         gateway_extra: Mapping[str, object] | None = None,
         claude_extra: Mapping[str, object] | None = None,
+        saved_at_start: str | None = None,
     ) -> int:
-        del config, gateway_extra, claude_extra
+        del config, gateway_extra, claude_extra, saved_at_start
         self.calls.append((selection, fast, list(claude_args)))
         return 0
 
@@ -754,6 +755,19 @@ def test_profile_reset_unknown_name(
     assert "nope" in err
     assert "main" in err
     assert set(profiles.read()) == {"main"}
+
+
+def test_models_with_unreadable_records(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """记录文件读不出：models 只提示，不中止。"""
+    path = paths.ensure_private_dir(paths.state_dir()) / "profiles.json"
+    path.write_text("{bad", encoding="utf-8")
+    assert cli.main(["models", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["remembered_main"] is None
+    assert str(path) in captured.err
+    del gateway_ready
 
 
 def test_models_without_gateway(

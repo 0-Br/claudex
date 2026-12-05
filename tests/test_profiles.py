@@ -124,6 +124,10 @@ def test_file_shape() -> None:
 # 归属
 
 
+# 网关模型定义的缓存里各订阅通道有哪些 id（与 lineup.cached_definition_ids 同形）
+CHANNELS = {"codex": frozenset({"model-a", "model-b", "model-e", "model-x-1"})}
+
+
 @pytest.mark.parametrize(
     ("ref", "holders"),
     [
@@ -133,11 +137,17 @@ def test_file_shape() -> None:
         ("sub/model-e", ["b", "c"]),  # b 的 menu 点名，c 的 menu 含来源 sub
         ("sub/model-b", ["a", "b", "c"]),
         ("sub/model-x-1", []),  # sub 的 exclude 排除了它，c 的 menu 不带来它
+        ("sub/model-q", []),  # 不在 codex 通道的定义里，c 的 menu 不带来它
         ("or/vendor/model-z", []),
     ],
 )
 def test_holders(cfg: Config, ref: str, holders: list[str]) -> None:
-    assert profiles.holders(cfg, ref) == holders
+    assert profiles.holders(cfg, ref, CHANNELS) == holders
+
+
+def test_menu_subscription_source_without_cache(cfg: Config) -> None:
+    """没有定义的缓存时，menu 里的订阅来源不带来任何模型；点名的引用照旧算。"""
+    assert profiles.holders(cfg, "sub/model-e", {}) == ["b"]
 
 
 @pytest.mark.parametrize(
@@ -151,7 +161,7 @@ def test_holders(cfg: Config, ref: str, holders: list[str]) -> None:
     ],
 )
 def test_attribute_only_single_holder(cfg: Config, ref: str, owner: str | None) -> None:
-    assert profiles.attribute(cfg, ref) == owner
+    assert profiles.attribute(cfg, ref, CHANNELS) == owner
 
 
 @pytest.mark.parametrize(
@@ -160,11 +170,62 @@ def test_attribute_only_single_holder(cfg: Config, ref: str, owner: str | None) 
         ("or/vendor-model-d", ["or/vendor/model-d"]),
         ("model-a", ["sub/model-a"]),
         ("model-x-1", []),  # 订阅来源排除了它
+        ("model-q", []),  # 不在任何订阅通道的定义里
         ("or/vendor-model-z", []),  # 通用来源的 id 形状，但 or 没有列出这个模型
     ],
 )
 def test_refs_for_gateway_id(cfg: Config, gateway_id: str, refs: list[str]) -> None:
-    assert profiles.refs_for(cfg, gateway_id) == refs
+    assert profiles.refs_for(cfg, gateway_id, CHANNELS) == refs
+
+
+TWO_SUBSCRIPTIONS = """
+default_profile = "cx-p"
+
+[sources.cx]
+type = "codex"
+
+[sources.ag]
+type = "antigravity"
+
+[profiles.cx-p]
+main = "cx/model-a"
+fable = "cx/model-a"
+opus = "cx/model-a"
+sonnet = "cx/model-a"
+haiku = "cx/model-a"
+menu = ["cx"]
+
+[profiles.ag-p]
+main = "ag/model-g"
+fable = "ag/model-g"
+opus = "ag/model-g"
+sonnet = "ag/model-g"
+haiku = "ag/model-g"
+menu = ["ag"]
+"""
+
+TWO_CHANNELS = {
+    "codex": frozenset({"model-a", "model-b"}),
+    "antigravity": frozenset({"model-g", "model-h"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("gateway_id", "refs", "owner"),
+    [
+        ("model-b", ["cx/model-b"], "cx-p"),
+        ("model-h", ["ag/model-h"], "ag-p"),
+        ("opusplan", [], None),  # 不在任何通道的定义里：换不出引用
+    ],
+)
+def test_two_subscriptions_each_to_its_profile(
+    write_config: WriteConfig, gateway_id: str, refs: list[str], owner: str | None
+) -> None:
+    """两个订阅来源、各自 profile 的 menu 列自己的来源：id 按定义的缓存归到对的来源。"""
+    loaded = config.load_config(write_config(TWO_SUBSCRIPTIONS))
+    assert profiles.refs_for(loaded, gateway_id, TWO_CHANNELS) == refs
+    found = [profiles.attribute(loaded, ref, TWO_CHANNELS) for ref in refs]
+    assert found == ([owner] if owner is not None else [])
 
 
 def test_orphans(cfg: Config) -> None:

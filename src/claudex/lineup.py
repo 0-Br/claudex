@@ -417,6 +417,42 @@ def _definition_from_cache(raw: Mapping[str, object]) -> _Definition | None:
     )
 
 
+def cached_definition_ids() -> dict[str, frozenset[str]]:
+    """网关模型定义的缓存里，各订阅通道有哪些模型 id；只读缓存，不访问网络。
+
+    返回
+    ----------
+    dict[str, frozenset[str]]
+        键是通道（订阅来源的类型），值是这个通道缓存过的模型 id；没有缓存、缓存
+        损坏或者某个通道没有缓存时，相应的键不出现。
+
+    说明
+    ----------
+    供启动在网络请求之前把订阅来源的网关 id 换成模型引用（设计 1.5）：订阅来源的
+    网关 id 就是上游 id，只有定义里确实出现在某个通道的 id 才算这个通道的。缓存
+    不论新旧都用。
+    """
+    stored = _read_json(paths.definitions_cache_file()) or {}
+    channels = stored.get("channels")
+    if not isinstance(channels, dict):
+        return {}
+    result: dict[str, frozenset[str]] = {}
+    for channel, entry in cast("dict[str, object]", channels).items():
+        if not isinstance(entry, dict):
+            continue
+        models = cast("dict[str, object]", entry).get("models")
+        if not isinstance(models, list):
+            continue
+        result[channel] = frozenset(
+            item.model_id
+            for raw in cast("list[object]", models)
+            if isinstance(raw, dict)
+            and (item := _definition_from_cache(cast("dict[str, object]", raw)))
+            is not None
+        )
+    return result
+
+
 def _definitions(
     channels: list[str],
     client: GatewayClient | None,

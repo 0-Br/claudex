@@ -559,6 +559,16 @@ def test_profile_slot_required(write_config: WriteConfig, key: str) -> None:
     assert "main、fable、opus、sonnet、haiku" in (error.fix or "")
 
 
+def test_profile_missing_main_points_to_upgrade(write_config: WriteConfig) -> None:
+    """0.3 可以省略 main；0.4 起必填，报错写明并指向升级一节。"""
+    profile = PROFILE_X.replace('main = "sub/model-a"\n', "")
+    error = _profile_x_error(write_config, profile)
+    fix = error.fix or ""
+    assert "0.4 起 main 必填" in fix
+    assert "模型引用" in fix
+    assert config.UPGRADE_HINT in fix
+
+
 def test_one_model_in_several_slots(write_config: WriteConfig) -> None:
     text = 'default_profile = "daily"\n' + SOURCES_OK + PROFILE_OK + PROFILE_X
     profile = config.load_config(write_config(text)).profiles["x"]

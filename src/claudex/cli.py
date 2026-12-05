@@ -30,6 +30,7 @@ from claudex import (
     probe,
     profiles,
     quota,
+    view,
 )
 from claudex.config import (
     GENERIC_TYPES,
@@ -187,7 +188,7 @@ def _launch(args: list[str]) -> int:
     )
     # 会话里回车保存的主模型在确定这一次的主模型之前读出并归属，刚保存的选择在这一次
     # 就生效（设计 1.5）
-    launch.absorb_from_view(config)
+    saved = launch.absorb_from_view(config)
     selection = launch.use_remembered(config, selection)
     launch.launch(
         config,
@@ -196,6 +197,7 @@ def _launch(args: list[str]) -> int:
         claude_args=rest,
         gateway_extra=gateway_extra,
         claude_extra=claude_extra,
+        saved_at_start=saved,
     )
 
 
@@ -292,7 +294,11 @@ def _models(args: list[str]) -> int:
         )
     found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
     chosen = config.profiles[profile_name]
-    record = profiles.read().get(profile_name)
+    try:
+        record = profiles.read().get(profile_name)
+    except profiles.RecordsError as error:
+        note(f"claudex：{error.message}；{error.fix}")
+        record = None
     remembered = record.model if record is not None else None
     models = [m for m in found.models if source_name in (None, m.source)]
     if "--json" in flags:
@@ -407,7 +413,11 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
 
 
 def _profile(args: list[str]) -> int:
-    """`profile reset <名>|--all`：删去 profile 记住的主模型（设计 1.5）。"""
+    """`profile reset <名>|--all`：删去 profile 记住的主模型（设计 1.5）。
+
+    在视图目录的锁之下进行，并同时去掉视图用户设置里还没有读出、归属到被重置的
+    profile 的保存（`--all` 时不论归属），使下一次启动确实从 `main` 开始。
+    """
     if args[:1] != ["reset"] or len(args[1:]) != 1:
         raise UsageError(
             "用法：claudex profile reset <名>，或者 claudex profile reset --all"
@@ -415,22 +425,36 @@ def _profile(args: list[str]) -> int:
     # 取值按原样当作名字（profile 名可以以 - 起头），只有 --all 例外
     name = args[1]
     if name == "--all":
-        profiles.forget(None)
+        with view.pending_save() as pending:
+            profiles.forget(None)
+            pending.drop()
         emit("已删去全部 profile 记住的主模型，下一次各从 main 开始")
         return 0
     config = _config()
-    records = profiles.read()
-    if name not in config.profiles and name not in records:
-        known = "、".join(dict.fromkeys([*config.profiles, *records]))
-        raise UsageError(
-            f"配置里没有名为 {name!r} 的 profile，也没有它记住的主模型",
-            f"已有的 profile 与记录是 {known}",
-        )
-    record = records.get(name)
+    with view.pending_save() as pending:
+        records = profiles.read()
+        if name not in config.profiles and name not in records:
+            known = "、".join(dict.fromkeys([*config.profiles, *records]))
+            raise UsageError(
+                f"配置里没有名为 {name!r} 的 profile，也没有它记住的主模型",
+                f"已有的 profile 与记录是 {known}",
+            )
+        dropped = pending.model
+        if dropped is not None:
+            channels = lineup.cached_definition_ids()
+            _refs, owners = launch.saved_owner(config, dropped, channels)
+            if [owner for owner, _ref in owners] == [name]:
+                pending.drop()
+            else:
+                dropped = None
+        record = records.get(name)
+        if record is not None:
+            profiles.forget(name)
+    if dropped is not None:
+        emit(f"已去掉会话里还没有读出的保存 {dropped}")
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
-    profiles.forget(name)
     emit(f"已删去 profile {name} 记住的主模型 {record.model}，下一次从 main 开始")
     return 0
 

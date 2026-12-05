@@ -489,9 +489,11 @@ def _profile(
     slots: dict[str, str] = {}
     for key in SLOT_KEYS:
         if key not in table:
-            raise (where / key).fail(
-                "缺少这个键", f"profile 必须写 {SLOTS_TEXT} 五个键，各是一个模型引用"
-            )
+            fix = f"profile 必须写 {SLOTS_TEXT} 五个键，各是一个模型引用"
+            if key == "main":
+                # 0.3 可以省略 main（缺省取 fable 级），从 0.3 升级的配置多半缺它
+                fix = f"0.4 起 main 必填，写主模型的模型引用；{fix}；{UPGRADE_HINT}"
+            raise (where / key).fail("缺少这个键", fix)
         slots[key] = _offered_ref(table[key], where / key, sources)
     menu: tuple[str, ...] = ()
     if "menu" in table:

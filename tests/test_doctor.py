@@ -279,6 +279,23 @@ def test_unowned_credentials_reported(ready: Path, fake_gateway: FakeGateway) ->
     assert account not in _text(findings)
 
 
+def test_unowned_credentials_compare_subscription_types_only(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """凭据的类型与某个通用来源的类型同名也不算有主：只比对订阅来源的类型。"""
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "credentials": [
+                credential("codex", "1", "user@example.invalid"),
+                credential("openai", "2", "other@example.invalid"),
+            ],
+        }
+    )
+    findings = _of(_run(ready), "key 与登录")
+    assert any(f.level == "warn" and "openai 类的凭据" in f.message for f in findings)
+
+
 def test_unowned_credentials_not_checked_without_gateway(ready: Path) -> None:
     process.stop(load_config(ready))
     findings = _of(_run(ready), "key 与登录")
@@ -415,6 +432,13 @@ def test_profile_section_menu_and_remembered(ready: Path) -> None:
     assert any(
         f.level == "info" and "记住的主模型" in f.message and "oa/model-h" in f.message
         for f in findings
+    )
+    # 记录里的 main 与配置不同：删去发生在下一次以这个 profile、不带两个选项启动时
+    profiles.remember("main", "oa/model-h", "sub/model-old")
+    stale = [f for f in _of(_run(ready), "profile") if "记住的主模型" in f.message]
+    assert any(
+        "下一次以这个 profile 启动、不带 --model 与 --all 时删去" in f.message
+        for f in stale
     )
 
 

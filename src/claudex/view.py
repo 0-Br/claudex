@@ -8,7 +8,7 @@ claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
 算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。会话保存的 `model` 不保留，
-启动时先经 `handle_saved_model` 在同一把锁之下读出并处理；按模型保存的
+启动时先经 `pending_save` 在同一把锁之下读出并处理；按模型保存的
 `modelSettings` 按条目保留（设计 1.5）。
 """
 
@@ -644,8 +644,16 @@ def _locked(view: Path, timeout: float) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def sync(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> SyncReport:
+def sync(
+    *,
+    lock_timeout: float = VIEW_LOCK_TIMEOUT,
+    before_rewrite: Callable[[str | None], None] | None = None,
+) -> SyncReport:
     """同步当前主配置的视图目录。
+
+    `before_rewrite` 在锁之内、重写用户设置之前被调用一次，收到此刻视图用户设置里
+    还没有读出的 `model`（没有时为 None）；启动以它记下读出之后、同步之前另一场
+    会话的保存，使这个保存不因重写而丢失（设计 1.5）。
 
     异常
     ----------
@@ -671,6 +679,8 @@ def sync(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> SyncReport:
         linked, removed, failed = _fix_links(
             view, _desired_links(main, companion), remove_stale=True
         )
+        if before_rewrite is not None:
+            before_rewrite(_saved_model_in(view))
         dropped, reset = _sync_settings(view, base)
     return SyncReport(
         linked=tuple(linked),
@@ -721,17 +731,66 @@ def _saved_model_in(view: Path) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def handle_saved_model[T](
-    handle: Callable[[str | None], T], *, lock_timeout: float = VIEW_LOCK_TIMEOUT
-) -> T:
-    """在视图目录的锁之下读出会话保存的 `model`，并在同一把锁之下交给 `handle`。
+def saved_effort(gateway_id: str) -> str | None:
+    """视图用户设置里为这个网关模型保存过的推理强度（`modelSettings.<id>.effortLevel`）。
 
-    会话里 `/model` 回车保存的选择写在视图用户设置里（设计 1.5）；随后的 `sync`
-    按底稿重写用户设置、不带 `model`，所以每一次保存只被读出一次。`handle` 在锁内
-    完成归属与记录，几个同时启动的 claudex 因此逐个处理，不互相覆盖记录。视图目录
-    或用户设置不存在、不能解析成对象，或者 `model` 不是非空的字符串时交给 `handle`
-    的是 None；视图目录不存在时不取锁，也不建立任何目录与锁文件。这里不改动视图
-    目录里的任何文件。
+    只读，不取锁；没有保存、视图用户设置不存在或者不能解析时为 None。
+    """
+    document = _read_optional(view_dir() / SETTINGS_NAME)
+    if not isinstance(document, dict):
+        return None
+    block = document.get("modelSettings")
+    if not isinstance(block, dict):
+        return None
+    entry = cast("Document", block).get(gateway_id)
+    if not isinstance(entry, dict):
+        return None
+    level = cast("Document", entry).get("effortLevel")
+    return level if isinstance(level, str) and level else None
+
+
+@dataclass
+class PendingSave:
+    """视图用户设置里会话保存、还没有读出的 `model`（设计 1.5）。
+
+    `model` 为 None 表示没有这样的保存；`view` 是视图目录，视图目录不存在时为 None。
+    只在 `pending_save` 之内、视图目录的锁被持有时使用。
+    """
+
+    model: str | None
+    view: Path | None
+
+    def drop(self) -> None:
+        """从视图用户设置里去掉这个保存，其余的键不动；没有保存时什么都不做。"""
+        if self.model is None or self.view is None:
+            return
+        path = self.view / SETTINGS_NAME
+        document = _read_optional(path)
+        if isinstance(document, dict) and "model" in document:
+            del document["model"]
+            _write_if_changed(path, document)
+        self.model = None
+
+
+@contextmanager
+def pending_save(
+    *, lock_timeout: float = VIEW_LOCK_TIMEOUT, create_lock: bool = True
+) -> Generator[PendingSave]:
+    """在视图目录的锁之下给出会话保存、还没有读出的 `model`。
+
+    会话里 `/model` 回车保存的选择写在视图用户设置里；随后的 `sync` 按底稿重写
+    用户设置、不带 `model`，所以每一次保存只被读出一次。`profiles.json` 的一切写入
+    都在这把锁之内进行，几个同时运行的 claudex 因此逐个处理，不互相覆盖记录。视图
+    目录或用户设置不存在、不能解析成对象，或者 `model` 不是非空的字符串时，给出的
+    `model` 是 None。
+
+    参数
+    ----------
+    lock_timeout : float
+        等锁的时限，秒。
+    create_lock : bool
+        为假时，视图目录不存在就不取锁，也不建立任何目录与锁文件（启动开头只读出
+        的一方用）；为真时总是取锁（要写记录的一方用）。
 
     异常
     ----------
@@ -739,10 +798,14 @@ def handle_saved_model[T](
         等锁超时。
     """
     view = view_dir()
-    if not view.is_dir():
-        return handle(None)
+    if not view.is_dir() and not create_lock:
+        yield PendingSave(None, None)
+        return
     with _locked(view, lock_timeout):
-        return handle(_saved_model_in(view))
+        if not view.is_dir():
+            yield PendingSave(None, None)
+            return
+        yield PendingSave(_saved_model_in(view), view)
 
 
 def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:

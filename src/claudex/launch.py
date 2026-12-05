@@ -19,7 +19,7 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NoReturn, TypedDict, cast
@@ -138,7 +138,6 @@ def resolve_selection(
     model: str | None,
     overrides: Mapping[Tier, str],
     all_ref: str | None,
-    remembered: str | None = None,
 ) -> Selection:
     """按所选 profile 与启动选项确定这次启动的四个级别与主模型，不访问网络。
 
@@ -158,9 +157,6 @@ def resolve_selection(
         `--fable` 等四个选项给出的替换。
     all_ref : str | None
         `--all` 的取值。
-    remembered : str | None
-        这个 profile 记住、并且此刻可用（`use_remembered` 核对过）的主模型；只在
-        没有 `--model` 与 `--all` 时作为候选记下。
 
     异常
     ----------
@@ -192,9 +188,7 @@ def resolve_selection(
         tier: replaced.get(tier, chosen.tiers[tier]) for tier in TIERS
     }
     if model is None:
-        return Selection(
-            name, chosen.main, tiers, frozenset(replaced), remembered=remembered
-        )
+        return Selection(name, chosen.main, tiers, frozenset(replaced))
     if model in TIERS:
         main = tiers[cast("Tier", model)]
     else:
@@ -205,27 +199,36 @@ def resolve_selection(
 def use_remembered(config: Config, selection: Selection) -> Selection:
     """主模型取 profile 的 `main` 时，记下这个 profile 记住的主模型作为候选。
 
-    配置里的 `main` 与记录里的不同时删去记录；记住的模型已经不在 profile 的五个
-    位置与 `menu` 里，或者所在的通用来源缺少可用的 key 时，这一次从 `main` 开始，
-    记录保留。这几种情形各提示一行。是否在清单里留到 `settle_remembered` 核对
-    （设计 1.5）。
+    配置里的 `main` 与记录里的不同时，在视图目录的锁之内删去记录；记住的模型已经
+    不在 profile 的五个位置与 `menu` 里，或者所在的通用来源缺少可用的 key 时，这一次
+    从 `main` 开始，记录保留；记录文件读不出时同样从 `main` 开始，不中止。这几种
+    情形各提示一行。是否在清单里留到 `settle_remembered` 核对（设计 1.5）。
     """
     if selection.main_from != "main":
         return selection
     name = selection.profile
-    record = profiles.read().get(name)
+    profile = config.profiles[name]
+    try:
+        record = profiles.read().get(name)
+    except profiles.RecordsError as error:
+        note(
+            f"claudex：{error.message}；{error.fix}；"
+            f"这一次从 main（{profile.main}）开始"
+        )
+        return selection
     if record is None:
         return selection
-    profile = config.profiles[name]
     if record.main != profile.main:
-        profiles.forget(name)
+        with view.pending_save():
+            profiles.forget(name)
         note(
             f"claudex：profile {name} 的 main 改成了 {profile.main}，删去了它记住的"
             f"主模型 {record.model}，这一次从 main 开始"
         )
         return selection
     start = f"这一次从 main（{profile.main}）开始；记录保留"
-    if not profiles.contains(config, profile, record.model):
+    channels = lineup.cached_definition_ids()
+    if not profiles.contains(config, profile, record.model, channels):
         note(
             f"claudex：profile {name} 记住的主模型 {record.model} 已经不在这个 "
             f"profile 的五个位置与 menu 里，{start}"
@@ -260,34 +263,73 @@ def settle_remembered(selection: Selection, found: Lineup) -> Selection:
     return replace(selection, main=ref, main_from="remembered", remembered=None)
 
 
-def absorb_from_view(config: Config) -> None:
+def absorb_from_view(config: Config) -> str | None:
     """在视图目录的锁之下读出会话保存的主模型，并在同一把锁之下归属与记录。
 
     同时启动的几个 claudex 由这把锁逐个处理，`profiles.json` 的读改写不互相覆盖。
+    返回读出的值（没有时为 None），供同步之前判断有没有新的保存。视图目录不存在时
+    不取锁，也不建立任何目录。
     """
-    view.handle_saved_model(lambda saved: absorb_saved_model(config, saved))
+    with view.pending_save(create_lock=False) as pending:
+        absorb_saved_model(config, pending.model)
+        return pending.model
+
+
+def late_absorber(config: Config, already: str | None) -> Callable[[str | None], None]:
+    """给 `view.sync` 的 `before_rewrite`：同步之前在锁内再读一次待读出的保存。
+
+    与启动开头读到的 `already` 相同就不再处理（避免重复的提示），不同的新保存按
+    `absorb_saved_model` 的规则记下，只影响下一次启动（设计 1.5）。
+    """
+
+    def absorb(saved: str | None) -> None:
+        if saved is not None and saved != already:
+            absorb_saved_model(config, saved)
+
+    return absorb
+
+
+def saved_owner(
+    config: Config, saved: str, channels: profiles.ChannelIds
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """会话保存的网关 id 换成的模型引用，以及含有它们的 (profile, 引用)。
+
+    恰好一对时这个保存归属到那个 profile；归属的规则见设计 1.5。
+    """
+    refs = profiles.refs_for(config, saved, channels)
+    owners = [
+        (name, ref) for ref in refs for name in profiles.holders(config, ref, channels)
+    ]
+    return refs, owners
 
 
 def absorb_saved_model(config: Config, saved: str | None) -> None:
     """把会话保存的主模型记到唯一含有它的 profile 名下（设计 1.5）。
 
     `saved` 是视图用户设置里读出的 `model`（网关里的 id）；为 None（没有保存，或者
-    在菜单里选了 Default）时什么都不做，已有的记录不动。级别名、对应不到配置里的
-    模型、没有或有几个 profile 含有它时不记，提示一行。
+    在菜单里选了 Default）时什么都不做，已有的记录不动。换不出模型引用（级别名、
+    不在网关模型定义缓存里的订阅 id、通用来源没有列出的 id）、没有或有几个 profile
+    含有它时不记，提示一行；记录文件读不出时同样不记，提示一行。调用方持有视图
+    目录的锁。
     """
     if saved is None:
         return
-    if saved in TIERS:
+    refs, owners = saved_owner(config, saved, lineup.cached_definition_ids())
+    if len(owners) == 1:
+        name, ref = owners[0]
+        try:
+            profiles.remember(name, ref, config.profiles[name].main)
+        except profiles.RecordsError as error:
+            note(
+                f"claudex：会话里保存的主模型 {ref} 没有记下：{error.message}；"
+                f"{error.fix}"
+            )
+        return
+    if not refs and saved in TIERS:
         note(
             f"claudex：会话里保存的主模型是级别名 {saved}，它不对应具体的模型，"
             "没有记下；要记住主模型，请在 /model 的菜单里选具体的模型"
         )
-        return
-    refs = profiles.refs_for(config, saved)
-    owners = [(name, ref) for ref in refs for name in profiles.holders(config, ref)]
-    if len(owners) == 1:
-        name, ref = owners[0]
-        profiles.remember(name, ref, config.profiles[name].main)
         return
     shown = refs[0] if len(refs) == 1 else saved
     if not refs:
@@ -770,6 +812,27 @@ def _report_view(report: view.SyncReport) -> None:
         )
 
 
+_MAIN_ORIGINS: dict[MainFrom, str] = {
+    "--model": "启动选项",
+    "--all": "启动选项",
+    "remembered": "上次保存",
+    "main": "main",
+}
+
+
+def _announce(selection: Selection, main_model: Model) -> None:
+    """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度。
+
+    推理强度取视图用户设置里按网关 id 保存的档位，没有时写“缺省”（设计 1.5）；在
+    视图同步之后读取，同步保留 claudex 一侧保存的档位。
+    """
+    level = view.saved_effort(main_model.gateway_id) or "缺省"
+    note(
+        f"claudex：这一次：profile {selection.profile} · 主模型 {selection.main}"
+        f"（{_MAIN_ORIGINS[selection.main_from]}） · 推理强度 {level}"
+    )
+
+
 def launch(
     config: Config,
     selection: Selection,
@@ -778,11 +841,14 @@ def launch(
     claude_args: Sequence[str],
     gateway_extra: Mapping[str, object] | None = None,
     claude_extra: Mapping[str, object] | None = None,
+    saved_at_start: str | None = None,
 ) -> NoReturn:
     """完成启动的其余各步，最后以 `exec` 换成 `claude`。
 
     `gateway_extra` 与 `claude_extra` 是启动开头校验过的两份片段（`cli` 在
     `load_config` 之后立即读取，设计 §6.1 第 2 步）；为 None 时在用到的地方读取。
+    `saved_at_start` 是启动开头 `absorb_from_view` 读出的保存，同步之前再读一次时
+    与它相同的不再处理。
 
     异常
     ----------
@@ -810,8 +876,9 @@ def launch(
             f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 在 "
             f"{main_model.source_type} 类来源上"
         )
-    report = view.sync()
+    report = view.sync(before_rewrite=late_absorber(config, saved_at_start))
     _report_view(report)
+    _announce(selection, main_model)
     renderer = resolve_renderer(config)
     settings = build_settings(
         config, selection, found, fast=fast, renderer=renderer, extra=claude_extra
