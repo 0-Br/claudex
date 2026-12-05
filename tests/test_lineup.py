@@ -149,6 +149,8 @@ def test_subscription_price_from_config(
     model = lineup.build_lineup(cfg, client).get("sub/model-a")
     assert model is not None
     assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
+    # 分数与单价取自同一个目录条目
+    assert model.intelligence == 55
 
 
 def test_subscription_missing_metadata(write_config: WriteConfig) -> None:
@@ -300,6 +302,7 @@ def test_openrouter_metadata(write_config: WriteConfig, catalog: FakeServices) -
     assert model.context == 200000
     assert model.efforts == ("low", "medium", "high")
     assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
+    assert model.intelligence == 61
     del catalog
 
 
@@ -311,6 +314,8 @@ def test_openrouter_variant_price_and_missing_cache_prices(
     assert model.gateway_id == "or/vendor-model-d:floor"
     assert model.price == Price(0.000002, 0.00001, None, None)
     assert model.efforts == ("low", "medium", "high", "xhigh", "max")
+    # 条目带 benchmarks 而智能指数是 null：没有分数
+    assert model.intelligence is None
     del catalog
 
 
@@ -415,10 +420,50 @@ def test_catalog_cache_keeps_only_used_fields(
     _or_lineup(write_config)
     stored = json.loads(paths.openrouter_cache_file().read_text(encoding="utf-8"))
     entry = stored["models"]["vendor/model-c"]
-    assert set(entry) == {"name", "context", "efforts", "price"}
+    assert set(entry) == {"name", "context", "efforts", "price", "intelligence"}
+    assert entry["intelligence"] == 61
+    assert stored["models"]["vendor/model-n"]["intelligence"] is None
     assert "description" not in json.dumps(stored)
     assert not [p.name for p in paths.cache_dir().iterdir() if p.name.startswith(".")]
     del catalog
+
+
+def _strip_scores(path: Path) -> None:
+    """把目录的缓存改写成没有分数字段的旧格式，抓取时间保持新鲜。"""
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    for entry in stored["models"].values():
+        del entry["intelligence"]
+    stored["fetched_at"] = time.time()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+
+def test_old_format_catalog_cache_is_stale(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """没有分数字段的旧格式缓存当作过期：即使抓取时间新鲜也在线重取。"""
+    _or_lineup(write_config)
+    _strip_scores(paths.openrouter_cache_file())
+    result = _or_lineup(write_config)
+    assert _catalog_requests(catalog) == 2
+    assert result.origins["or"] == "live"
+    model = result.get("or/vendor/model-c")
+    assert model is not None
+    assert model.intelligence == 61
+
+
+def test_old_format_catalog_cache_used_offline(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """在线取不到时旧格式的缓存仍可使用，只是没有分数。"""
+    _or_lineup(write_config)
+    _strip_scores(paths.openrouter_cache_file())
+    catalog.openrouter.reply("GET", "/api/v1/models", {"error": "down"}, status=500)
+    result = _or_lineup(write_config)
+    assert result.origins["or"] == "cache"
+    model = result.get("or/vendor/model-c")
+    assert model is not None
+    assert model.price is not None
+    assert model.intelligence is None
 
 
 def test_no_catalog_request_when_not_needed(
@@ -459,6 +504,8 @@ def test_generic_without_external_data(write_config: WriteConfig) -> None:
         None,
         None,
     )
+    # 直连来源不写 catalog 就没有目录条目：没有费用，也没有分数
+    assert model.intelligence is None
     assert result.origins["oa"] == "none"
     assert result.by_gateway_id("plan/model-e") == result.get("plan/model-e")
     assert result.get("oa/nothing") is None

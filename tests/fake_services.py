@@ -74,12 +74,39 @@ def openrouter_entry(
     context_length: int | None = 128000,
     reasoning: dict[str, object] | None = None,
     pricing: dict[str, str] | None = None,
+    benchmarks: bool = False,
+    intelligence: int | None = None,
 ) -> dict[str, object]:
     """OpenRouter 公开目录 `GET /api/v1/models` 里的一个条目，形状照真实的应答。
 
     `reasoning` 原样写入（可以是 None）；`pricing` 缺省给出四项单价，取值是每个
-    token 的美元数的字符串。其余用不到的键只放几样占位，表明条目里还有别的键。
+    token 的美元数的字符串。`benchmarks` 为假时条目不带 `benchmarks`（真实的目录里
+    只有部分条目带它）；为真时带上，其中 `artificial_analysis` 一组的
+    `intelligence_index` 取 `intelligence`（整数或 None），`coding_index` 与
+    `agentic_index` 是 null，另有一组 `design_arena` 列表（形状见调研档案
+    “CLIProxyAPI v8：claudex 用到的配置与接口”§9“OpenRouter 的公开模型目录”）。
+    其余用不到的键只放几样占位，表明条目里还有别的键。
     """
+    entry = _base_entry(model_id, name, context_length, reasoning, pricing)
+    if benchmarks:
+        entry["benchmarks"] = {
+            "artificial_analysis": {
+                "intelligence_index": intelligence,
+                "coding_index": None,
+                "agentic_index": None,
+            },
+            "design_arena": [],
+        }
+    return entry
+
+
+def _base_entry(
+    model_id: str,
+    name: str | None,
+    context_length: int | None,
+    reasoning: dict[str, object] | None,
+    pricing: dict[str, str] | None,
+) -> dict[str, object]:
     return {
         "id": model_id,
         "canonical_slug": model_id,
@@ -119,6 +146,8 @@ OPENROUTER_CATALOG: dict[str, object] = {
                 "supported_efforts": ["high", "medium", "low", "none"],
                 "default_effort": "medium",
             },
+            benchmarks=True,
+            intelligence=61,
         ),
         openrouter_entry(
             "vendor/model-d",
@@ -132,6 +161,8 @@ OPENROUTER_CATALOG: dict[str, object] = {
                 "supports_max_tokens": True,
             },
             pricing={"prompt": "0.000002", "completion": "0.00001"},
+            benchmarks=True,
+            intelligence=None,
         ),
         openrouter_entry("vendor/model-n", name="Vendor: Model N", reasoning=None),
         openrouter_entry(
@@ -149,7 +180,11 @@ OPENROUTER_CATALOG: dict[str, object] = {
             },
         ),
         openrouter_entry(
-            "vendor/model-f", name="Vendor: Model F", context_length=64000
+            "vendor/model-f",
+            name="Vendor: Model F",
+            context_length=64000,
+            benchmarks=True,
+            intelligence=55,
         ),
     ]
 }

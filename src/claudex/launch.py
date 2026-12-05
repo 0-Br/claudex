@@ -1,7 +1,7 @@
 """启动：四个级别的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
 
 启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，会话保存的主模型已经由
-`absorb_saved_model` 记下，四个级别与主模型已经由 `resolve_selection` 与
+`absorb_from_view` 记下，四个级别与主模型已经由 `resolve_selection` 与
 `use_remembered` 确定；这里依次取不依赖网关的元数据、准备网关、取清单、按第一次
 取到的清单核对记住的主模型、核对这次用到的模型在清单里，再同步视图目录、写出启动
 设置与记录文件、整理环境变量，最后 `exec claude --settings <文件> <其余参数>`。
@@ -260,6 +260,14 @@ def settle_remembered(selection: Selection, found: Lineup) -> Selection:
     return replace(selection, main=ref, main_from="remembered", remembered=None)
 
 
+def absorb_from_view(config: Config) -> None:
+    """在视图目录的锁之下读出会话保存的主模型，并在同一把锁之下归属与记录。
+
+    同时启动的几个 claudex 由这把锁逐个处理，`profiles.json` 的读改写不互相覆盖。
+    """
+    view.handle_saved_model(lambda saved: absorb_saved_model(config, saved))
+
+
 def absorb_saved_model(config: Config, saved: str | None) -> None:
     """把会话保存的主模型记到唯一含有它的 profile 名下（设计 1.5）。
 
@@ -307,9 +315,12 @@ def _require(found: Lineup, ref: str) -> Model:
 
 
 def _describe(model: Model, labels: Sequence[str]) -> str:
+    """`/model` 与级别变量的说明：来源与来源类型、担任的角色、有分数时的智能指数。"""
     text = f"{model.source} · {model.source_type}"
     if labels:
         text += " · " + "、".join(labels)
+    if model.intelligence is not None:
+        text += f" · AA {model.intelligence}"
     return text
 
 

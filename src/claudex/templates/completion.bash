@@ -1,13 +1,15 @@
 # shellcheck shell=bash
 # claudex 的 bash 补全：补命令名、启动选项、级别选项与 probe 之后的模型引用，
-# key set 与 login 之后的来源名，--profile 之后的 profile 名，以及各命令的选项。
+# key set 与 login 之后的来源名，--profile 与 profile reset 之后的 profile 名，
+# 以及各命令的选项。
 #
 # 用法：在 ~/.bashrc 里写 eval "$(claudex completion bash)"。
 #
 # 来源名与 profile 名从 claudex.toml 的 [sources.<名>] 与 [profiles.<名>] 表头读出；
-# 模型引用取自 claudex models 的
-# 输出（每个模型一行，以两个空格加模型引用起头）。含冒号的模型引用受 bash 的
-# COMP_WORDBREAKS 影响，补全到冒号为止。
+# 模型引用取自 claudex models 的输出：只取模型的各行，即以两个空格加
+# <来源名>/ 起头的行；profile 的各行（主模型、级别、menu）以中文或级别名加空格
+# 起头，不会被取到。含冒号的模型引用受 bash 的 COMP_WORDBREAKS 影响，补全到冒号
+# 为止。
 
 _claudex_config_file() {
   local base=${CLAUDEX_CONFIG_DIR:-}
@@ -53,7 +55,7 @@ _claudex() {
   if ((COMP_CWORD > 0)); then
     prev=${COMP_WORDS[COMP_CWORD - 1]}
   fi
-  local commands="init models doctor quota probe key login gateway completion version help"
+  local commands="init models profile doctor quota probe key login gateway completion version help"
   local options="--profile --model --fable --opus --sonnet --haiku --all --fast"
   local tiers="fable opus sonnet haiku"
   local index
@@ -92,6 +94,13 @@ _claudex() {
     login)
       if ((COMP_CWORD == 2)); then
         _claudex_reply "$(_claudex_sources)" "$cur"
+      fi
+      ;;
+    profile)
+      if ((COMP_CWORD == 2)); then
+        _claudex_reply "reset" "$cur"
+      elif ((COMP_CWORD == 3)); then
+        _claudex_reply "$(_claudex_profiles) --all" "$cur"
       fi
       ;;
     gateway)

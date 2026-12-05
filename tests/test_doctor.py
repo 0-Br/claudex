@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from claudex import cli, doctor, lineup, paths, view
+from claudex import cli, doctor, lineup, paths, profiles, view
 from claudex.config import load_config
 from claudex.doctor import Finding
 from claudex.gateway import process
@@ -242,6 +242,52 @@ def test_missing_subscription_credential(
     )
 
 
+def test_stray_key_file_reported_not_removed(ready: Path, roots: Roots) -> None:
+    """配置目录里没有对应通用来源的 key 文件：报出，带 --fix 也不删。"""
+    for name in ("gone", "sub"):
+        stray = roots.config / "keys" / f"{name}.key"
+        stray.write_text(f"fake-key-{name}-placeholder\n", encoding="utf-8")
+        stray.chmod(0o600)
+    findings = _of(_run(ready, fix=True), "key 与登录")
+    for name in ("gone", "sub"):
+        assert any(
+            f.level == "warn" and f"{name}.key" in f.message and "没有对应" in f.message
+            for f in findings
+        ), name
+        assert (roots.config / "keys" / f"{name}.key").exists()
+    assert "fake-key-gone-placeholder" not in _text(findings)
+
+
+def test_unowned_credentials_reported(ready: Path, fake_gateway: FakeGateway) -> None:
+    """网关里有配置里没有对应类型订阅来源的凭据：按类型报出，不写账户，不删除。"""
+    account = "someone-placeholder@example.invalid"
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "credentials": [
+                credential("codex", "1", "user@example.invalid"),
+                credential("antigravity", "2", account),
+                credential("antigravity", "3", account),
+            ],
+        }
+    )
+    findings = _of(_run(ready, fix=True), "key 与登录")
+    unowned = [f for f in findings if "antigravity" in f.message]
+    assert [f.level for f in unowned] == ["warn"]
+    assert "2" in unowned[0].message
+    assert not any("codex" in f.message and "没有对应" in f.message for f in findings)
+    assert account not in _text(findings)
+
+
+def test_unowned_credentials_not_checked_without_gateway(ready: Path) -> None:
+    process.stop(load_config(ready))
+    findings = _of(_run(ready), "key 与登录")
+    assert any(
+        f.level == "info" and "无主的凭据" in f.message and "没有核对" in f.message
+        for f in findings
+    )
+
+
 def test_keys_not_in_output(ready: Path, roots: Roots) -> None:
     text = _text(_run(ready))
     for name in ("client.key", "management.key"):
@@ -351,6 +397,37 @@ def test_profile_section(ready: Path) -> None:
         f.level == "fail" and "opus" in f.message and "sub/model-aa" in f.message
         for f in findings
     )
+
+
+def test_profile_section_menu_and_remembered(ready: Path) -> None:
+    """menu 逐项列出，不在清单的模型引用报出；记住的主模型列出。"""
+    text = ready.read_text(encoding="utf-8").replace(
+        'menu = ["sub", "oa"]', 'menu = ["sub", "oa", "sub/model-zz"]'
+    )
+    ready.write_text(text, encoding="utf-8")
+    profiles.remember("main", "oa/model-h", "sub/model-a")
+    findings = _of(_run(ready), "profile")
+    assert any(
+        f.level == "warn" and "menu" in f.message and "sub/model-zz" in f.message
+        for f in findings
+    )
+    assert any("menu：sub、oa、sub/model-zz" in f.message for f in findings)
+    assert any(
+        f.level == "info" and "记住的主模型" in f.message and "oa/model-h" in f.message
+        for f in findings
+    )
+
+
+def test_profile_section_orphan_records(ready: Path) -> None:
+    profiles.remember("gone", "sub/model-a", "sub/model-a")
+    findings = _of(_run(ready, fix=True), "profile")
+    assert any(
+        f.level == "warn"
+        and "gone" in f.message
+        and "claudex profile reset gone" in (f.fix or "")
+        for f in findings
+    )
+    assert "gone" in profiles.read()
 
 
 def test_profile_section_other_profiles(ready: Path) -> None:

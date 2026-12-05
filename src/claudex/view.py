@@ -8,8 +8,8 @@ claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
 算法（`diff`、`reconcile`、`apply`）是不碰文件的纯函数。会话保存的 `model` 不保留，
-启动时先经 `saved_model` 在同一把锁之下读出；按模型保存的 `modelSettings` 按条目
-保留（设计 1.5）。
+启动时先经 `handle_saved_model` 在同一把锁之下读出并处理；按模型保存的
+`modelSettings` 按条目保留（设计 1.5）。
 """
 
 import copy
@@ -19,7 +19,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -713,13 +713,25 @@ def inspect() -> ViewState:
     return ViewState(tuple(broken), tuple(stranded), changes)
 
 
-def saved_model(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> str | None:
-    """在视图目录的锁之下读出视图用户设置里会话保存的 `model`，不改动任何文件。
+def _saved_model_in(view: Path) -> str | None:
+    document = _read_optional(view / SETTINGS_NAME)
+    if not isinstance(document, dict):
+        return None
+    value = document.get("model")
+    return value if isinstance(value, str) and value else None
 
-    会话里 `/model` 回车保存的选择写在这里（设计 1.5）；随后的 `sync` 按底稿重写
-    用户设置、不带 `model`，所以每一次保存只被读出一次。视图目录或用户设置不存在、
-    不能解析成对象，或者 `model` 不是非空的字符串时返回 None；视图目录不存在时不建立
-    任何目录与锁文件。
+
+def handle_saved_model[T](
+    handle: Callable[[str | None], T], *, lock_timeout: float = VIEW_LOCK_TIMEOUT
+) -> T:
+    """在视图目录的锁之下读出会话保存的 `model`，并在同一把锁之下交给 `handle`。
+
+    会话里 `/model` 回车保存的选择写在视图用户设置里（设计 1.5）；随后的 `sync`
+    按底稿重写用户设置、不带 `model`，所以每一次保存只被读出一次。`handle` 在锁内
+    完成归属与记录，几个同时启动的 claudex 因此逐个处理，不互相覆盖记录。视图目录
+    或用户设置不存在、不能解析成对象，或者 `model` 不是非空的字符串时交给 `handle`
+    的是 None；视图目录不存在时不取锁，也不建立任何目录与锁文件。这里不改动视图
+    目录里的任何文件。
 
     异常
     ----------
@@ -728,13 +740,9 @@ def saved_model(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> str | None:
     """
     view = view_dir()
     if not view.is_dir():
-        return None
+        return handle(None)
     with _locked(view, lock_timeout):
-        document = _read_optional(view / SETTINGS_NAME)
-    if not isinstance(document, dict):
-        return None
-    value = document.get("model")
-    return value if isinstance(value, str) and value else None
+        return handle(_saved_model_in(view))
 
 
 def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:

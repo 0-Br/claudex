@@ -682,18 +682,21 @@ def test_cost_absent_until_priced_response(
     assert "total_cost_usd" not in given["cost"]
 
 
-def test_cost_estimated_marker(
+def test_cost_always_estimated(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """费用一律按目录条目的单价折算，openrouter 类来源同样标为估算（设计 1.6）。"""
     _write_session(_record(renderer=_renderer(session)), monkeypatch)
-    # openrouter 类来源上的费用是按实际计价条目算的，不是估算
-    exact, _err = _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
-    assert "费用为估算" not in exact
-    # openai 类来源借用目录的单价，是按标价折算的估算；此后整个会话都标为估算
-    estimated, _err = _run(_payload("oa/model-h", level=None), monkeypatch, capsys)
-    assert "费用为估算" in estimated
+    # 还没有一次计得出费用的响应：没有费用，也不标估算
+    unpriced, _err = _run(_payload("model-a"), monkeypatch, capsys)
+    assert "费用为估算" not in unpriced
+    priced, _err = _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
+    assert "费用为估算" in priced
+    # 此后整个会话都标为估算
+    later, _err = _run(_payload("model-a", level="high"), monkeypatch, capsys)
+    assert "费用为估算" in later
 
 
 def test_without_record_still_prints(

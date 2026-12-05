@@ -4,6 +4,7 @@
 网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
 """
 
+import fcntl
 import json
 import os
 import stat
@@ -106,6 +107,7 @@ def _model(
     efforts: tuple[EffortLevel, ...] | None = None,
     price: Price | None = None,
     behaves_as: str | None = None,
+    intelligence: int | None = None,
 ) -> Model:
     source, upstream = config.parse_ref(ref)
     return Model(
@@ -120,6 +122,7 @@ def _model(
         price=price,
         input=None,
         behaves_as=behaves_as,
+        intelligence=intelligence,
     )
 
 
@@ -142,6 +145,7 @@ LINEUP = Lineup(
             context=200000,
             efforts=("low", "high"),
             price=Price(0.000001, 0.000004, 0.0000001, None),
+            intelligence=61,
         ),
         _model("plan/model-e", "anthropic", "plan/model-e", "Model E", efforts=()),
         _model(
@@ -444,6 +448,13 @@ def test_settings_model_picker_marks_replacements(cfg: Config) -> None:
     assert "主模型" in big
 
 
+def test_settings_model_picker_shows_score(cfg: Config) -> None:
+    """有智能指数的模型在说明里写“AA <指数>”，没有的不写。"""
+    descriptions = _descriptions(cfg, _selection(cfg))
+    assert "AA 61" in descriptions["or/vendor-model-c"]
+    assert "AA" not in descriptions["model-a"]
+
+
 def test_settings_model_picker_option_models_listed(cfg: Config) -> None:
     """启动选项给出的模型不受 menu 限制，照样列在前面。"""
     chosen = _selection(cfg, overrides={"sonnet": "oa/model-big"})
@@ -482,6 +493,36 @@ def test_absorb_saved_model(
     else:
         assert noted in err
         assert "没有记下" in err
+
+
+def test_absorb_from_view_records_under_view_lock(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读出、归属与写记录都在同一次视图目录的锁之内，并发的启动不互相覆盖记录。"""
+    view.sync()
+    path = view.view_dir() / "settings.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["model"] = "model-b"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    lock = paths.views_root() / f"{view.view_dir().name}.lock"
+    held: list[bool] = []
+    original = profiles.remember
+
+    def remember(name: str, ref: str, main: str) -> None:
+        with lock.open("a") as other:
+            try:
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+                held.append(False)
+        original(name, ref, main)
+
+    monkeypatch.setattr(profiles, "remember", remember)
+    launch.absorb_from_view(cfg)
+    assert held == [True]
+    assert profiles.read()["main"].model == "sub/model-b"
 
 
 def test_absorb_keeps_record_on_default(cfg: Config) -> None:

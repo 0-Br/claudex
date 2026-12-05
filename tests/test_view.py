@@ -9,6 +9,8 @@ import fcntl
 import json
 import os
 import stat
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -566,18 +568,26 @@ def test_apply_creates_model_settings_block() -> None:
     }
 
 
+def _saved(lock_timeout: float = view.VIEW_LOCK_TIMEOUT) -> str | None:
+    return view.handle_saved_model(lambda saved: saved, lock_timeout=lock_timeout)
+
+
+def _lock_path() -> Path:
+    return paths.ensure_private_dir(paths.views_root()) / f"{view.view_dir().name}.lock"
+
+
 def test_saved_model_read_without_change() -> None:
-    assert view.saved_model() is None
+    assert _saved() is None
     view.sync()
-    assert view.saved_model() is None
+    assert _saved() is None
     doc = _view_doc()
     doc["model"] = "gw/saved"
     _write_view_settings(doc)
     before = (view.view_dir() / "settings.json").read_bytes()
-    assert view.saved_model() == "gw/saved"
+    assert _saved() == "gw/saved"
     assert (view.view_dir() / "settings.json").read_bytes() == before
     view.sync()
-    assert view.saved_model() is None
+    assert _saved() is None
 
 
 @pytest.mark.parametrize("value", [1, "", None])
@@ -586,28 +596,72 @@ def test_saved_model_ignores_non_text(value: object) -> None:
     doc = _view_doc()
     doc["model"] = value
     _write_view_settings(doc)
-    assert view.saved_model() is None
+    assert _saved() is None
 
 
 def test_saved_model_unparsable_view_settings() -> None:
     view.sync()
     (view.view_dir() / "settings.json").write_text("{bad", encoding="utf-8")
-    assert view.saved_model() is None
+    assert _saved() is None
 
 
 def test_saved_model_without_view_creates_nothing(roots: Roots) -> None:
-    assert view.saved_model() is None
+    assert _saved() is None
     assert not roots.state.exists()
 
 
 def test_saved_model_waits_for_lock() -> None:
     view.sync()
-    root = paths.ensure_private_dir(paths.views_root())
-    lock = root / f"{view.view_dir().name}.lock"
-    with lock.open("w") as holder:
+    with _lock_path().open("w") as holder:
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
         with pytest.raises(LaunchError):
-            view.saved_model(lock_timeout=0.1)
+            _saved(lock_timeout=0.1)
+
+
+def test_saved_model_handled_under_lock() -> None:
+    """交给 handle 时视图目录的锁仍被持有：另一处取锁会失败。"""
+    view.sync()
+
+    def handle(saved: str | None) -> bool:
+        del saved
+        with _lock_path().open("a") as other:
+            try:
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(other.fileno(), fcntl.LOCK_UN)
+            return False
+
+    assert view.handle_saved_model(handle) is True
+
+
+def test_saved_model_handlers_do_not_interleave() -> None:
+    """两次启动同时处理保存：读改写在锁内逐个完成，两边的记录都留下。"""
+    view.sync()
+    record = view.view_dir().parent / "record-under-test.json"
+    record.write_text("{}", encoding="utf-8")
+    started = threading.Barrier(2)
+
+    def handle_for(name: str) -> Callable[[str | None], None]:
+        def handle(saved: str | None) -> None:
+            del saved
+            current = json.loads(record.read_text(encoding="utf-8"))
+            time.sleep(0.2)
+            current[name] = True
+            record.write_text(json.dumps(current), encoding="utf-8")
+
+        return handle
+
+    def run(name: str) -> None:
+        started.wait()
+        view.handle_saved_model(handle_for(name))
+
+    threads = [threading.Thread(target=run, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert json.loads(record.read_text(encoding="utf-8")) == {"a": True, "b": True}
 
 
 def test_session_permission_kept_and_main_addition_flows(
