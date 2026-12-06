@@ -14,7 +14,8 @@ claudex 以一份专用的启动设置运行 Claude Code，将模型请求经本
 | 标题 | 何时查 |
 | --- | --- |
 | Claude Code 在专用启动设置与视图目录下的行为 | 改动启动设置的键、`modelPicker` 或 `modelSettings` 的写法之前；改动视图目录的同步、链接与用户设置的叠加之前；改动状态栏适配器读取或改写的字段之前；Claude Code 升级之后核对这些行为是否仍然成立时 |
-| CLIProxyAPI v8：claudex 用到的配置与接口 | 改动 `gateway/render.py` 生成的键、`requests.payload` 的规则或写入的办法之前；改动 `gateway/client.py`、`lineup.py`、`quota.py` 读取的管理接口与应答字段之前；改动假网关的应答形状之前；网关升级之后核对这些读数是否仍然成立时 |
+| CLIProxyAPI v8：claudex 用到的配置与接口 | 改动 `gateway/render.py` 生成的键、`requests.payload` 的规则或写入的办法之前；改动 `gateway/client.py`、`lineup.py`、`quota.py` 读取的管理接口与应答字段之前；改动假网关的应答形状之前；判读网关的报错、冷却与断流之前；网关升级之后核对这些读数是否仍然成立时 |
+| 模型来源：接口、型号与计价 | 为某个来源写模型条目（`context`、`efforts`、`catalog`、`behaves_as`）或新增来源类型之前；改动 `lineup.py`、`effort.py` 对型号与档位的判断、费用估算或 OpenRouter 目录字段的读取之前；某个来源上架、改名或退役型号，或者改动 Fast 的写法之前 |
 
 ## 怎样运行与验证
 
