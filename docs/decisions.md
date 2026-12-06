@@ -161,3 +161,13 @@ claudex 项目决策的 append-only 日志。
 **理由**：级别是 Claude Code 的位置，按 profile 逐个写明，读配置就知道每个位置使用什么，不需要推断与借用。主模型按 profile 分开记录，是因为各 profile 的模型来自不同的来源；归属不唯一时不记录，因为少记一次只是回到起点，记错则会使下一次启动用错模型。单价与分数共用一条对应关系，使用者只维护一处；分数只有一个值、不分档位，作为模型之间的粗略比较已经够用。
 
 **影响**：配置的格式不兼容，见 README 的“从 0.3 升级”一节；`claudex models --json` 的键有改变；新增 `claudex profile reset` 命令与状态目录的 `profiles.json`；状态栏的费用一律标“≈”；`claudex doctor` 报出没有对应来源的 key 文件与凭据，以及配置里已经删去、只剩记录的 profile。因为不兼容，次版本号随之提升。
+
+### 2026-12-06: 只使用输入上限不少于 900000 的模型，去掉逐模型的压缩窗口
+
+**背景**：Claude Code 对它无法识别的网关 id 按 1M 的窗口计算上下文，状态栏与 `/context` 都以 1M 为分母；claudex 却为每个模型按上下文长度写一个压缩窗口，使用者又自己控制压缩，这一层调整既不影响显示，也不再需要。各来源报出的上下文口径不一：网关的模型定义与 OpenRouter 目录给出总窗口（输入加输出），有的厂商直接给出输入上限。
+
+**选择**：设计与实施计划见 `docs/specs/2026-12-05-context-and-wording-design.md`。claudex 只使用单次请求的输入上限不少于 900000 token 的模型，取不到的同样不可用。配置的 `context` 写输入上限；网关定义与目录的总窗口减去 Claude Code 每次为回答预留的长度（不识别的 id 是 32000，写了 `behaves_as` 的是 128000，均为 Claude Code 2.1.337 的实测）再比较；厂商报的回答上限不参与；`catalog` 不提供上下文。不可用的模型单独成组，凡是判断“在不在清单里”的地方都先查这一组。去掉 `compact_factor` 与逐模型的 `autoCompactWindow`，启动时不再清掉 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`。同一版另有几项订正：网关没有进程记录时，`stop` 与 `restart` 到 `/proc` 里找身份相符的进程；诊断报出订阅来源凭据的状态，申诉链接不打印；探测的模型请求单独使用 120 秒的超时，一个模型失败不中止整批；显示名改取 OpenRouter 目录的名字；`claudex models --json` 的 `context` 改为 `input_limit`；面向使用者的文字统一订正。本条推翻 2026-12-01 设计里 `compact_factor` 的规定。
+
+**理由**：衡量模型够不够大，看的是会话里增长的那一部分，即每次请求的输入；与 Claude Code 采用同一个 1M 的口径，claudex 不必为每个模型做窗口的兼容与动态调整。预留取实测的值而不取厂商的回答上限，因为后者只说明回答最多能写多长，有的厂商报出的回答上限接近总窗口，减去它会把可用的模型判为不可用。`context` 定义为输入上限，是因为 OpenAI 一类的厂商直接给出这个量，使用者照抄即可。
+
+**影响**：配置不兼容：`compact_factor` 报错，`openai` 与 `anthropic` 类来源的模型要写 `context` 才能使用，见 README 的“从 0.4 升级”一节；`claudex models --json` 与 `claudex quota --json` 的键有改变；`gateway stop`、`restart` 与 `doctor` 的退出码在新增的几种情形下为 1。因为不兼容，次版本号随之提升。
