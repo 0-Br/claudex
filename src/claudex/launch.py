@@ -167,7 +167,7 @@ def resolve_selection(
     """
     if all_ref is not None and (model is not None or overrides):
         raise UsageError(
-            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用",
+            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同时使用",
             "只写 --all，或者只写其余的选项",
         )
     name = config.default_profile if profile is None else profile
@@ -233,7 +233,7 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
         if stale and record is not None:
             note(
                 f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
-                f"其记住的主模型 {record.model}；本次从 main 开始"
+                f" profile {name} 记住的主模型 {record.model}；本次从 main 开始"
             )
             return selection
     if record is None:
@@ -824,7 +824,7 @@ def _check_usable(selection: Selection, found: Lineup) -> None:
         if item is not None:
             raise LaunchError(
                 f"{label} {ref} 不可用：{lineup.unusable_text(item)}",
-                f"{lineup.UNUSABLE_FIX}；或者改用另一个模型，临时替换："
+                f"{lineup.unusable_fix(ref)}；或者改用另一个模型，临时替换："
                 f"claudex {option} <模型引用>；运行 claudex models 查看清单",
             )
 
@@ -885,7 +885,7 @@ def _report_view(report: view.SyncReport) -> None:
     if report.reset:
         note(
             "claudex：claudex 一侧的设置未能与上次的底稿比较，"
-            "已按您的用户设置重写；运行 claudex doctor 查看详情"
+            "已按您的用户设置重新生成；运行 claudex doctor 查看详情"
         )
     if report.dropped:
         keys_text = "、".join(".".join(path) for path in report.dropped)

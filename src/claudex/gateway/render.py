@@ -184,7 +184,7 @@ def _check_source_names(extra: Mapping[str, object], config: Config) -> None:
                 raise ConfigError(
                     f"{paths.gateway_extra_file()} 里 api-keys.{group}[{index}] 的 "
                     f"name {name!r} 与 claudex 的来源同名",
-                    "这个来源由 claudex 生成；为片段里的条目改用另一个名字，"
+                    f"来源 {name} 由 claudex 生成；为片段里的条目改用另一个名字，"
                     "或者删除这个条目",
                 )
 

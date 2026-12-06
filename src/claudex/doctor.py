@@ -516,9 +516,9 @@ def _check_untracked(ctx: _Context, port: int) -> None:
             ctx,
             section,
             "warn",
-            "网关正在运行，但没有进程记录；"
-            "claudex gateway restart 可以找到并重启这个网关",
-            "运行 claudex gateway restart；重启会中断正在经网关通信的会话",
+            "网关正在运行，但没有进程记录",
+            "运行 claudex gateway restart，claudex 会找到并重启这个网关；"
+            "重启会中断正在经网关通信的会话",
         )
     else:
         _add(
@@ -717,7 +717,7 @@ def _report_unusable(ctx: _Context, config: Config, found: lineup.Lineup) -> Non
                 section,
                 "fail",
                 f"{text}；使用这个模型的位置：{'、'.join(where)}",
-                f"{lineup.UNUSABLE_FIX}，或者在这些位置改用另一个模型",
+                f"{lineup.unusable_fix(ref)}，或者在这些位置改用另一个模型",
             )
         else:
             _add(
@@ -725,7 +725,7 @@ def _report_unusable(ctx: _Context, config: Config, found: lineup.Lineup) -> Non
                 section,
                 "warn",
                 f"{text}；未被任何 profile 的五个位置使用，不在 /model 中列出",
-                f"{lineup.UNUSABLE_FIX}，或者从配置中删除这个模型",
+                f"{lineup.unusable_fix(ref)}，或者从配置中删除这个模型",
             )
 
 
@@ -760,7 +760,7 @@ def _check_profile(
                 "warn",
                 f"profile {name} 的 menu 里的 {item} 不可用："
                 f"{lineup.unusable_text(unusable)}；不在 /model 中列出",
-                f"{lineup.UNUSABLE_FIX}，或者改正 menu",
+                f"{lineup.unusable_fix(item)}，或者改正 menu",
             )
         elif ctx.client is None:
             _add(
@@ -775,8 +775,7 @@ def _check_profile(
                 ctx,
                 section,
                 "warn",
-                f"profile {name} 的 menu 里的 {item} 不在清单里，"
-                "因此不在 /model 中列出",
+                f"profile {name} 的 menu 里的 {item} 不在清单里；不在 /model 中列出",
                 "改正 menu，或者运行 claudex models 查看清单",
             )
     if remembered is not None:
@@ -820,7 +819,7 @@ def _check_slots(
                 "fail",
                 f"profile {name} {label} {ref} 不可用："
                 f"{lineup.unusable_text(unusable)}",
-                f"{lineup.UNUSABLE_FIX}；或者改用另一个模型，临时替换："
+                f"{lineup.unusable_fix(ref)}；或者改用另一个模型，临时替换："
                 f"claudex {option}{flag} <模型引用>",
             )
         elif ctx.client is None:
@@ -860,7 +859,7 @@ def _section_profiles(ctx: _Context) -> None:
             section,
             "warn",
             f"配置里已没有 profile {orphan}，{paths.profiles_file().name} 中仍留有"
-            f"这个 profile 记住的主模型 {records[orphan].model}",
+            f" profile {orphan} 记住的主模型 {records[orphan].model}",
             f"运行 claudex profile reset {orphan}",
         )
 

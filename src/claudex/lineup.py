@@ -144,15 +144,18 @@ _LIMIT_ORIGIN_TEXT: dict[LimitOrigin, str] = {
     "catalog": "OpenRouter 目录的总窗口减去预留",
     "none": "无出处",
 }
-# 写给使用者的办法：补上 context；调用方另写“或者改用另一个模型”
-UNUSABLE_FIX = "在 [models] 里为这个模型写 context（一次请求最多能送入的输入）"
+
+
+def unusable_fix(ref: str) -> str:
+    """写给使用者的办法：为模型补上 context；调用方另写“或者改用另一个模型”。"""
+    return f"在 [models] 里为 {ref} 写 context（一次请求最多能送入的输入）"
 
 
 def unusable_text(item: Unusable) -> str:
     """不可用的原因与读数，供启动、`models` 与诊断共用的一句话。"""
     if item.reason == "unknown" or item.input_limit is None:
         return (
-            "无法取得输入上限：配置里没有写 context，网关的模型定义与 OpenRouter "
+            "无法取得输入上限：配置里未写 context，网关的模型定义与 OpenRouter "
             "目录中也没有"
         )
     return (

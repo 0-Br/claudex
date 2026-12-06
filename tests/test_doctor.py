@@ -617,7 +617,7 @@ def test_gateway_without_record_found_is_warn(ready: Path, roots: Roots) -> None
     assert any(
         f.level == "warn"
         and "没有进程记录" in f.message
-        and "claudex gateway restart" in f.message
+        and "claudex gateway restart" in (f.fix or "")
         for f in findings
     )
     assert "fail" not in {f.level for f in findings}

@@ -165,7 +165,7 @@ def _parse_settings(path: Path) -> Document:
         loaded = None
     if not isinstance(loaded, dict):
         raise LaunchError(
-            f"Claude Code 的用户设置 {path} 有内容，但不能解析成一个 JSON 对象",
+            f"Claude Code 的用户设置 {path} 有内容，但无法解析为 JSON 对象",
             "改正这个文件之后再启动；按空的设置启动会使会话缺少权限规则与 hook，"
             "因此 claudex 不启动",
         )
@@ -604,8 +604,7 @@ def _check_locations() -> tuple[Path, Path]:
     if not main.is_dir():
         raise LaunchError(
             f"您的 Claude 配置目录 {main} 不存在",
-            "先运行一次 claude，或者核对 CLAUDE_CONFIG_DIR；"
-            "claudex 不会自动建立这个目录",
+            "先运行一次 claude 以建立 Claude 配置目录，或者核对 CLAUDE_CONFIG_DIR",
         )
     resolved = main.resolve()
     root = paths.views_root().resolve()

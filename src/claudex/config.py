@@ -326,7 +326,7 @@ def excluded_by(source: Source, upstream: str) -> str | None:
         return f"来源 {source.name!r} 的 models 里没有 {upstream!r}"
     for pattern in source.exclude:
         if fnmatch.fnmatchcase(upstream, pattern):
-            return f"来源 {source.name!r} 的 exclude 以 {pattern!r} 排除了这个模型"
+            return f"来源 {source.name!r} 的 exclude 以 {pattern!r} 排除了 {upstream!r}"
     return None
 
 

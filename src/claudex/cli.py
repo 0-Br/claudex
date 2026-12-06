@@ -593,7 +593,7 @@ def _gateway(args: list[str]) -> int:
         ):
             emit(
                 "运行中的网关不是已安装的版本；运行 claudex gateway restart "
-                "切换到已安装的版本，重启会中断正在经网关通信的会话"
+                "切换到已安装的版本；重启会中断正在经网关通信的会话"
             )
         pid = f"（进程 {status.pid}）" if status.pid is not None else ""
         emit(f"进程：{'运行中' if status.running else '未运行'}{pid}")
@@ -602,7 +602,7 @@ def _gateway(args: list[str]) -> int:
         try:
             latest = install.latest_release()
         except GatewayError:
-            latest = "未查到"
+            latest = "未取得"
         emit(f"最新的正式发布：{latest}")
         return 0
     if action == "install":

@@ -458,7 +458,7 @@ def stop(
             if foreign:
                 raise GatewayError(
                     f"端口 {config.port} 上的网关不是 claudex 启动的",
-                    "claudex 不会结束这个进程；请先结束这个网关的进程，再运行 claudex "
+                    f"手动结束端口 {config.port} 上的网关进程，再运行 claudex "
                     "gateway start；或者在 claudex.toml 的 [gateway] 里改用另一个 port",
                 )
             return False
