@@ -403,23 +403,6 @@ claudex 特有的内容有五项：来源；档位（所选与实际不同、或
 2. 原来使用 `sources` 列出的来源，如果还想在 `/model` 里看到这些来源的全部模型，写入 `menu`；原来使用 `models` 列出的单个模型同样写入 `menu`。
 3. 删除 `sources`、`models` 与模型条目里的 `tier`。
 
-### 14.3 从 0.2 或 0.1 升级
-
-从 0.2 升级：配置里的 `[tiers]` 表报错，并写明新的写法，即将表里的四个级别移入一个 profile、`main` 写模型引用；其余的步骤照 14.2 与 14.1 进行。从 0.1 升级还要做下表的改动；0.1 的模型键 `openrouter` 报错时指向 `catalog`。
-
-| 内容 | 变化 | 升级之后要做的事 |
-| --- | --- | --- |
-| `claudex.toml` | 格式更换，模型不再逐个手写元数据 | 按第 5 节重写 |
-| `gateway.base.yaml`、`settings.base.json` | 改为可选的 `gateway.extra.yaml`（v8 布局）与 `claude.extra.json`；Fast 的规则改由 claudex 生成 | 改名并改写，删除其中 Fast 的规则；不需要的可以不建 |
-| key 文件与 OAuth 凭据 | 不变 | 无 |
-| 状态目录里的快照、缓存与升级记录 | 0.2 起不读取 | `claudex doctor --fix` 删除 |
-| 命令 | `status`、`preflight`、`profiles`、`update`、`upgrade` 去掉；新增 `doctor`、`models`、`quota`、`gateway install` 与 `gateway status`；`probe <来源名>` 改为 `models <来源名> --upstream` | 改用新的命令 |
-| 启动的写法 | `@profile` 去掉，选 profile 用 `--profile <名>`；换模型使用 `--model`、`--fable` 等四个与 `--all`；交给 `claude` 的参数只在 `--` 之后透传 | `claudex @名` 写成 `claudex --profile 名`；`claudex --resume` 写成 `claudex -- --resume` |
-| `mcp_deny` 与 `--with-mcp` | 去掉 | 如需同样的效果，在 `--` 之后写入 `claude` 的选项 |
-| 会话的配置与记录 | 经视图目录读写您的 Claude 配置；`/model` 的回车保存不再写入您的用户设置 | 无；0.1 时期经 claudex 启动的会话仍然看得到。您的用户设置里 `model` 留着网关的模型 id 时，`claudex doctor` 会报出，请您改回 |
-| 推理档位 | `efforts` 由必填变为可选的例外；不支持所选的档位时按固定的规则换算并显示 | 删除配置里不必要的档位清单 |
-| 状态栏 | 交给渲染器的输入里不再有 `claudex` 对象；特有的内容默认由附加行显示，`extras = "slots"` 时改经 `slots` 对象交给渲染器 | 渲染器里读取 `claudex` 对象的部分不再起作用；要画在自己的版面里，按第 11 节支持 `slots` |
-
 ## 15. 局限、安全与备份
 
 局限：
