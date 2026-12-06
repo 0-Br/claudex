@@ -452,13 +452,13 @@ def _run_renderer(command: str, text: str) -> tuple[str | None, str | None]:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return None, f"渲染器在 {RENDERER_TIMEOUT:g} 秒之内没有结束"
+        return None, f"渲染器未在 {RENDERER_TIMEOUT:g} 秒内结束"
     except OSError as error:
-        return None, f"渲染器运行不了：{error}"
+        return None, f"无法运行渲染器：{error}"
     if result.returncode != 0:
         return None, f"渲染器以退出码 {result.returncode} 结束"
     if not result.stdout.strip():
-        return None, "渲染器没有输出"
+        return None, "渲染器无输出"
     return result.stdout, None
 
 
@@ -479,10 +479,10 @@ def main() -> int:
     record_file = os.environ.get(launch.SESSION_FILE_ENV)
     try:
         if not record_file:
-            raise ClaudexError("没有 CLAUDEX_SESSION_FILE")
+            raise ClaudexError("未设置 CLAUDEX_SESSION_FILE")
         record = launch.load_record(Path(record_file))
     except ClaudexError as error:
-        sys.stderr.write(f"claudex：状态栏读不到记录文件（{error.message}）\n")
+        sys.stderr.write(f"claudex：状态栏无法读取记录文件（{error.message}）\n")
         sys.stdout.write(_builtin_line(payload))
         return 0
     record_path = Path(record_file)

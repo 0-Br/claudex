@@ -184,7 +184,8 @@ def _check_source_names(extra: Mapping[str, object], config: Config) -> None:
                 raise ConfigError(
                     f"{paths.gateway_extra_file()} 里 api-keys.{group}[{index}] 的 "
                     f"name {name!r} 与 claudex 的来源同名",
-                    "这个来源由 claudex 生成；片段里的条目改用另一个名字，或者删去它",
+                    "这个来源由 claudex 生成；为片段里的条目改用另一个名字，"
+                    "或者删除这个条目",
                 )
 
 
@@ -316,7 +317,9 @@ def _write_private(path_name: str, text: str) -> None:
         if target == paths.gateway_config_file():
             reread: object = yaml.safe_load(temporary.read_text(encoding="utf-8"))
             if reread != yaml.safe_load(text):
-                raise GatewayError(f"写出的网关配置 {temporary} 回读之后与生成的不一致")
+                raise GatewayError(
+                    f"网关配置 {temporary} 写入之后回读的内容与生成的内容不一致"
+                )
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)

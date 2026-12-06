@@ -77,7 +77,7 @@ SOURCE_KEYS: dict[SourceType, tuple[str, ...]] = {
     "anthropic": ("type", "base_url", "models"),
 }
 # 0.5 起 claudex 只使用输入上限达标的模型，不再为每个模型写压缩窗口（设计 1.1）
-COMPACT_REMOVED = "0.5 起不再需要这个键，删去即可"
+COMPACT_REMOVED = "0.5 起不再使用这个键，删除即可"
 # 旧版本的顶层键与现在对应的写法
 OLD_TOP_KEYS = {
     "tiers": (
@@ -86,7 +86,8 @@ OLD_TOP_KEYS = {
         f"{UPGRADE_HINT}"
     ),
     "mcp_deny": (
-        "0.2 去掉了 mcp_deny：需要时在启动命令的 -- 之后写入 claude 自己的选项"
+        "0.2 起不再支持 mcp_deny：如需同样的效果，"
+        "在启动命令的 -- 之后写入 claude 的选项"
     ),
     "compact_factor": COMPACT_REMOVED,
     "compact_window_factor": COMPACT_REMOVED,
@@ -98,7 +99,7 @@ OLD_MODEL_KEYS = {
     "input_modalities": "0.2 起改名为 input",
     "price": f"0.4 起改名为 catalog；{UPGRADE_HINT}",
     "tier": (
-        "0.4 起模型不带级别：删去这个键，在 [profiles.<名>] 的 fable、opus、"
+        "0.4 起模型不带级别：删除这个键，在 [profiles.<名>] 的 fable、opus、"
         f"sonnet、haiku 里写明各级别使用哪个模型；{UPGRADE_HINT}"
     ),
 }
@@ -113,12 +114,12 @@ RESERVED_EXTRA_PATHS = (
 )
 # gateway.extra.yaml 里旧布局的顶层键与 v8 的写法
 OLD_EXTRA_KEYS = {
-    "host": "v8 的监听写在 server.host，由 claudex 生成，片段里删去这个键",
+    "host": "v8 的监听写在 server.host，由 claudex 生成；从片段中删除这个键",
     "port": (
-        "v8 的端口写在 server.port，由 claudex 按 claudex.toml 的 [gateway] port 生成，"
-        "片段里删去这个键"
+        "v8 的端口写在 server.port，由 claudex 按 claudex.toml 的 [gateway] port 生成；"
+        "从片段中删除这个键"
     ),
-    "auth-dir": "v8 写作 oauth.auth-dir，由 claudex 生成，片段里删去这个键",
+    "auth-dir": "v8 写作 oauth.auth-dir，由 claudex 生成；从片段中删除这个键",
     "remote-management": (
         "v8 写作 management 一节；其中的 management.secret-key 由 claudex 生成"
     ),
@@ -238,7 +239,7 @@ def _check_keys(
     for key in table:
         if key not in allowed:
             raise (where / key).fail(
-                "无法识别的键", f"这一层可以写的键是 {'、'.join(allowed)}"
+                "无法识别的键", f"此处可用的键：{'、'.join(allowed)}"
             )
 
 
@@ -325,7 +326,7 @@ def excluded_by(source: Source, upstream: str) -> str | None:
         return f"来源 {source.name!r} 的 models 里没有 {upstream!r}"
     for pattern in source.exclude:
         if fnmatch.fnmatchcase(upstream, pattern):
-            return f"来源 {source.name!r} 的 exclude 以 {pattern!r} 排除了它"
+            return f"来源 {source.name!r} 的 exclude 以 {pattern!r} 排除了这个模型"
     return None
 
 
@@ -352,11 +353,13 @@ def _source(name: str, value: object, where: _Where) -> Source:
         )
     table = _table(value, where)
     if "type" not in table:
-        raise (where / "type").fail("缺少来源类型", f"取 {'、'.join(SOURCE_KEYS)} 之一")
+        raise (where / "type").fail(
+            "缺少来源类型", f"取值应为 {'、'.join(SOURCE_KEYS)} 之一"
+        )
     kind = table["type"]
     if kind not in SOURCE_KEYS:
         raise (where / "type").fail(
-            f"无法识别的来源类型 {kind!r}", f"取 {'、'.join(SOURCE_KEYS)} 之一"
+            f"无法识别的来源类型 {kind!r}", f"取值应为 {'、'.join(SOURCE_KEYS)} 之一"
         )
     source_type = cast("SourceType", kind)
     raw_models = table.get("models")
@@ -372,7 +375,7 @@ def _source(name: str, value: object, where: _Where) -> Source:
         if key not in allowed:
             raise (where / key).fail(
                 f"{source_type} 类来源不接受这个键",
-                f"可以写的键是 {'、'.join(allowed)}",
+                f"可用的键：{'、'.join(allowed)}",
             )
     models = (
         None
@@ -417,7 +420,7 @@ def _efforts(value: object, where: _Where) -> tuple[EffortLevel, ...]:
     for index, name in enumerate(names):
         if name not in LEVELS:
             raise (where / index).fail(
-                f"无法识别的档位 {name!r}", f"取 {'、'.join(LEVELS)} 中的若干个"
+                f"无法识别的档位 {name!r}", f"取值应为 {'、'.join(LEVELS)} 中的若干个"
             )
     return tuple(level for level in LEVELS if level in names)
 
@@ -430,7 +433,7 @@ def _override(
     table = _table(value, where)
     for key in table:
         if key in OLD_MODEL_KEYS:
-            raise (where / key).fail("旧版本的键，现在不再使用", OLD_MODEL_KEYS[key])
+            raise (where / key).fail("旧版本的键，已不再使用", OLD_MODEL_KEYS[key])
     _check_keys(table, MODEL_KEYS, where)
     context = efforts = name = catalog = input_types = behaves_as = None
     if "context" in table:
@@ -533,11 +536,11 @@ def _default_profile(
             return next(iter(profiles))
         raise where.fail(
             "有两个以上 profile 时必须写 default_profile",
-            f'在顶层写入 default_profile = "<名>"，取 {names} 之一',
+            f'在顶层写入 default_profile = "<名>"，取值应为 {names} 之一',
         )
     name = _text(value, where)
     if name not in profiles:
-        raise where.fail(f"没有名为 {name!r} 的 profile", f"取 {names} 之一")
+        raise where.fail(f"没有名为 {name!r} 的 profile", f"取值应为 {names} 之一")
     return name
 
 
@@ -548,7 +551,7 @@ def _parse(data: dict[str, object], file: Path) -> Config:
     root = _Where(file)
     for key in data:
         if key in OLD_TOP_KEYS:
-            raise (root / key).fail("旧版本的键，现在不再使用", OLD_TOP_KEYS[key])
+            raise (root / key).fail("旧版本的键，已不再使用", OLD_TOP_KEYS[key])
     _check_keys(data, TOP_KEYS, root)
     port = DEFAULT_PORT
     if "gateway" in data:
@@ -567,7 +570,7 @@ def _parse(data: dict[str, object], file: Path) -> Config:
             value = statusline["extras"]
             if value not in get_args(Extras.__value__):
                 raise (root / "statusline" / "extras").fail(
-                    f"取值 {value!r} 不正确", "取 line 或 slots"
+                    f"取值 {value!r} 不正确", "取值应为 line 或 slots"
                 )
             extras = cast("Extras", value)
     sources = _sources(data.get("sources", {}), root / "sources")
@@ -610,7 +613,7 @@ def load_config(path: Path) -> Config:
         文件不存在、不是合法的 TOML、有无法识别的键或不合规则的取值。
     """
     if not path.is_file():
-        raise ConfigError(f"找不到配置文件 {path}", "运行 claudex init 写出起步的配置")
+        raise ConfigError(f"配置文件 {path} 不存在", "运行 claudex init 生成初始配置")
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as error:
@@ -674,13 +677,13 @@ def load_gateway_extra() -> dict[str, object]:
     if isinstance(api_keys, list):
         raise (root / "api-keys").fail(
             "值为列表的顶层 api-keys 是旧布局里客户端的 key",
-            "v8 写作 access.api-keys，由 claudex 生成，片段里删去；"
+            "v8 写作 access.api-keys，由 claudex 生成，从片段中删除；"
             "v8 的 api-keys 是上游来源的分组",
         )
     for keys in RESERVED_EXTRA_PATHS:
         found, _value = _dig(document, keys)
         if found:
-            raise _Where(path, keys).fail("这个路径由 claudex 生成，片段里不能写")
+            raise _Where(path, keys).fail("这个路径由 claudex 生成，不能写入片段")
     for keys in EXTRA_LIST_PATHS:
         found, value = _dig(document, keys)
         if found and not isinstance(value, list):

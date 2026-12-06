@@ -78,7 +78,7 @@ LAUNCH_OPTIONS: tuple[str, ...] = (
 )
 HELP_ALIASES = ("--help", "-h")
 VERSION_ALIASES = ("--version", "-V")
-LAUNCH_HINT = "要交给 claude 的参数写在 -- 之后，例如 claudex -- --resume"
+LAUNCH_HINT = "交给 claude 的参数写在 -- 之后，例如 claudex -- --resume"
 
 
 @dataclass(frozen=True)
@@ -101,9 +101,9 @@ def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[
         if arg.startswith("-"):
             if arg not in allowed:
                 accepted = (
-                    f"这个命令接受的选项是 {' '.join(allowed)}"
+                    f"此命令接受的选项：{' '.join(allowed)}"
                     if allowed
-                    else "这个命令不接受任何选项"
+                    else "此命令不接受选项"
                 )
                 raise UsageError(f"无法识别的选项 {arg}", accepted)
             flags.add(arg)
@@ -163,7 +163,7 @@ def _launch(args: list[str]) -> int:
         if arg not in LAUNCH_OPTIONS:
             raise UsageError(f"无法识别的启动选项 {arg}", LAUNCH_HINT)
         if arg in seen:
-            raise UsageError(f"启动选项 {arg} 写了不止一次")
+            raise UsageError(f"启动选项 {arg} 重复出现")
         seen.add(arg)
         if arg == "--fast":
             fast = True
@@ -183,7 +183,7 @@ def _launch(args: list[str]) -> int:
         index += 2
     if all_ref is not None and (model is not None or overrides):
         raise UsageError(
-            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用"
+            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同时使用"
         )
     config = _config()
     # 两份片段在任何网络请求之前读取并校验（设计 §6.1 第 2 步）
@@ -225,7 +225,7 @@ def _init(args: list[str]) -> int:
     for path in created:
         emit(f"已建立 {path}")
     if not created:
-        emit("配置目录、数据目录、本机的两枚 key 与配置文件都已存在，没有改动")
+        emit("配置目录、数据目录、两枚本机 key 与配置文件均已存在，未做改动")
     return 0
 
 
@@ -249,7 +249,7 @@ def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
         raise UsageError(f"选项 {option} 缺少取值")
     rest = args[:index] + args[index + 2 :]
     if option in rest:
-        raise UsageError(f"选项 {option} 写了不止一次")
+        raise UsageError(f"选项 {option} 重复出现")
     return rest, args[index + 1]
 
 
@@ -343,7 +343,7 @@ def _models(args: list[str]) -> int:
         emit(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not status.healthy:
-        note("claudex：网关没有运行，清单只取自缓存，没有与网关核对")
+        note("claudex：网关未运行，清单仅取自缓存，未与网关核对")
     which = "默认的 profile" if profile is None else "--profile 所选"
     emit(f"profile {profile_name}（{which}）：")
     emit(f"  主模型：{chosen.main}")
@@ -378,7 +378,7 @@ def _models(args: list[str]) -> int:
                     emit(f"      换算：{text}")
     if unusable:
         # 这一组的行以“两个空格加短横”起头，补全脚本的抽取规则不会匹配它们
-        emit(f"不可用（输入上限不足 {lineup.MIN_INPUT} 或者取不到）：")
+        emit(f"不可用（输入上限不足 {lineup.MIN_INPUT} 或无法取得）：")
         for item in unusable:
             parts = [f"  - {item.model.ref}", lineup.unusable_text(item)]
             roles = _role_text(
@@ -458,8 +458,8 @@ def _profile(args: list[str]) -> int:
             dropped = pending.model
             pending.drop()
         if dropped is not None:
-            emit(f"已删去会话里还没有读出的已保存主模型 {dropped}")
-        emit("已删去全部 profile 记住的主模型，下一次启动时各 profile 都从 main 开始")
+            emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
+        emit("已删除全部 profile 记住的主模型；下次启动时各 profile 均从 main 开始")
         return 0
     config = _config()
     with view.pending_save() as pending:
@@ -467,7 +467,7 @@ def _profile(args: list[str]) -> int:
         if name not in config.profiles and name not in records:
             known = "、".join(dict.fromkeys([*config.profiles, *records]))
             raise UsageError(
-                f"配置里没有名为 {name!r} 的 profile，也没有它记住的主模型",
+                f"配置里没有名为 {name!r} 的 profile，也没有 {name!r} 记住的主模型",
                 f"已有的 profile 与记录是 {known}",
             )
         dropped = pending.model
@@ -482,11 +482,11 @@ def _profile(args: list[str]) -> int:
         if record is not None:
             profiles.forget(name)
     if dropped is not None:
-        emit(f"已删去会话里还没有读出的已保存主模型 {dropped}")
+        emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
-    emit(f"已删去 profile {name} 记住的主模型 {record.model}，下一次从 main 开始")
+    emit(f"已删除 profile {name} 记住的主模型 {record.model}；下次启动时从 main 开始")
     return 0
 
 
@@ -537,7 +537,7 @@ def _login(args: list[str]) -> int:
     try:
         result = subprocess.run(command, timeout=LOGIN_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
-        raise GatewayError(f"登录在 {LOGIN_TIMEOUT:g} 秒之内没有完成") from None
+        raise GatewayError(f"登录未在 {LOGIN_TIMEOUT:g} 秒内完成") from None
     if result.returncode != 0:
         raise GatewayError(f"网关的登录以退出码 {result.returncode} 结束")
     return 0
@@ -565,17 +565,17 @@ def _gateway(args: list[str]) -> int:
     if action in ("stop", "restart"):
         _positional, flags = _flags(rest, ("--yes",))
         config = _config()
-        if not _confirm("这会切断正在经网关工作的会话，继续吗？", flags):
+        if not _confirm("此操作会中断正在经网关通信的会话。是否继续？", flags):
             note("claudex：已取消")
             return 1
         # stop 报错（例如端口上的网关不是 claudex 启动的）时 restart 随之中止
         stopped = process.stop(config)
-        emit("网关已停止" if stopped else "网关没有在运行")
+        emit("网关已停止" if stopped else "网关未运行")
         if action == "restart":
             running = process.ensure_running(config, lineup.static_metadata(config))
             if not running.started:
                 # 两步之间另一个 claudex 抢先启动了网关，这里沿用了它
-                emit(f"网关已在运行，没有重启，端口 {running.port}")
+                emit(f"网关已在运行，未重启，端口 {running.port}")
                 return 1
             emit(f"网关已启动，端口 {running.port}")
         return 0
@@ -583,7 +583,7 @@ def _gateway(args: list[str]) -> int:
         _flags(rest, ())
         config = _config()
         status = process.status(config)
-        emit(f"二进制：{status.binary or '没有安装'}")
+        emit(f"二进制：{status.binary or '未安装'}")
         emit(f"已安装的版本：{status.installed_version or '未知'}")
         if status.running:
             emit(f"运行中的版本：{status.running_version or '未知'}")
@@ -593,16 +593,16 @@ def _gateway(args: list[str]) -> int:
         ):
             emit(
                 "运行中的网关不是已安装的版本；运行 claudex gateway restart "
-                "换成已安装的版本，这会切断正在经网关工作的会话"
+                "切换到已安装的版本，重启会中断正在经网关通信的会话"
             )
         pid = f"（进程 {status.pid}）" if status.pid is not None else ""
-        emit(f"进程：{'运行中' if status.running else '没有运行'}{pid}")
+        emit(f"进程：{'运行中' if status.running else '未运行'}{pid}")
         emit(f"端口：{status.port}")
-        emit(f"健康检查：{'通过' if status.healthy else '没有通过'}")
+        emit(f"健康检查：{'通过' if status.healthy else '未通过'}")
         try:
             latest = install.latest_release()
         except GatewayError:
-            latest = "没有查到"
+            latest = "未查到"
         emit(f"最新的正式发布：{latest}")
         return 0
     if action == "install":
@@ -610,12 +610,12 @@ def _gateway(args: list[str]) -> int:
         if len(positional) > 1:
             raise UsageError("用法：claudex gateway install [版本]")
         installed = install.install(positional[0] if positional else None)
-        state = "已切换到" if installed.switched else "已经是"
+        state = "已切换到" if installed.switched else "当前已是"
         emit(f"网关{state}版本 {installed.version}：{installed.path}")
         if _gateway_running():
             note(
                 "claudex：网关正在运行，"
-                "新的版本在下一次 claudex gateway restart 之后生效"
+                "新版本在下次运行 claudex gateway restart 之后生效"
             )
         return 0
     raise UsageError(
@@ -687,7 +687,7 @@ def _quota(args: list[str]) -> int:
         if item.failure is not None:
             emit(f"  [!] 最近一次读取失败：{item.failure}")
         if item.read_at is None:
-            emit("  还没有读到过")
+            emit("  尚未读取")
     return 0
 
 
@@ -704,7 +704,7 @@ def _doctor(args: list[str]) -> int:
 
 def _yes_no(value: bool | None) -> str:
     if value is None:
-        return "没有检验"
+        return "未检验"
     return "接受" if value else "不接受"
 
 
@@ -729,7 +729,7 @@ def _probe(args: list[str]) -> int:
             emit(f"  {result.efforts_note}")
         # 只说明上游没有拒绝带图片的请求，不说明上游读到了图片（设计 0.5 1.3）
         if result.image is None:
-            emit("  带图片的请求：没有检验")
+            emit("  带图片的请求：未检验")
         else:
             emit(f"  上游{'' if result.image else '不'}接受带图片的请求")
         if result.suggestion:
@@ -760,13 +760,13 @@ def _help(args: list[str]) -> int:
     emit("  claudex <命令> [参数]")
     emit("")
     emit("启动选项：")
-    emit("  --profile <名>   这一次使用这个 profile；不写时使用默认的 profile")
+    emit("  --profile <名>   本次启动使用指定的 profile；省略时使用默认的 profile")
     emit(
-        "  --model <级别名或模型引用>   主模型采用这一次这个级别上的模型，"
-        "或者采用这个模型"
+        "  --model <级别名或模型引用>   主模型采用本次该级别上的模型，"
+        "或者采用所给的模型"
     )
-    emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这个级别换成所给的模型")
-    emit("  --all <模型引用>   四个级别与主模型都采用这个模型")
+    emit("  --fable|--opus|--sonnet|--haiku <模型引用>   将该级别替换为所给的模型")
+    emit("  --all <模型引用>   四个级别与主模型均采用所给的模型")
     emit("  --fast   对 Codex 来源的请求使用 Fast")
     emit("")
     emit("命令：")
@@ -776,14 +776,14 @@ def _help(args: list[str]) -> int:
 
 
 COMMANDS: dict[str, Command] = {
-    "init": Command(_init, "建立配置与数据目录，生成两枚 key，写出起步的配置"),
+    "init": Command(_init, "建立配置与数据目录，生成两枚 key 与初始配置"),
     "models": Command(
         _models,
         "models [来源名] [--profile <名>] [--upstream] [--refresh] [--json]："
         "列出各来源的模型、profile 的位置与 menu、记住的主模型、推理档位的换算"
         "与智能指数",
     ),
-    "profile": Command(_profile, "profile reset <名>|--all：删去 profile 记住的主模型"),
+    "profile": Command(_profile, "profile reset <名>|--all：删除 profile 记住的主模型"),
     "doctor": Command(_doctor, "doctor [--fix] [--json]：分节的诊断与修复"),
     "quota": Command(_quota, "quota [--refresh] [--json]：订阅额度与余额"),
     "probe": Command(_probe, "probe <模型引用>…：探测模型的能力"),

@@ -111,14 +111,14 @@ def mark(level: Level, text: str, fix: str | None = None) -> None:
         tag = f"{_COLORS[level]}{tag}{_RESET}"
     sys.stdout.write(f"{tag} {text}\n")
     if fix is not None:
-        sys.stdout.write(f"    解决的办法：{fix}\n")
+        sys.stdout.write(f"    解决办法：{fix}\n")
 
 
 def error_text(error: ClaudexError) -> str:
     """把异常写成给使用者看的一段文本：一行错误，有解决的办法时另起一行。"""
     text = f"claudex：{error.message}"
     if error.fix is not None:
-        text += f"\n    解决的办法：{error.fix}"
+        text += f"\n    解决办法：{error.fix}"
     return text
 
 

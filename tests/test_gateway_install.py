@@ -216,7 +216,7 @@ def test_cli_status_when_latest_unknown(
     write_config(_CONFIG)
     monkeypatch.setattr(install, "LATEST_RELEASE_URL", "http://127.0.0.1:9/none")
     assert cli.main(["gateway", "status"]) == 0
-    assert "最新的正式发布：没有查到" in capsys.readouterr().out
+    assert "最新的正式发布：未查到" in capsys.readouterr().out
 
 
 _CONFIG = """

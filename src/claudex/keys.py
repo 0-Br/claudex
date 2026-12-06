@@ -45,7 +45,7 @@ def _read(
             return None
         raise KeyFileError(f"key 文件 {path} 不存在", missing_fix) from None
     if not stat.S_ISREG(info.st_mode):
-        raise KeyFileError(f"{path} 不是普通文件", f"删去它，然后{rewrite_fix}")
+        raise KeyFileError(f"{path} 不是普通文件", f"删除这个文件，然后{rewrite_fix}")
     mode = stat.S_IMODE(info.st_mode)
     if mode != KEY_FILE_MODE:
         raise KeyFileError(
@@ -69,14 +69,16 @@ def read_client_key() -> str:
     KeyFileError
         文件不存在、不是普通文件、权限不是 0600，或者不是一行 64 位小写十六进制。
     """
-    key = _read(paths.client_key_file(), _LOCAL_KEY, "运行 claudex init 生成它")
+    key = _read(paths.client_key_file(), _LOCAL_KEY, "运行 claudex init 生成这个 key")
     assert key is not None
     return key
 
 
 def read_management_key() -> str:
     """读取网关的管理密钥；失败的情形同 `read_client_key`。"""
-    key = _read(paths.management_key_file(), _LOCAL_KEY, "运行 claudex init 生成它")
+    key = _read(
+        paths.management_key_file(), _LOCAL_KEY, "运行 claudex init 生成这个 key"
+    )
     assert key is not None
     return key
 
@@ -106,7 +108,7 @@ def read_source_key(name: str) -> str | None:
         paths.source_key_file(name),
         _SOURCE_KEY,
         None,
-        f"运行 claudex key set {name}，从标准输入重新给出它的 key",
+        f"运行 claudex key set {name}，从标准输入重新提供这个来源的 key",
     )
 
 
@@ -197,7 +199,7 @@ def main() -> int:
         原因写在标准错误。
     """
     if sys.argv[1:]:
-        note("claudex-client-key：不接受参数，用法是不带参数运行")
+        note("claudex-client-key：不接受参数，请不带参数运行")
         return 2
     try:
         key = read_client_key()

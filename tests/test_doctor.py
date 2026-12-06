@@ -338,7 +338,7 @@ def test_credential_error_is_warn_not_usable(
         ),
     )
     findings = _sub_findings(ready)
-    errored = [f for f in findings if "凭据处于错误状态" in f.message]
+    errored = [f for f in findings if "的凭据 1 处于错误状态" in f.message]
     assert [f.level for f in errored] == ["warn"]
     assert "token expired" in errored[0].message
     # 这一份只记提醒；来源因此没有可用的凭据，由汇总的一行记问题
@@ -356,7 +356,7 @@ def test_credential_error_beside_usable_is_warn(
         credential("codex", "2", "v@example.invalid"),
     )
     findings = _sub_findings(ready)
-    assert any(f.level == "warn" and "凭据处于错误状态" in f.message for f in findings)
+    assert any(f.level == "warn" and "处于错误状态" in f.message for f in findings)
     assert any(f.level == "ok" for f in findings)
     assert "fail" not in {f.level for f in findings}
 
@@ -460,7 +460,9 @@ def test_subscription_without_models_unused_is_warn(
         credential("antigravity", "2", "v@example.invalid"),
     )
     findings = [f for f in _of(_run(ready), "key 与登录") if "来源 ag" in f.message]
-    assert any(f.level == "warn" and "没有任何模型" in f.message for f in findings)
+    assert any(
+        f.level == "warn" and "没有属于这个来源的模型" in f.message for f in findings
+    )
     assert "fail" not in {f.level for f in findings}
 
 
@@ -504,7 +506,9 @@ def test_subscription_without_models_is_fail(
     """凭据可用而这个订阅来源在网关的清单里没有模型：被五个位置用到记问题。"""
     fake_gateway.set_data({**_defs(), "hidden": ["model-a"]})
     findings = _sub_findings(ready)
-    assert any(f.level == "fail" and "没有任何模型" in f.message for f in findings)
+    assert any(
+        f.level == "fail" and "没有属于这个来源的模型" in f.message for f in findings
+    )
 
 
 def test_stray_key_file_reported_not_removed(ready: Path, roots: Roots) -> None:
@@ -565,7 +569,7 @@ def test_unowned_credentials_not_checked_without_gateway(ready: Path) -> None:
     process.stop(load_config(ready))
     findings = _of(_run(ready), "key 与登录")
     assert any(
-        f.level == "info" and "无主的凭据" in f.message and "没有核对" in f.message
+        f.level == "info" and "无主的凭据" in f.message and "未核对" in f.message
         for f in findings
     )
 
@@ -713,7 +717,7 @@ def test_models_unusable_levels(ready: Path) -> None:
     joined = _text(findings)
     # [models] 里的条目指向不可用的模型：不报“不在清单里”，不建议删去这一节
     assert "不在清单里" not in joined
-    assert "删去这一节" not in joined
+    assert "删除这一节" not in joined
     assert "上下文长度" not in joined
 
 
@@ -732,7 +736,7 @@ def test_openrouter_without_catalog_cache_is_info(ready: Path) -> None:
     ]
     assert about
     assert {f.level for f in about} <= {"info", "ok"}
-    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+    assert any("未取得数据，未核对输入上限" in f.message for f in about)
     assert not any("context" in (f.fix or "") for f in about)
 
 
@@ -757,7 +761,7 @@ def test_listed_subscription_model_without_cache_is_info(
     ]
     assert about
     assert {f.level for f in about} == {"info"}
-    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+    assert any("未取得数据，未核对输入上限" in f.message for f in about)
 
 
 def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> None:
@@ -780,7 +784,7 @@ def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> No
     ]
     assert about
     assert {f.level for f in about} == {"info"}
-    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+    assert any("未取得数据，未核对输入上限" in f.message for f in about)
 
 
 def test_profile_section_unusable(ready: Path) -> None:
@@ -864,7 +868,7 @@ def test_profile_section_menu_and_remembered(ready: Path) -> None:
     profiles.remember("main", "oa/model-h", "sub/model-old")
     stale = [f for f in _of(_run(ready), "profile") if "记住的主模型" in f.message]
     assert any(
-        "下一次以这个 profile 启动、不带 --model 与 --all 时删去" in f.message
+        "下次以这个 profile 启动且不带 --model 与 --all 时将删除" in f.message
         for f in stale
     )
 
@@ -985,7 +989,7 @@ def test_stranded_directory_mentions_partial_merge(
     (target / "sample.md").write_text("view copy\n", encoding="utf-8")
     findings = _of(_run(ready), "视图")
     (stranded,) = [f for f in findings if f.message.startswith("rules ")]
-    assert "可能已有一部分并入了您的 Claude 配置" in stranded.message
+    assert "其中一部分可能已经并入" in stranded.message
     del main_claude
 
 
@@ -1039,7 +1043,7 @@ def test_main_settings_model_of_unusable_model(
         for f in _of(findings, "模型")
     )
     assert any(
-        f.level == "warn" and "用户设置里的 model 是网关里的模型 id" in f.message
+        f.level == "warn" and "用户设置里的 model 是网关的模型 id" in f.message
         for f in _of(findings, "视图")
     )
 
@@ -1060,7 +1064,7 @@ def test_main_settings_model_and_project_keys(
     text = _text(findings)
     # 落在这条提醒固定的消息上；输出里的路径含用例名，检索单词 model 总会命中
     assert any(
-        f.level == "warn" and "用户设置里的 model 是网关里的模型 id" in f.message
+        f.level == "warn" and "用户设置里的 model 是网关的模型 id" in f.message
         for f in findings
     )
     assert "availableModels" in text
