@@ -2,7 +2,7 @@
 
 `install` 从网关的发布页下载 Linux x86_64 的归档，按同一发布的 `checksums.txt` 核对
 SHA-256；核对之后先检查归档里每一个成员的路径与类型（不允许越界的路径、链接与特殊
-文件），再只取出网关的二进制，放进“网关的各个版本”目录下以版本命名的子目录，最后把
+文件），再只取出网关的二进制，放入“网关的各个版本”目录下以版本命名的子目录，最后把
 “网关的链接”改指向它。已经装过的版本不再下载，只切换链接。不启动也不停止网关。
 """
 
@@ -103,7 +103,7 @@ def _expected_digest(manifest: str, asset: str) -> str:
         if len(parts) == 2 and parts[1].lstrip("*") == asset:  # noqa: PLR2004  每行是摘要与文件名两个字段
             found.append(parts[0].lower())
     if len(found) != 1 or not re.fullmatch(r"[0-9a-f]{64}", found[0]):
-        raise GatewayError(f"{CHECKSUMS_NAME} 里没有 {asset} 的唯一一条 SHA-256")
+        raise GatewayError(f"{CHECKSUMS_NAME} 里没有恰好一条 {asset} 的 SHA-256")
     return found[0]
 
 
@@ -117,12 +117,13 @@ def _binary_member(data: bytes, version: str) -> bytes:
                 name = PurePosixPath(member.name)
                 if name.is_absolute() or ".." in name.parts:
                     raise GatewayError(
-                        f"版本 {version} 的归档里有越界的路径 {member.name!r}，拒绝安装"
+                        f"版本 {version} 的归档里有越界的路径 {member.name!r}，"
+                        "因此拒绝安装"
                     )
                 if not (member.isfile() or member.isdir()):
                     raise GatewayError(
                         f"版本 {version} 的归档里有链接或特殊文件 {member.name!r}，"
-                        "拒绝安装"
+                        "因此拒绝安装"
                     )
                 if (
                     member.isfile()
@@ -141,7 +142,7 @@ def _binary_member(data: bytes, version: str) -> bytes:
 
 
 def _place_binary(version: str, content: bytes) -> Path:
-    """把二进制写进版本目录：先写同目录的临时文件，再改名。"""
+    """把二进制写入版本目录：先写同目录的临时文件，再改名。"""
     directory = paths.gateway_versions_dir() / version
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / BINARY_NAME
@@ -185,7 +186,7 @@ def install(version: str | None) -> Installed:
     异常
     ----------
     GatewayError
-        版本号不对、下载失败、校验和不符、归档里有越界的路径、链接或特殊文件、
+        版本号不正确、下载失败、校验和不符、归档里有越界的路径、链接或特殊文件、
         归档里没有网关的二进制。
     """
     chosen = latest_release() if version is None else _version(version)
@@ -200,7 +201,7 @@ def install(version: str | None) -> Installed:
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise GatewayError(
-            f"版本 {chosen} 的归档 SHA-256 与 {CHECKSUMS_NAME} 不符，没有解包",
+            f"版本 {chosen} 的归档 SHA-256 与 {CHECKSUMS_NAME} 不符，因此没有解包",
             "稍后重试；一直不符时不要安装这个版本",
         )
     binary = _place_binary(chosen, _binary_member(data, chosen))

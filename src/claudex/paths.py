@@ -134,12 +134,12 @@ def gateway_pid_file() -> Path:
 
 
 def gateway_lock_file() -> Path:
-    """拉起网关时持有的锁 `gateway.lock`。"""
+    """启动网关时持有的锁 `gateway.lock`。"""
     return state_dir() / "gateway.lock"
 
 
 def gateway_boot_log() -> Path:
-    """拉起网关时网关进程的输出 `gateway-boot.log`。"""
+    """启动网关时网关进程的输出 `gateway-boot.log`。"""
     return state_dir() / "gateway-boot.log"
 
 

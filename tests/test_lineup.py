@@ -35,10 +35,10 @@ CODEX_DEFINITIONS = [
     definition(
         "model-a",
         display_name="Model A",
-        context_length=400000,
+        context_length=1000000,
         levels=["none", "low", "medium", "high", "xhigh"],
     ),
-    definition("model-b", context_length=None, thinking=None),
+    definition("model-b", thinking=None),
     definition("model-x-1", thinking={"levels": []}),
     definition("model-x-2"),
     image_definition("model-image"),
@@ -130,7 +130,7 @@ def test_subscription_metadata_from_definitions(write_config: WriteConfig) -> No
     model = result.get("sub/model-a")
     assert model is not None
     assert model.name == "Model A"
-    assert model.context == 400000
+    assert model.context == 1000000 - lineup.RESERVE_DEFAULT
     assert model.efforts == ("low", "medium", "high", "xhigh")
     assert model.gateway_id == "model-a"
     assert model.upstream_id == "model-a"
@@ -161,7 +161,7 @@ def test_subscription_missing_metadata(write_config: WriteConfig) -> None:
     result = lineup.build_lineup(cfg, client)
     plain = result.get("sub/model-b")
     assert plain is not None
-    assert (plain.context, plain.efforts) == (None, None)
+    assert plain.efforts is None
     empty_levels = result.get("sub/model-x-1")
     assert empty_levels is not None
     assert empty_levels.efforts is None
@@ -202,7 +202,7 @@ def test_definitions_fall_back_to_cache(write_config: WriteConfig) -> None:
     assert result.origins["sub"] == "cache"
     model = result.get("sub/model-a")
     assert model is not None
-    assert model.context == 400000
+    assert model.context == 1000000 - lineup.RESERVE_DEFAULT
 
 
 def test_definitions_old_cache_still_used(write_config: WriteConfig) -> None:
@@ -247,7 +247,9 @@ def test_definitions_stale_cache_refetched(write_config: WriteConfig) -> None:
 
 def test_without_client_uses_cache_only(write_config: WriteConfig) -> None:
     cfg = _config(
-        write_config, '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n'
+        write_config,
+        '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n',
+        '[models."sub/model-q"]\ncontext = 1000000\n',
     )
     lineup.build_lineup(cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS}))
     result = lineup.build_lineup(cfg, None)
@@ -300,8 +302,8 @@ def test_openrouter_metadata(write_config: WriteConfig, catalog: FakeServices) -
     model = result.get("or/vendor/model-c")
     assert model is not None
     assert model.gateway_id == "or/vendor-model-c"
-    assert model.name == "Vendor: Model C"
-    assert model.context == 200000
+    assert model.name == "Model C"
+    assert model.context == 1050000 - lineup.RESERVE_DEFAULT
     assert model.efforts == ("low", "medium", "high")
     assert model.price == Price(0.000001, 0.000004, 0.0000001, 0.00000125)
     assert model.intelligence == 61
@@ -336,8 +338,12 @@ def test_openrouter_unknown_efforts(
 def test_openrouter_entry_not_in_catalog(
     write_config: WriteConfig, catalog: FakeServices
 ) -> None:
-    model = _or_lineup(write_config).get("or/vendor/model-unknown")
-    assert model is not None
+    """目录里没有条目：上下文取不到，模型不可用，元数据留在不可用的记录里。"""
+    result = _or_lineup(write_config)
+    assert result.get("or/vendor/model-unknown") is None
+    item = result.unusable["or/vendor/model-unknown"]
+    assert (item.reason, item.input_limit, item.origin) == ("unknown", None, "none")
+    model = item.model
     assert model.name == "vendor/model-unknown"
     assert (model.context, model.efforts, model.price) == (None, None, None)
     del catalog
@@ -397,7 +403,7 @@ def test_catalog_failure_uses_cache(
     assert result.origins["or"] == "cache"
     model = result.get("or/vendor/model-c")
     assert model is not None
-    assert model.context == 200000
+    assert model.context == 1050000 - lineup.RESERVE_DEFAULT
 
 
 def test_catalog_failure_without_cache(
@@ -406,8 +412,10 @@ def test_catalog_failure_without_cache(
     catalog.openrouter.reply("GET", "/api/v1/models", {"error": "down"}, status=500)
     result = _or_lineup(write_config)
     assert result.origins["or"] == "none"
-    model = result.get("or/vendor/model-c")
-    assert model is not None
+    assert result.models == ()
+    # 目录一份也没有取到：这一次的数据源缺席
+    assert result.unusable["or/vendor/model-c"].source_absent is True
+    model = result.unusable["or/vendor/model-c"].model
     assert (model.name, model.context, model.efforts, model.price) == (
         "vendor/model-c",
         None,
@@ -505,7 +513,7 @@ def test_cached_definition_ids(write_config: WriteConfig) -> None:
     before = paths.definitions_cache_file().read_bytes()
     ids = lineup.cached_definition_ids()
     assert set(ids) == {"codex"}
-    # C4R-4：与清单同一口径，只收文本模型（不收 model-image 与 model-mixed）
+    # 与清单同一口径，只收文本模型（不收 model-image 与 model-mixed）
     assert ids["codex"] == frozenset({"model-a", "model-b", "model-x-1", "model-x-2"})
     assert paths.definitions_cache_file().read_bytes() == before
 
@@ -533,9 +541,21 @@ base_url = "https://example.invalid/anthropic"
 models = ["model-e"]
 """
 
+# 直连来源没有外部数据，上下文只能写在配置里
+GENERIC_CONTEXTS = """
+[models."oa/model-h"]
+context = 1000000
+
+[models."oa/team/model-i"]
+context = 990000
+
+[models."plan/model-e"]
+context = 1000000
+"""
+
 
 def test_generic_without_external_data(write_config: WriteConfig) -> None:
-    cfg = _config(write_config, GENERIC)
+    cfg = _config(write_config, GENERIC, GENERIC_CONTEXTS)
     client = StubClient(["oa/model-h", "oa/team-model-i", "plan/model-e"], {})
     result = lineup.build_lineup(cfg, client)
     assert _refs(result) == ["oa/model-h", "oa/team/model-i", "plan/model-e"]
@@ -544,7 +564,7 @@ def test_generic_without_external_data(write_config: WriteConfig) -> None:
     assert model.gateway_id == "oa/team-model-i"
     assert (model.name, model.context, model.efforts, model.price) == (
         "team/model-i",
-        None,
+        990000,
         None,
         None,
     )
@@ -563,17 +583,18 @@ def test_generic_without_external_data(write_config: WriteConfig) -> None:
 OVERRIDES = """
 [models."or/vendor/model-c"]
 name = "Custom C"
-context = 32000
+context = 960000
 efforts = []
 
 [models."oa/model-h"]
+context = 970000
 efforts = ["high", "low"]
 catalog = "vendor/model-f"
 input = ["text", "image"]
 behaves_as = "claude-model-alpha"
 
 [models."sub/model-a"]
-context = 100000
+context = 990000
 efforts = ["medium"]
 name = "Sub A"
 """
@@ -591,7 +612,7 @@ def test_overrides_take_precedence(
     result = lineup.build_lineup(cfg, client)
     model_c = result.get("or/vendor/model-c")
     assert model_c is not None
-    assert (model_c.name, model_c.context, model_c.efforts) == ("Custom C", 32000, ())
+    assert (model_c.name, model_c.context, model_c.efforts) == ("Custom C", 960000, ())
     model_h = result.get("oa/model-h")
     assert model_h is not None
     assert model_h.efforts == ("low", "high")
@@ -602,7 +623,7 @@ def test_overrides_take_precedence(
     assert model_a is not None
     assert (model_a.name, model_a.context, model_a.efforts) == (
         "Sub A",
-        100000,
+        990000,
         ("medium",),
     )
     del catalog
@@ -623,7 +644,7 @@ def test_static_metadata(write_config: WriteConfig, catalog: FakeServices) -> No
         "oa/team/model-i",
         "plan/model-e",
     }
-    assert meta["or/vendor/model-c"] == lineup.StaticMeta("Custom C", 32000, (), None)
+    assert meta["or/vendor/model-c"] == lineup.StaticMeta("Custom C", 960000, (), None)
     assert meta["or/vendor/model-d:floor"].efforts == (
         "low",
         "medium",
@@ -633,7 +654,7 @@ def test_static_metadata(write_config: WriteConfig, catalog: FakeServices) -> No
     )
     assert meta["or/vendor/model-d:floor"].context == 1000000
     assert meta["oa/model-h"] == lineup.StaticMeta(
-        None, None, ("low", "high"), ("text", "image")
+        None, 970000, ("low", "high"), ("text", "image")
     )
     assert meta["plan/model-e"] == lineup.StaticMeta(None, None, None, None)
     del catalog
@@ -643,6 +664,262 @@ def test_gateway_id_for(write_config: WriteConfig) -> None:
     cfg = _config(write_config, GENERIC)
     assert lineup.gateway_id_for(cfg.sources["oa"], "team/model-i") == "oa/team-model-i"
     assert lineup.gateway_id_for(cfg.sources["sub"], "model-a") == "model-a"
+
+
+# --------------------------------------------------------------------------
+# 输入上限与可用性（设计 1.1）
+
+
+def test_input_limit_constants() -> None:
+    assert lineup.MIN_INPUT == 900_000
+    assert (lineup.RESERVE_DEFAULT, lineup.RESERVE_BEHAVES) == (32_000, 128_000)
+
+
+def test_input_limit_config_taken_as_is(write_config: WriteConfig) -> None:
+    """配置的 context 就是输入上限，照用，不减预留；写了 behaves_as 也一样。"""
+    extra = (
+        '[models."sub/model-a"]\ncontext = 900000\nbehaves_as = "claude-model-alpha"\n'
+    )
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    result = lineup.build_lineup(
+        cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    )
+    model = result.get("sub/model-a")
+    assert model is not None
+    assert model.context == 900000
+    assert result.unusable == {}
+
+
+def test_input_limit_definition_minus_default_reserve(
+    write_config: WriteConfig,
+) -> None:
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    result = lineup.build_lineup(
+        cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    )
+    model = result.get("sub/model-a")
+    assert model is not None
+    assert model.context == 1000000 - 32000
+
+
+def test_input_limit_behaves_as_reserve(write_config: WriteConfig) -> None:
+    extra = '[models."sub/model-a"]\nbehaves_as = "claude-model-alpha"\n'
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    defs = [definition("model-a", context_length=1100000)]
+    result = lineup.build_lineup(cfg, StubClient(["model-a"], {"codex": defs}))
+    model = result.get("sub/model-a")
+    assert model is not None
+    assert model.context == 1100000 - 128000
+
+
+def test_input_limit_catalog_minus_reserve_ignores_completion_limit(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """目录的 context_length 减去预留；回答上限（max_completion_tokens）不参与。"""
+    payload = copy.deepcopy(OPENROUTER_CATALOG)
+    entry = next(
+        cast("dict[str, object]", e)
+        for e in cast("list[object]", payload["data"])
+        if cast("dict[str, object]", e)["id"] == "vendor/model-c"
+    )
+    entry["top_provider"] = {"context_length": 1050000, "max_completion_tokens": 400000}
+    catalog.openrouter.reply("GET", "/api/v1/models", payload)
+    model = _or_lineup(write_config).get("or/vendor/model-c")
+    assert model is not None
+    assert model.context == 1050000 - 32000
+
+
+@pytest.mark.parametrize(
+    ("context_length", "usable"), [(932000, True), (931999, False)]
+)
+def test_input_limit_threshold(
+    write_config: WriteConfig, context_length: int, usable: bool
+) -> None:
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    defs = [definition("model-a", context_length=context_length)]
+    result = lineup.build_lineup(cfg, StubClient(["model-a"], {"codex": defs}))
+    assert (result.get("sub/model-a") is not None) is usable
+    if usable:
+        assert result.unusable == {}
+        return
+    item = result.unusable["sub/model-a"]
+    assert (item.reason, item.input_limit, item.origin) == (
+        "insufficient",
+        931999 - 32000,
+        "gateway",
+    )
+    assert item.model.ref == "sub/model-a"
+    assert _refs(result) == []
+
+
+def test_input_limit_unknown_is_unusable(write_config: WriteConfig) -> None:
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    defs = [definition("model-a"), definition("model-b", context_length=None)]
+    result = lineup.build_lineup(
+        cfg, StubClient(["model-a", "model-b"], {"codex": defs})
+    )
+    assert _refs(result) == ["sub/model-a"]
+    assert result.get("sub/model-b") is None
+    item = result.unusable["sub/model-b"]
+    assert (item.reason, item.input_limit, item.origin) == ("unknown", None, "none")
+    assert item.model.gateway_id == "model-b"
+
+
+def test_input_limit_config_below_threshold(write_config: WriteConfig) -> None:
+    extra = '[models."sub/model-a"]\ncontext = 200000\n'
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    result = lineup.build_lineup(
+        cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    )
+    item = result.unusable["sub/model-a"]
+    assert (item.reason, item.input_limit, item.origin) == (
+        "insufficient",
+        200000,
+        "config",
+    )
+
+
+def test_unusable_listed_generic_not_counted_missing(write_config: WriteConfig) -> None:
+    """配置列出、网关里还没有的直连模型：上下文取不到就记为不可用，不记为缺失。"""
+    cfg = _config(write_config, GENERIC)
+    result = lineup.build_lineup(cfg, StubClient([], {}))
+    assert set(result.unusable) == {"oa/model-h", "oa/team/model-i", "plan/model-e"}
+    assert result.missing == ()
+    # 直连来源没有外部数据，取不到就是配置里没写，不算数据源缺席
+    assert not any(item.source_absent for item in result.unusable.values())
+
+
+def test_source_absent_cache_has_id_without_context(write_config: WriteConfig) -> None:
+    """网关没有运行、缓存里有这个 id 而没有上下文：数据源在场，不算缺席。"""
+    defs = [definition("model-a"), definition("model-b", context_length=None)]
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    lineup.build_lineup(cfg, StubClient(["model-a", "model-b"], {"codex": defs}))
+    item = lineup.build_lineup(cfg, None).unusable["sub/model-b"]
+    assert (item.reason, item.source_absent) == ("unknown", False)
+
+
+def test_source_absent_cache_lacks_id(write_config: WriteConfig) -> None:
+    """网关没有运行、缓存在而其中没有这个 id：这一次的数据源缺席。"""
+    cfg = _config(
+        write_config,
+        '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n',
+    )
+    defs = [definition("model-a")]
+    lineup.build_lineup(cfg, StubClient(["model-a"], {"codex": defs}))
+    assert paths.definitions_cache_file().exists()
+    item = lineup.build_lineup(cfg, None).unusable["sub/model-q"]
+    assert (item.reason, item.source_absent) == ("unknown", True)
+
+
+def test_source_absent_live_definitions_lack_id(write_config: WriteConfig) -> None:
+    """网关在运行、定义在线取得而缺这个 id、模型在 /v1/models 里：不算缺席。"""
+    cfg = _config(
+        write_config,
+        '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n',
+    )
+    client = StubClient(["model-a", "model-q"], {"codex": [definition("model-a")]})
+    item = lineup.build_lineup(cfg, client).unusable["sub/model-q"]
+    assert (item.reason, item.source_absent) == ("unknown", False)
+
+
+def test_catalog_key_gives_no_context(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """写了 catalog 的直连模型从目录取名字与单价，不取上下文。"""
+    extra = '[models."oa/model-h"]\ncatalog = "vendor/model-c"\n'
+    cfg = _config(write_config, GENERIC, extra)
+    client = StubClient(["oa/model-h", "oa/team-model-i", "plan/model-e"], {})
+    item = lineup.build_lineup(cfg, client).unusable["oa/model-h"]
+    assert (item.reason, item.origin) == ("unknown", "none")
+    assert item.model.price is not None
+    del catalog
+
+
+def test_catalog_origin_for_openrouter(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    payload = copy.deepcopy(OPENROUTER_CATALOG)
+    for e in cast("list[object]", payload["data"]):
+        cast("dict[str, object]", e)["context_length"] = 400000
+    catalog.openrouter.reply("GET", "/api/v1/models", payload)
+    item = _or_lineup(write_config).unusable["or/vendor/model-c"]
+    assert (item.reason, item.input_limit, item.origin) == (
+        "insufficient",
+        400000 - 32000,
+        "catalog",
+    )
+
+
+# --------------------------------------------------------------------------
+# 显示名（设计 1.5）
+
+
+def test_display_name_catalog_before_definition(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """写了 catalog 的订阅模型：目录条目的名字去掉厂商前缀，先于网关定义的名字。"""
+    extra = '[models."sub/model-a"]\ncatalog = "vendor/model-c"\n'
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    result = lineup.build_lineup(cfg, client)
+    model_a = result.get("sub/model-a")
+    assert model_a is not None
+    assert model_a.name == "Model C"
+    # 没有目录条目时取网关定义的名字，再退到上游 id
+    model_b = result.get("sub/model-b")
+    assert model_b is not None
+    assert model_b.name == "model-b"
+    del catalog
+
+
+def test_display_name_config_first(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    extra = '[models."sub/model-a"]\ncatalog = "vendor/model-c"\nname = "Mine"\n'
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n', extra)
+    client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
+    model = lineup.build_lineup(cfg, client).get("sub/model-a")
+    assert model is not None
+    assert model.name == "Mine"
+    del catalog
+
+
+def test_display_name_openrouter_and_direct(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    """openrouter 类来源自身的条目与直连来源写的 catalog 都去掉“<厂商>: ”。"""
+    extra = GENERIC_CONTEXTS.replace(
+        '[models."oa/model-h"]\n', '[models."oa/model-h"]\ncatalog = "vendor/model-f"\n'
+    )
+    sources = OR_SOURCE + GENERIC.replace('[sources.sub]\ntype = "codex"\n', "")
+    cfg = _config(write_config, sources, extra)
+    client = StubClient([*OR_IDS, "oa/model-h", "oa/team-model-i", "plan/model-e"], {})
+    result = lineup.build_lineup(cfg, client)
+    names = {
+        ref: model.name
+        for ref in ("or/vendor/model-c", "or/vendor/model-d:floor", "oa/model-h")
+        if (model := result.get(ref)) is not None
+    }
+    assert names == {
+        "or/vendor/model-c": "Model C",
+        "or/vendor/model-d:floor": "Model D",
+        "oa/model-h": "Model F",
+    }
+    del catalog
+
+
+def test_display_name_without_vendor_prefix(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    payload = copy.deepcopy(OPENROUTER_CATALOG)
+    for e in cast("list[object]", payload["data"]):
+        entry = cast("dict[str, object]", e)
+        if entry["id"] == "vendor/model-c":
+            entry["name"] = "Plain Name"
+    catalog.openrouter.reply("GET", "/api/v1/models", payload)
+    model = _or_lineup(write_config).get("or/vendor/model-c")
+    assert model is not None
+    assert model.name == "Plain Name"
 
 
 # --------------------------------------------------------------------------

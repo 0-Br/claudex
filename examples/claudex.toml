@@ -1,18 +1,17 @@
 # claudex 的配置。下面的来源名、模型 id 与地址都是示例，按您实际接入的来源改写。
-# 配置只写选择：模型的显示名、上下文长度与推理档位由 claudex 在运行时取得。
+# 配置只写选择：模型的显示名、上下文长度与推理档位由 claudex 在运行时取得；
+# openai 与 anthropic 类来源没有这些数据，它们的模型要在 [models] 里写 context。
+# claudex 只使用一次请求最多能送入不少于 900000 token 输入的模型。
 
-# 自动压缩的窗口取模型上下文长度的多少，取值在 0 到 1 之间（不含 0）。可选，缺省 0.95。
-compact_factor = 0.95
-
-# 不写 --profile 启动时用哪个 profile。有两个以上 profile 时必填，只有一个时可以省略。
+# 不写 --profile 启动时使用哪个 profile。有两个以上 profile 时必填，只有一个时可以省略。
 default_profile = "daily"
 
-# 本机网关监听的端口。可选，缺省 8317。
+# 本机网关监听的端口。可选，缺省值是 8317。
 [gateway]
 port = 8317
 
-# 订阅来源：type 取 codex 或 antigravity，每种至多一个，登录用 claudex login <来源名>。
-# 不写 models 时取网关给出的全部文本模型；写 models 时只取所列的；
+# 订阅来源：type 取 codex 或 antigravity，每种至多一个，登录使用 claudex login <来源名>。
+# 不写 models 时选取网关给出的全部文本模型；写 models 时只选取所列的；
 # 写 exclude 时从全部里去掉匹配的（支持 * 通配）。models 与 exclude 二选一。
 [sources.sub]
 type = "codex"
@@ -23,7 +22,7 @@ type = "antigravity"
 models = ["model-g"]
 
 # 通用来源：type 取 openrouter、openai 或 anthropic，必须列出 models；
-# openai 与 anthropic 类还要写 base_url。key 用 claudex key set <来源名> 从标准输入写入。
+# openai 与 anthropic 类还要写 base_url。key 使用 claudex key set <来源名> 从标准输入写入。
 [sources.or]
 type = "openrouter"
 models = ["vendor/model-c", "vendor/model-d:floor"]
@@ -39,19 +38,28 @@ base_url = "https://example.invalid/anthropic"
 models = ["model-e", "model-f"]
 
 # 逐模型的例外，键是模型引用 "<来源名>/<上游的模型 id>"，各项都可选，
-# 只在自动取到的值不对或者取不到时写。
+# 只在自动取到的值不正确或者取不到时写出。
 [models."or/vendor/model-c"]
-context = 256000                # 上下文长度
+context = 1000000               # 输入上限：一次请求最多能送入的输入
 efforts = ["low", "high"]       # 受支持的推理档位；空列表表示不支持推理档位
 name = "Model C"                # 显示名
 catalog = "vendor/model-c"      # 对应的 OpenRouter 目录条目：参考单价与分数取自它
 input = ["text", "image"]       # 接受的输入类型，只用于 openrouter 与 openai 类来源
 behaves_as = "claude-model-id"  # 让 Claude Code 按这个 Claude 型号的规格对待它
 
-# profile 写明主模型与 fable、opus、sonnet、haiku 四个级别各用哪个模型，五个键都必填，
+[models."mine/model-h"]
+context = 1000000
+
+[models."plan/model-e"]
+context = 1000000
+
+[models."plan/model-f"]
+context = 1000000
+
+# profile 写明主模型与 fable、opus、sonnet、haiku 四个级别各使用哪个模型，五个键都必填，
 # 各是一个模型引用；同一个模型可以占几个位置。main 是主会话的起点。
 # menu 可选，列出 /model 里另外可见的来源名或模型引用；来源名表示它的全部模型。
-# 启动时用 --profile <名> 选 profile；临时换模型用启动选项：
+# 启动时使用 --profile <名> 选 profile；临时换模型使用启动选项：
 # --model、--fable、--opus、--sonnet、--haiku、--all。
 [profiles.daily]
 main = "or/vendor/model-d:floor"
@@ -68,7 +76,7 @@ opus = "sub/model-b"
 sonnet = "plan/model-e"
 haiku = "or/vendor/model-c"
 
-# 状态栏。renderer 是您自己的状态栏命令，不写时取您的用户设置里 statusLine 的命令；
+# 状态栏。renderer 是您自己的状态栏命令，不写时采用您的用户设置里 statusLine 的命令；
 # extras 取 line（claudex 在渲染器的输出之后另画一行）或 slots（经显示槽位交给渲染器）。
 [statusline]
 renderer = "my-statusline"

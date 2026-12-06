@@ -71,7 +71,7 @@ def openrouter_entry(
     model_id: str,
     *,
     name: str | None = None,
-    context_length: int | None = 128000,
+    context_length: int | None = 1000000,
     reasoning: dict[str, object] | None = None,
     pricing: dict[str, str] | None = None,
     benchmarks: bool = False,
@@ -83,7 +83,7 @@ def openrouter_entry(
     token 的美元数的字符串。`benchmarks` 为假时条目不带 `benchmarks`（真实的目录里
     只有部分条目带它）；为真时带上，其中 `artificial_analysis` 一组的
     `intelligence_index` 取 `intelligence`（整数或 None），`coding_index` 与
-    `agentic_index` 是 null，另有一组 `design_arena` 列表（形状见调研档案
+    `agentic_index` 是 null，另有一组 `design_arena` 列表（形状见项目档案
     “CLIProxyAPI v8：claudex 用到的配置与接口”§9“OpenRouter 的公开模型目录”）。
     其余用不到的键只放几样占位，表明条目里还有别的键。
     """
@@ -139,7 +139,7 @@ OPENROUTER_CATALOG: dict[str, object] = {
         openrouter_entry(
             "vendor/model-c",
             name="Vendor: Model C",
-            context_length=200000,
+            context_length=1050000,
             reasoning={
                 "mandatory": False,
                 "default_enabled": False,
@@ -182,7 +182,7 @@ OPENROUTER_CATALOG: dict[str, object] = {
         openrouter_entry(
             "vendor/model-f",
             name="Vendor: Model F",
-            context_length=64000,
+            context_length=960000,
             benchmarks=True,
             intelligence=55,
         ),

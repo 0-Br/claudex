@@ -1,6 +1,6 @@
 """`claudex.toml` 的解析与校验，两份可选片段的读取，模型引用的解析。
 
-这里只做结构的校验与引用的解析，不访问网络。任何一层出现不认识的键、不合规则的
+这里只做结构的校验与引用的解析，不访问网络。任何一层出现无法识别的键、不合规则的
 取值都抛 `ConfigError`，消息写明文件、键的位置与期望；旧版本的键另写明现在的写法。
 profile 直接写出主模型与四个级别各用哪个模型，引用在读配置时就核对来源存在、没有
 被来源排除（设计 1.2）。
@@ -32,21 +32,19 @@ type Extras = Literal["line", "slots"]
 TIERS: tuple[Tier, ...] = ("fable", "opus", "sonnet", "haiku")
 SUBSCRIPTION_TYPES: frozenset[SourceType] = frozenset({"codex", "antigravity"})
 GENERIC_TYPES: frozenset[SourceType] = frozenset({"openrouter", "openai", "anthropic"})
-# `input` 只对这两类来源有意义：只有它们的模型条目写进网关的 openai-compatibility
+# `input` 只对这两类来源有意义：只有它们的模型条目写入网关的 openai-compatibility
 INPUT_SOURCE_TYPES: frozenset[SourceType] = frozenset({"openrouter", "openai"})
-DEFAULT_COMPACT_FACTOR = 0.95
 DEFAULT_PORT = 8317
 DEFAULT_EXTRAS: Extras = "line"
 # YAML 报错按异常类别给出的固定说法，不引用文档里的字样
 _YAML_ERROR_KINDS: tuple[tuple[type[yaml.YAMLError], str], ...] = (
     (ScannerError, "有无法识别的写法，例如缩进、引号或转义"),
-    (ParserError, "结构不合 YAML 的语法"),
+    (ParserError, "结构不符合 YAML 的语法"),
     (ComposerError, "别名或锚点有误；以 * 或 & 起头的取值要加引号"),
     (ConstructorError, "有无法识别的标签；以 ! 起头的取值要加引号"),
 )
 
 TOP_KEYS = (
-    "compact_factor",
     "gateway",
     "sources",
     "models",
@@ -68,7 +66,7 @@ OLD_PROFILE_KEYS = {
     "models": "0.4 起 profile 不再列成员",
 }
 OLD_PROFILE_FIX = (
-    f"{SLOTS_TEXT} 五个键各写一个模型引用；/model 里另外要看的来源或模型写进 "
+    f"{SLOTS_TEXT} 五个键各写入一个模型引用；/model 里另外要看的来源或模型写入 "
     f"menu（来源名或模型引用的列表）。{UPGRADE_HINT}"
 )
 SOURCE_KEYS: dict[SourceType, tuple[str, ...]] = {
@@ -78,15 +76,20 @@ SOURCE_KEYS: dict[SourceType, tuple[str, ...]] = {
     "openai": ("type", "base_url", "models"),
     "anthropic": ("type", "base_url", "models"),
 }
+# 0.5 起 claudex 只使用输入上限达标的模型，不再为每个模型写压缩窗口（设计 1.1）
+COMPACT_REMOVED = "0.5 起不再需要这个键，删去即可"
 # 旧版本的顶层键与现在对应的写法
 OLD_TOP_KEYS = {
     "tiers": (
         "0.4 起改为 [profiles.<名>]：fable、opus、sonnet、haiku 四个级别的键原样"
-        "搬进去，main 写主模型的模型引用（不写级别名）；"
+        "移入这张表，main 写入主模型的模型引用（不写级别名）；"
         f"{UPGRADE_HINT}"
     ),
-    "mcp_deny": "0.2 去掉了 mcp_deny：需要时在启动命令的 -- 之后写 claude 自己的选项",
-    "compact_window_factor": "0.2 里这个键改名为 compact_factor",
+    "mcp_deny": (
+        "0.2 去掉了 mcp_deny：需要时在启动命令的 -- 之后写入 claude 自己的选项"
+    ),
+    "compact_factor": COMPACT_REMOVED,
+    "compact_window_factor": COMPACT_REMOVED,
 }
 # 旧版本的逐模型键与现在的写法
 OLD_MODEL_KEYS = {
@@ -96,7 +99,7 @@ OLD_MODEL_KEYS = {
     "price": f"0.4 起改名为 catalog；{UPGRADE_HINT}",
     "tier": (
         "0.4 起模型不带级别：删去这个键，在 [profiles.<名>] 的 fable、opus、"
-        f"sonnet、haiku 里写各级别用哪个模型；{UPGRADE_HINT}"
+        f"sonnet、haiku 里写明各级别使用哪个模型；{UPGRADE_HINT}"
     ),
 }
 # gateway.extra.yaml 里由 claudex 生成的路径
@@ -184,7 +187,6 @@ class Profile:
 class Config:
     """校验之后的 `claudex.toml`。"""
 
-    compact_factor: float
     port: int
     sources: Mapping[str, Source]
     models: Mapping[str, ModelOverride]
@@ -236,7 +238,7 @@ def _check_keys(
     for key in table:
         if key not in allowed:
             raise (where / key).fail(
-                "不认识的键", f"这一层可以写的键是 {'、'.join(allowed)}"
+                "无法识别的键", f"这一层可以写的键是 {'、'.join(allowed)}"
             )
 
 
@@ -265,8 +267,9 @@ def _int(value: object, where: _Where, low: int, high: int | None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise where.fail("应当是整数")
     if value < low or (high is not None and value > high):
-        upper = "" if high is None else f"至 {high}"
-        raise where.fail(f"取值 {value} 不在 {low}{upper} 的范围内")
+        if high is None:
+            raise where.fail(f"取值 {value} 小于 {low}")
+        raise where.fail(f"取值 {value} 不在 {low} 至 {high} 的范围内")
     return value
 
 
@@ -291,8 +294,8 @@ def parse_ref(ref: str) -> tuple[str, str]:
     source, sep, upstream = ref.partition("/")
     if not sep or not _NAME.fullmatch(source) or not upstream:
         raise ConfigError(
-            f"模型引用 {ref!r} 的写法不对",
-            "写作 <来源名>/<上游的模型 id>，来源名只用小写字母、数字与连字符",
+            f"模型引用 {ref!r} 的写法不正确",
+            "写作 <来源名>/<上游的模型 id>，来源名只使用小写字母、数字与连字符",
         )
     return source, upstream
 
@@ -304,10 +307,10 @@ def _ref(value: object, where: _Where, sources: Mapping[str, Source]) -> str:
     except ConfigError as error:
         raise where.fail(error.message, error.fix) from None
     if source not in sources:
-        known = "、".join(sources) or "（没有）"
+        known = "、".join(sources)
         raise where.fail(
             f"引用 {text!r} 指向配置里没有的来源 {source!r}",
-            f"已有的来源是 {known}",
+            f"已有的来源是 {known}" if known else "配置里没有任何来源",
         )
     return text
 
@@ -334,7 +337,7 @@ def _offered_ref(value: object, where: _Where, sources: Mapping[str, Source]) ->
     if reason is not None:
         raise where.fail(
             f"引用 {text!r} 指向来源已经排除的模型：{reason}",
-            "改写成来源选取的模型，或者改来源的 models、exclude",
+            "改写成来源选取的模型，或者修改来源的 models、exclude",
         )
     return text
 
@@ -345,7 +348,7 @@ def _offered_ref(value: object, where: _Where, sources: Mapping[str, Source]) ->
 def _source(name: str, value: object, where: _Where) -> Source:
     if not _NAME.fullmatch(name):
         raise where.fail(
-            f"来源名 {name!r} 不合规则", "来源名只用小写字母、数字与连字符"
+            f"来源名 {name!r} 不符合规则", "来源名只使用小写字母、数字与连字符"
         )
     table = _table(value, where)
     if "type" not in table:
@@ -353,7 +356,7 @@ def _source(name: str, value: object, where: _Where) -> Source:
     kind = table["type"]
     if kind not in SOURCE_KEYS:
         raise (where / "type").fail(
-            f"不认识的来源类型 {kind!r}", f"取 {'、'.join(SOURCE_KEYS)} 之一"
+            f"无法识别的来源类型 {kind!r}", f"取 {'、'.join(SOURCE_KEYS)} 之一"
         )
     source_type = cast("SourceType", kind)
     raw_models = table.get("models")
@@ -361,8 +364,8 @@ def _source(name: str, value: object, where: _Where) -> Source:
         isinstance(item, dict) for item in cast("list[object]", raw_models)
     ):
         raise (where / "models").fail(
-            "0.1 以表写出的模型条目在 0.2 里不再使用",
-            f'models 只列上游的模型 id；逐模型的设置写进 [models."{name}/<id>"] 表',
+            "0.1 以表写出的模型条目在 0.2 中不再使用",
+            f'models 只列出上游的模型 id；逐模型的设置写入 [models."{name}/<id>"] 表',
         )
     allowed = SOURCE_KEYS[source_type]
     for key in table:
@@ -414,7 +417,7 @@ def _efforts(value: object, where: _Where) -> tuple[EffortLevel, ...]:
     for index, name in enumerate(names):
         if name not in LEVELS:
             raise (where / index).fail(
-                f"不认识的档位 {name!r}", f"取 {'、'.join(LEVELS)} 中的若干个"
+                f"无法识别的档位 {name!r}", f"取 {'、'.join(LEVELS)} 中的若干个"
             )
     return tuple(level for level in LEVELS if level in names)
 
@@ -442,7 +445,7 @@ def _override(
         if source.type not in INPUT_SOURCE_TYPES:
             raise (where / "input").fail(
                 f"input 只用于 openrouter 与 openai 类来源，{source.name!r} 是 "
-                f"{source.type} 类"
+                f"{source.type} 类来源"
             )
         input_types = _text_list(table["input"], where / "input", allow_empty=False)
     if "behaves_as" in table:
@@ -458,10 +461,13 @@ def _menu(
         if "/" in item:
             _offered_ref(item, where / index, sources)
         elif item not in sources:
-            known = "、".join(sources) or "（没有）"
+            known = "、".join(sources)
+            existing = (
+                f"（已有的来源是 {known}）" if known else "（配置里没有任何来源）"
+            )
             raise (where / index).fail(
                 f"配置里没有来源 {item!r}",
-                f"写来源名（已有的来源是 {known}）或者模型引用 <来源名>/<上游 id>",
+                f"写入来源名{existing}或者模型引用 <来源名>/<上游 id>",
             )
     return items
 
@@ -471,7 +477,8 @@ def _profile(
 ) -> Profile:
     if not _NAME.fullmatch(name):
         raise where.fail(
-            f"profile 名 {name!r} 不合规则", "profile 名只用小写字母、数字与连字符"
+            f"profile 名 {name!r} 不符合规则",
+            "profile 名只使用小写字母、数字与连字符",
         )
     table = _table(value, where)
     for key in table:
@@ -483,16 +490,16 @@ def _profile(
         written = table.get(cast("str", main_value))
         example = written if isinstance(written, str) else "<来源名>/<上游 id>"
         raise (where / "main").fail(
-            f"0.4 起 main 写主模型的模型引用，不写级别名 {main_value!r}",
+            f"0.4 起 main 写入主模型的模型引用，不写级别名 {main_value!r}",
             f'改写成 main = "{example}"；{UPGRADE_HINT}',
         )
     slots: dict[str, str] = {}
     for key in SLOT_KEYS:
         if key not in table:
-            fix = f"profile 必须写 {SLOTS_TEXT} 五个键，各是一个模型引用"
+            fix = f"profile 必须写入 {SLOTS_TEXT} 五个键，各是一个模型引用"
             if key == "main":
-                # 0.3 可以省略 main（缺省取 fable 级），从 0.3 升级的配置多半缺它
-                fix = f"0.4 起 main 必填，写主模型的模型引用；{fix}；{UPGRADE_HINT}"
+                # 0.3 可以省略 main（缺省取 fable 级别），从 0.3 升级的配置多半缺它
+                fix = f"0.4 起 main 必填，写入主模型的模型引用；{fix}；{UPGRADE_HINT}"
             raise (where / key).fail("缺少这个键", fix)
         slots[key] = _offered_ref(table[key], where / key, sources)
     menu: tuple[str, ...] = ()
@@ -505,7 +512,7 @@ def _profile(
 def _profiles(
     value: object, where: _Where, sources: Mapping[str, Source]
 ) -> dict[str, Profile]:
-    fix = f"至少写一个 [profiles.<名>]，写明 {SLOTS_TEXT} 五个位置各用哪个模型"
+    fix = f"至少写一个 [profiles.<名>]，写明 {SLOTS_TEXT} 五个位置各使用哪个模型"
     if value is None:
         raise where.fail("缺少 profile", fix)
     table = _table(value, where)
@@ -526,7 +533,7 @@ def _default_profile(
             return next(iter(profiles))
         raise where.fail(
             "有两个以上 profile 时必须写 default_profile",
-            f'在顶层写 default_profile = "<名>"，取 {names} 之一',
+            f'在顶层写入 default_profile = "<名>"，取 {names} 之一',
         )
     name = _text(value, where)
     if name not in profiles:
@@ -537,25 +544,12 @@ def _default_profile(
 # -----------------------------------------------------------------------------
 
 
-def _compact_factor(value: object, where: _Where) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise where.fail("应当是数")
-    if not 0 < value <= 1:
-        raise where.fail(f"取值 {value} 不在 0 到 1 之间（不含 0）")
-    return float(value)
-
-
 def _parse(data: dict[str, object], file: Path) -> Config:
     root = _Where(file)
     for key in data:
         if key in OLD_TOP_KEYS:
             raise (root / key).fail("旧版本的键，现在不再使用", OLD_TOP_KEYS[key])
     _check_keys(data, TOP_KEYS, root)
-    compact_factor = DEFAULT_COMPACT_FACTOR
-    if "compact_factor" in data:
-        compact_factor = _compact_factor(
-            data["compact_factor"], root / "compact_factor"
-        )
     port = DEFAULT_PORT
     if "gateway" in data:
         gateway = _table(data["gateway"], root / "gateway")
@@ -573,7 +567,7 @@ def _parse(data: dict[str, object], file: Path) -> Config:
             value = statusline["extras"]
             if value not in get_args(Extras.__value__):
                 raise (root / "statusline" / "extras").fail(
-                    f"取值 {value!r} 不对", "取 line 或 slots"
+                    f"取值 {value!r} 不正确", "取 line 或 slots"
                 )
             extras = cast("Extras", value)
     sources = _sources(data.get("sources", {}), root / "sources")
@@ -587,7 +581,6 @@ def _parse(data: dict[str, object], file: Path) -> Config:
         data.get("default_profile"), root / "default_profile", profiles
     )
     return Config(
-        compact_factor,
         port,
         sources,
         models,
@@ -614,7 +607,7 @@ def load_config(path: Path) -> Config:
     异常
     ----------
     ConfigError
-        文件不存在、不是合法的 TOML、有不认识的键或不合规则的取值。
+        文件不存在、不是合法的 TOML、有无法识别的键或不合规则的取值。
     """
     if not path.is_file():
         raise ConfigError(f"找不到配置文件 {path}", "运行 claudex init 写出起步的配置")

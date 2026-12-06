@@ -34,7 +34,7 @@ type ChannelIds = Mapping[str, Collection[str]]
 
 
 class RecordsError(LaunchError):
-    """`profiles.json` 读不出：不能解析成 JSON，或者形状不对。"""
+    """`profiles.json` 读不出：不能解析成 JSON，或者形状不正确。"""
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class Remembered:
 def _bad(path: Path, problem: str) -> RecordsError:
     return RecordsError(
         f"{path} {problem}",
-        "删去这个文件；它只记着各 profile 记住的主模型，"
+        "删去这个文件；文件里只记着各 profile 记住的主模型，"
         "删去之后各 profile 从 main 开始",
     )
 
@@ -67,7 +67,7 @@ def read() -> dict[str, Remembered]:
     异常
     ----------
     RecordsError
-        文件不能解析成 JSON，或者形状不对；消息写明文件的位置，fix 写明删去它的办法。
+        文件不能解析成 JSON，或者形状不正确；消息写明文件的位置，fix 写明删去它的办法。
     """
     path = paths.profiles_file()
     try:

@@ -3,8 +3,10 @@
 清单是各来源的选择与网关的 `/v1/models` 求交的结果。每个模型的五项元数据按设计
 §5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
 目录；显示名最后退到上游的 id。参考单价与智能指数取自模型对应的同一个目录条目
-（设计 1.6）。网关定义与目录各有一份缓存，24 小时之内直接使用；
-需要在线取得而取不到时使用缓存，不论缓存有多旧；没有缓存时相应的元数据为空。
+（设计 1.6）。上下文换算成输入上限，小于 `MIN_INPUT` 或者取不到的模型不可用，
+另列在 `Lineup.unusable` 里（0.5 设计 1.1）。网关定义与目录各有一份缓存，
+24 小时之内直接使用；需要在线取得而取不到时使用缓存，不论缓存有多旧；没有缓存时
+相应的元数据为空。
 代码里不带任何静态的模型表。
 """
 
@@ -15,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
@@ -26,6 +28,18 @@ from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
 
 type Origin = Literal["live", "cache", "none"]
+# 输入上限的出处：配置的 context、网关模型定义、OpenRouter 目录，或者取不到
+type LimitOrigin = Literal["config", "gateway", "catalog", "none"]
+# 不可用的原因：输入上限不足阈值，或者取不到
+type UnusableReason = Literal["insufficient", "unknown"]
+
+# claudex 只使用一次请求最多能送入不少于这么多 token 输入的模型（设计 1.1）
+MIN_INPUT = 900_000
+# Claude Code 在每次请求的 max_tokens 里为回答预留的长度，外部给出的总窗口减去它
+# 才是输入上限。Claude Code 2.1.337 实测（2026-12-05）：无法识别的 id 的请求
+# `max_tokens` 是 32000，`/model` 行写了 `behavesAs` 的是 128000
+RESERVE_DEFAULT = 32_000
+RESERVE_BEHAVES = 128_000
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 CACHE_SECONDS = 24 * 3600
@@ -60,7 +74,9 @@ class StaticMeta:
 class Model:
     """清单里的一个模型。
 
-    `ref` 是模型引用 `<来源名>/<上游 id>`；`gateway_id` 是它在网关里的 id。`efforts`
+    `ref` 是模型引用 `<来源名>/<上游 id>`；`gateway_id` 是它在网关里的 id。`context`
+    是输入上限，即一次请求最多能送入的输入（设计 1.1）：配置的 `context` 照用，
+    网关定义或目录给出的总窗口减去预留；取不到时为 None。`efforts`
     为 None 表示取不到，空元组表示不支持推理档位。`price` 与 `intelligence` 取自
     同一个 OpenRouter 目录条目（设计 1.6）：参考单价，与 OpenRouter 转载的
     Artificial Analysis 智能指数；没有对应的条目或者条目里没有时为 None。
@@ -81,20 +97,88 @@ class Model:
 
 
 @dataclass(frozen=True)
+class Unusable:
+    """输入上限小于 `MIN_INPUT` 或者取不到、因而不可用的模型（设计 1.1）。
+
+    `model` 是完整的元数据（`model.context` 与 `input_limit` 相同）；`reason` 是
+    `insufficient`（不足）或 `unknown`（取不到）；`input_limit` 是换算之后的输入
+    上限，取不到时为 None；`origin` 是输入上限的出处，取不到时为 `none`。
+
+    `source_absent` 为真表示取不到的原因是这一次的数据源缺席：订阅来源的网关没有
+    运行、只用缓存而缓存里没有这个 id，或者模型定义一份也没有取到；`openrouter` 类
+    来源的目录一份也没有取到。这时诊断只作说明（设计 0.5 1.1 第 9 条）；启动时的
+    判定不看它。
+    """
+
+    model: Model
+    reason: UnusableReason
+    input_limit: int | None
+    origin: LimitOrigin
+    source_absent: bool = False
+
+
+def origin_text(source_type: str, origin: Origin) -> str | None:
+    """一个来源的外部数据出自哪里的说法，按来源类型写（设计 0.5 1.6 第 3 条）。
+
+    订阅来源说模型定义，`openrouter` 类来源说目录；`openai`、`anthropic` 类来源
+    没有外部数据，为 None。取到时形如“模型定义取自网关”，取不到时形如“没有取到
+    模型定义，网关与缓存里都没有”。
+    """
+    if source_type in SUBSCRIPTION_TYPES:
+        what, live, after = "模型定义", "网关", "网关"
+    elif source_type == "openrouter":
+        # 汉字与英文之间加空格
+        what, live, after = "目录", " OpenRouter", "OpenRouter "
+    else:
+        return None
+    if origin == "live":
+        return f"{what}取自{live}"
+    if origin == "cache":
+        return f"{what}取自缓存"
+    return f"没有取到{what}，{after}与缓存里都没有"
+
+
+_LIMIT_ORIGIN_TEXT: dict[LimitOrigin, str] = {
+    "config": "配置的 context",
+    "gateway": "网关模型定义的总窗口减去预留",
+    "catalog": "OpenRouter 目录的总窗口减去预留",
+    "none": "没有出处",
+}
+# 写给使用者的办法：补上 context；调用方另写“或者改用另一个模型”
+UNUSABLE_FIX = "在 [models] 里为它写 context（一次请求最多能送入的输入）"
+
+
+def unusable_text(item: Unusable) -> str:
+    """不可用的原因与读数，供启动、`models` 与诊断共用的一句话。"""
+    if item.reason == "unknown" or item.input_limit is None:
+        return (
+            "取不到输入上限：配置里没有写 context，网关的模型定义与 OpenRouter "
+            "目录里也没有"
+        )
+    return (
+        f"输入上限 {item.input_limit} 小于 {MIN_INPUT}"
+        f"（取自{_LIMIT_ORIGIN_TEXT[item.origin]}）"
+    )
+
+
+@dataclass(frozen=True)
 class Lineup:
     """这次启动可以选到的全部模型。
 
     `origins` 的键是来源名，值是这个来源的外部数据出自哪一层：订阅来源指网关定义，
     `openrouter` 类来源指目录，其余来源没有外部数据，恒为 `none`。`missing` 是配置
-    里明确列出、而网关的 `/v1/models` 里没有的模型引用。
+    里明确列出、而网关的 `/v1/models` 里没有的模型引用。`unusable` 的键是模型
+    引用，收输入上限不足或者取不到的模型；它们不在 `models` 里，也不计入
+    `missing`。
     """
 
     models: tuple[Model, ...]
     origins: Mapping[str, Origin]
     missing: tuple[str, ...]
+    unusable: Mapping[str, Unusable] = field(default_factory=dict[str, Unusable])
 
     def get(self, ref: str) -> Model | None:
-        """按模型引用查找。"""
+        """按模型引用查找可用的模型；不可用的模型经 `unusable` 取。"""
         return next((model for model in self.models if model.ref == ref), None)
 
     def by_gateway_id(self, gateway_id: str) -> Model | None:
@@ -604,32 +688,79 @@ def _catalog_entry(
     return catalog.get(key) if key is not None else None
 
 
+def _catalog_name(entry: _CatalogEntry | None) -> str | None:
+    """目录条目的名字去掉开头的“<厂商>: ”；没有条目或者条目没有名字时为 None。"""
+    if entry is None or entry.name is None:
+        return None
+    _vendor, separator, rest = entry.name.partition(": ")
+    return rest if separator and rest else entry.name
+
+
+def _display_name(
+    config: Config,
+    ref: str,
+    entry: _CatalogEntry | None,
+    defined: str | None,
+    upstream: str,
+) -> str:
+    """显示名的取值次序（设计 0.5 1.5）：配置的 `name`；模型对应的目录条目（经
+    `catalog` 或 `openrouter` 类来源自身的条目，与参考单价同一个）的名字去掉厂商
+    前缀；网关模型定义的名字；上游 id。"""
+    override = config.models.get(ref)
+    if override is not None and override.name:
+        return override.name
+    return _catalog_name(entry) or defined or upstream
+
+
+def _input_limit(
+    config: Config, ref: str, total: int | None, total_origin: LimitOrigin
+) -> tuple[int | None, LimitOrigin]:
+    """输入上限与出处（设计 1.1 取值第 1、2 条）。
+
+    配置的 `context` 是输入上限，照用；否则外部给出的总窗口 `total` 减去预留：写了
+    `behaves_as` 时 `RESERVE_BEHAVES`，否则 `RESERVE_DEFAULT`；减出负数时记为 0。
+    厂商报的回答上限不参与。两处都没有时为 (None, "none")。
+    """
+    override = config.models.get(ref)
+    if override is not None and override.context:
+        return override.context, "config"
+    if total is None:
+        return None, "none"
+    reserve = (
+        RESERVE_BEHAVES
+        if override is not None and override.behaves_as
+        else RESERVE_DEFAULT
+    )
+    return max(total - reserve, 0), total_origin
+
+
 def _subscription_model(
     config: Config,
     source: Source,
     upstream: str,
     found: _Definition | None,
     catalog: Mapping[str, _CatalogEntry],
-) -> Model:
-    """订阅来源的一个模型：元数据取配置的例外，其次模型定义；计价条目同通用来源。"""
+) -> tuple[Model, LimitOrigin]:
+    """订阅来源的一个模型与输入上限的出处：元数据取配置的例外，其次模型定义；
+    计价条目同通用来源，目录不提供上下文。"""
     ref = f"{source.name}/{upstream}"
     override = config.models.get(ref)
-    name = override.name if override and override.name else None
-    context = override.context if override and override.context else None
     efforts = override.efforts if override and override.efforts is not None else None
-    if found is not None:
-        name = name or found.name
-        context = context or found.context
-        if efforts is None:
-            efforts = found.efforts
+    if found is not None and efforts is None:
+        efforts = found.efforts
+    context, origin = _input_limit(
+        config, ref, found.context if found is not None else None, "gateway"
+    )
     entry = _catalog_entry(config, source, upstream, catalog)
-    return Model(
+    model = Model(
         ref=ref,
         source=source.name,
         source_type=source.type,
         upstream_id=upstream,
         gateway_id=gateway_id_for(source, upstream),
-        name=name or upstream,
+        name=_display_name(
+            config, ref, entry, found.name if found is not None else None, upstream
+        ),
         context=context,
         efforts=efforts,
         price=entry.price if entry is not None else None,
@@ -637,6 +768,57 @@ def _subscription_model(
         behaves_as=override.behaves_as if override else None,
         intelligence=entry.intelligence if entry is not None else None,
     )
+    return model, origin
+
+
+def _generic_model(
+    config: Config,
+    source: Source,
+    upstream: str,
+    catalog: Mapping[str, _CatalogEntry],
+) -> tuple[Model, LimitOrigin]:
+    """通用来源的一个模型与输入上限的出处。
+
+    总窗口只取 `openrouter` 类来源自身的目录条目；`openai`、`anthropic` 类来源没有
+    外部数据，写了 `catalog` 也不从目录取上下文（设计 1.1 取值第 3 条）。
+    """
+    ref = f"{source.name}/{upstream}"
+    meta = _static(config, source, upstream, catalog)
+    override = config.models.get(ref)
+    own = catalog.get(_catalog_key(upstream)) if source.type == "openrouter" else None
+    context, origin = _input_limit(
+        config, ref, own.context if own is not None else None, "catalog"
+    )
+    entry = _catalog_entry(config, source, upstream, catalog)
+    model = Model(
+        ref=ref,
+        source=source.name,
+        source_type=source.type,
+        upstream_id=upstream,
+        gateway_id=gateway_id_for(source, upstream),
+        name=_display_name(config, ref, entry, None, upstream),
+        context=context,
+        efforts=meta.efforts,
+        price=entry.price if entry is not None else None,
+        input=meta.input,
+        behaves_as=override.behaves_as if override else None,
+        intelligence=entry.intelligence if entry is not None else None,
+    )
+    return model, origin
+
+
+def _unusable(
+    model: Model, origin: LimitOrigin, *, source_absent: bool
+) -> Unusable | None:
+    """输入上限取不到或者小于 `MIN_INPUT` 时的记录；达标时为 None。
+
+    `source_absent` 只对取不到的情形有意义，见 `Unusable`。
+    """
+    if model.context is None:
+        return Unusable(model, "unknown", None, "none", source_absent=source_absent)
+    if model.context < MIN_INPUT:
+        return Unusable(model, "insufficient", model.context, origin)
+    return None
 
 
 def build_lineup(
@@ -658,7 +840,7 @@ def build_lineup(
         为真时不论缓存是否新鲜都在线取一次。
     readonly : bool
         为真时不写任何缓存：OpenRouter 目录只用缓存（不论新旧），不在线取；模型
-        定义照常向网关查询，查到的不写进缓存。供不带 `--fix` 的诊断使用。
+        定义照常向网关查询，查到的不写入缓存。供不带 `--fix` 的诊断使用。
 
     返回
     ----------
@@ -682,6 +864,7 @@ def build_lineup(
     )
     models: list[Model] = []
     missing: list[str] = []
+    unusable: dict[str, Unusable] = {}
     origins: dict[str, Origin] = {}
     for source in config.sources.values():
         if source.type in SUBSCRIPTION_TYPES:
@@ -695,31 +878,34 @@ def build_lineup(
             ]
         else:
             origin = catalog_origin if source.type == "openrouter" else "none"
-            built = []
-            for upstream in source.models or ():
-                meta = _static(config, source, upstream, catalog)
-                override = config.models.get(f"{source.name}/{upstream}")
-                entry = _catalog_entry(config, source, upstream, catalog)
-                built.append(
-                    Model(
-                        ref=f"{source.name}/{upstream}",
-                        source=source.name,
-                        source_type=source.type,
-                        upstream_id=upstream,
-                        gateway_id=gateway_id_for(source, upstream),
-                        name=meta.name or upstream,
-                        context=meta.context,
-                        efforts=meta.efforts,
-                        price=entry.price if entry is not None else None,
-                        input=meta.input,
-                        behaves_as=override.behaves_as if override else None,
-                        intelligence=entry.intelligence if entry is not None else None,
-                    )
-                )
+            by_id = {}
+            built = [
+                _generic_model(config, source, upstream, catalog)
+                for upstream in source.models or ()
+            ]
         origins[source.name] = origin
-        for model in built:
-            if routable is None or model.gateway_id in routable:
+        for model, limit_origin in built:
+            routed = routable is None or model.gateway_id in routable
+            if source.type in SUBSCRIPTION_TYPES:
+                absent = model.upstream_id not in by_id and (
+                    client is None or origin == "none"
+                )
+            else:
+                absent = source.type == "openrouter" and origin == "none"
+            item = _unusable(model, limit_origin, source_absent=absent)
+            # 配置列出而网关里没有的模型：通用来源与读到了不足的上限的，记为不可用
+            # （不依赖网关就能判定，启动不为它等待）；订阅来源既没有定义也不在网关
+            # 里的，记为不在网关的清单里
+            settled = item is not None and (
+                routed or item.reason == "insufficient" or source.type in GENERIC_TYPES
+            )
+            if item is not None:
+                if settled and (routed or source.models is not None):
+                    unusable[model.ref] = item
+                elif source.models is not None:
+                    missing.append(model.ref)
+            elif routed:
                 models.append(model)
             elif source.models is not None:
                 missing.append(model.ref)
-    return Lineup(tuple(models), origins, tuple(missing))
+    return Lineup(tuple(models), origins, tuple(missing), unusable)

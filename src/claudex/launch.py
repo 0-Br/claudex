@@ -42,7 +42,7 @@ from claudex.output import ConfigError, KeyFileError, LaunchError, UsageError, n
 type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
 # 订阅 id 不在网关模型定义的缓存里时，提示里写的原因（设计 1.5）
-CACHE_MISS = "网关模型定义的缓存里没有它（缓存还没有建立，或者模型已下线）"
+CACHE_MISS = "在网关模型定义的缓存里没有找到（缓存还没有建立，或者模型已下线）"
 
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
@@ -52,7 +52,6 @@ CLEARED_ENV = (
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_MODEL",
     "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
     SESSION_FILE_ENV,
 )
 CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
@@ -60,8 +59,6 @@ FAST_HEADER_LINE = f"{FAST_HEADER}: fast"
 # 刚改写过网关配置时，等待这次用到的模型出现在 /v1/models 里的时限
 LINEUP_WAIT = 10.0
 LINEUP_POLL = 0.2
-MAX_COMPACT_WINDOW = 1_000_000
-MIN_COMPACT_WINDOW = 100_000
 SESSION_MAX_AGE = 7 * 86400
 SESSION_FILE_MODE = 0o600
 SETTINGS_SUFFIX = ".settings.json"
@@ -100,7 +97,8 @@ class RecordModel(TypedDict):
     name: str
     source: str
     source_type: str
-    context: int | None
+    # 输入上限（`Model.context`），与 `claudex models --json` 的 `input_limit` 同名
+    input_limit: int | None
     efforts: list[str] | None
     price: dict[str, float | None] | None
 
@@ -126,10 +124,10 @@ def _option_ref(config: Config, ref: str, option: str) -> str:
     except ConfigError as error:
         raise UsageError(f"{option} 的取值：{error.message}", error.fix) from None
     if source not in config.sources:
-        known = "、".join(config.sources) or "（没有）"
+        known = "、".join(config.sources)
         raise UsageError(
             f"{option} 给出的引用 {ref!r} 指向配置里没有的来源 {source!r}",
-            f"已有的来源是 {known}",
+            f"已有的来源是 {known}" if known else "配置里没有任何来源",
         )
     return ref
 
@@ -164,7 +162,7 @@ def resolve_selection(
     异常
     ----------
     UsageError
-        profile 名不存在，引用的写法不对、指向配置里没有的来源，或者 `--all` 与
+        profile 名不存在，引用的写法不正确、指向配置里没有的来源，或者 `--all` 与
         `--model`、`--fable` 等选项同用。
     """
     if all_ref is not None and (model is not None or overrides):
@@ -241,7 +239,7 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
             return selection
     if record is None:
         return selection
-    start = f"这一次从 main（{profile.main}）开始；记录保留"
+    start = f"这一次从 main（{profile.main}）开始；记录仍然保留"
     channels = lineup.cached_definition_ids()
     if not profiles.contains(config, profile, record.model, channels):
         where = (
@@ -267,14 +265,27 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
 
 
 def settle_remembered(selection: Selection, found: Lineup) -> Selection:
-    """按清单核对记住的主模型：在清单里就换上，不在就丢下并提示一行，记录保留。"""
+    """按清单核对记住的主模型：在清单里就换上；不可用或者不在清单里就丢下并提示
+    一行，记录保留。
+
+    不可用要由清单判定（设计 1.1 第 7 条），所以在这里核对，`use_remembered` 运行时
+    还没有清单。
+    """
     ref = selection.remembered
     if ref is None:
         return selection
+    item = found.unusable.get(ref)
+    if item is not None:
+        note(
+            f"claudex：profile {selection.profile} 记住的主模型 {ref} 不可用："
+            f"{lineup.unusable_text(item)}；这一次从 main（{selection.main}）开始；"
+            "记录仍然保留"
+        )
+        return replace(selection, remembered=None)
     if found.get(ref) is None:
         note(
             f"claudex：profile {selection.profile} 记住的主模型 {ref} 此刻不在清单里，"
-            f"这一次从 main（{selection.main}）开始；记录保留"
+            f"这一次从 main（{selection.main}）开始；记录仍然保留"
         )
         return replace(selection, remembered=None)
     return replace(selection, main=ref, main_from="remembered", remembered=None)
@@ -369,7 +380,7 @@ def absorb_saved_model(
     if not refs and saved in TIERS:
         tell(
             f"claudex：会话里保存的主模型是级别名 {saved}，它不对应具体的模型，"
-            "没有记下；要记住主模型，请在 /model 的菜单里选具体的模型"
+            "没有记下；要记住主模型，请在 /model 的菜单里选择具体的模型"
         )
         return
     shown = refs[0] if len(refs) == 1 else saved
@@ -384,7 +395,7 @@ def absorb_saved_model(
         reason = f"{'、'.join(names)} 都含有它"
     tell(
         f"claudex：会话里保存的主模型 {shown} 没有记下：{reason}；要从它开始，"
-        "用 --model，或者改 profile 的 main"
+        "使用 --model，或者修改 profile 的 main"
     )
 
 
@@ -400,8 +411,11 @@ def _require(found: Lineup, ref: str) -> Model:
 
 
 def _describe(model: Model, labels: Sequence[str]) -> str:
-    """`/model` 与级别变量的说明：来源与来源类型、担任的角色、有分数时的智能指数。"""
-    text = f"{model.source} · {model.source_type}"
+    """`/model` 与级别变量的说明：来源名、担任的角色、有分数时的智能指数。
+
+    只写来源名，不写来源类型（设计 0.5 1.6 第 1 条）。
+    """
+    text = model.source
     if labels:
         text += " · " + "、".join(labels)
     if model.intelligence is not None:
@@ -412,19 +426,16 @@ def _describe(model: Model, labels: Sequence[str]) -> str:
 def _labels(selection: Selection, ref: str) -> list[str]:
     labels = ["主模型"] if selection.main == ref else []
     labels.extend(
-        f"这一次的 {t} 级" if t in selection.replaced else f"{t} 级"
+        f"这一次的 {t} 级别" if t in selection.replaced else f"{t} 级别"
         for t in TIERS
         if selection.tiers[t] == ref
     )
     return labels
 
 
-def _model_settings(config: Config, model: Model) -> dict[str, object]:
+def _model_settings(model: Model) -> dict[str, object]:
+    """一个模型在 `modelSettings` 里的条目：只写最高的推理档位，不写压缩窗口。"""
     entry: dict[str, object] = {}
-    if model.context is not None:
-        window = min(int(model.context * config.compact_factor), MAX_COMPACT_WINDOW)
-        if window >= MIN_COMPACT_WINDOW:
-            entry["autoCompactWindow"] = window
     if model.efforts:
         entry["maxEffortLevel"] = effort.highest(model.efforts)
     return entry
@@ -534,7 +545,7 @@ def build_record(
             "name": model.name,
             "source": model.source,
             "source_type": model.source_type,
-            "context": model.context,
+            "input_limit": model.context,
             "efforts": None if model.efforts is None else list(model.efforts),
             "price": None
             if price is None
@@ -605,7 +616,7 @@ def build_settings(
         else {}
     )
     for model in lineup.models:
-        entry = _model_settings(config, model)
+        entry = _model_settings(model)
         if entry:
             model_settings[model.gateway_id] = entry
     settings["modelSettings"] = model_settings
@@ -695,7 +706,9 @@ def load_record(path: Path) -> SessionRecord:
         or not isinstance(loaded.get("fast"), bool)
         or not isinstance(loaded.get("extras"), str)
     ):
-        raise LaunchError(f"记录文件 {path} 读不到或者格式不对", "重新启动一次 claudex")
+        raise LaunchError(
+            f"记录文件 {path} 读不到或者格式不正确", "重新启动一次 claudex"
+        )
     return cast("SessionRecord", loaded)
 
 
@@ -736,7 +749,8 @@ def claude_binary() -> Path:
     found = shutil.which("claude")
     if found is None:
         raise LaunchError(
-            "claude 不在 PATH 上", "安装 Claude Code，或者把 claude 所在的目录加进 PATH"
+            "claude 不在 PATH 上",
+            "安装 Claude Code，或者将 claude 所在的目录加入 PATH",
         )
     return Path(found)
 
@@ -746,8 +760,8 @@ def _check_client_key_helper() -> None:
     helper = client_key_helper()
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise LaunchError(
-            f"{helper} 不在或者不可执行，会话取不到访问网关的 key",
-            "以安装 claudex 时生成的命令运行 claudex，不要用别的解释器运行它的模块；"
+            f"{helper} 不存在或者不可执行，会话取不到访问网关的 key",
+            "以安装 claudex 时生成的命令运行 claudex，不要使用其他解释器运行它的模块；"
             "仍然如此时重新安装 claudex",
         )
 
@@ -771,7 +785,7 @@ def _slots(selection: Selection) -> list[tuple[str, str, str]]:
     for tier in TIERS:
         if tier in selection.replaced:
             option = "--all" if selection.main_from == "--all" else f"--{tier}"
-            label = f"{option} 给出的 {tier} 级"
+            label = f"{option} 给出的 {tier} 级别"
         else:
             label = f"profile {name} 的 {tier} 键"
         result.append((label, f"--{tier}", selection.tiers[tier]))
@@ -792,8 +806,30 @@ def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> 
 
 
 def _missing(selection: Selection, found: Lineup) -> list[tuple[str, str, str]]:
-    """不在清单里的主模型与四个级别：(出处, 临时替换用的选项, 引用)。"""
-    return [slot for slot in _slots(selection) if found.get(slot[2]) is None]
+    """不在清单里、也不是不可用的主模型与四个级别：(出处, 临时替换用的选项, 引用)。"""
+    return [
+        slot
+        for slot in _slots(selection)
+        if found.get(slot[2]) is None and slot[2] not in found.unusable
+    ]
+
+
+def _check_usable(selection: Selection, found: Lineup) -> None:
+    """这一次用到的主模型与四个级别都要可用，否则中止（设计 1.1 第 7 条）。
+
+    异常
+    ----------
+    LaunchError
+        有一个位置上的模型不可用：写明位置、模型、输入上限的读数与出处、解决的办法。
+    """
+    for label, option, ref in _slots(selection):
+        item = found.unusable.get(ref)
+        if item is not None:
+            raise LaunchError(
+                f"{label} {ref} 不可用：{lineup.unusable_text(item)}",
+                f"{lineup.UNUSABLE_FIX}；或者改用另一个模型，临时替换："
+                f"claudex {option} <模型引用>；运行 claudex models 查看清单",
+            )
 
 
 def _lineup_for(
@@ -804,18 +840,25 @@ def _lineup_for(
     *,
     wait: bool,
 ) -> Lineup:
-    """从已经取到的清单 `found` 开始，按需等待这一次用到的模型出现在清单里。"""
+    """从已经取到的清单 `found` 开始，按需等待这一次用到的模型出现在清单里。
+
+    用到的模型不可用时立即中止，不为它等待；等待只针对不在清单里的模型。
+    """
+    _check_usable(selection, found)
     deadline = time.monotonic() + LINEUP_WAIT
     while wait and _missing(selection, found) and time.monotonic() < deadline:
         time.sleep(LINEUP_POLL)
         found = lineup.build_lineup(config, client)
+        _check_usable(selection, found)
     missing = _missing(selection, found)
     if missing:
         label, option, ref = missing[0]
         close = difflib.get_close_matches(ref, [m.ref for m in found.models], n=3)
-        similar = "、".join(close) if close else "没有相近的"
+        similar = (
+            f"清单里相近的模型：{'、'.join(close)}" if close else "清单里没有相近的模型"
+        )
         raise LaunchError(
-            f"{label} {ref} 不在清单里；清单里相近的模型：{similar}",
+            f"{label} {ref} 不在清单里；{similar}",
             f"改正配置，或者临时替换：claudex {option} <模型引用>；"
             "运行 claudex models 查看清单",
         )
@@ -839,13 +882,13 @@ def _report_view(report: view.SyncReport) -> None:
     if report.stranded:
         names = "、".join(item.name for item in report.stranded)
         note(
-            f"claudex：视图目录里有没能并进您的 Claude 配置的条目：{names}；"
+            f"claudex：视图目录里有没能并入您的 Claude 配置的条目：{names}；"
             "运行 claudex doctor 查看处理的办法"
         )
     if report.reset:
         note(
-            "claudex：claudex 一侧的设置与上一次的底稿没能比较，已照您的用户设置重写；"
-            "运行 claudex doctor 查看详情"
+            "claudex：claudex 一侧的设置与上一次的底稿没能比较，"
+            "已按照您的用户设置重写；运行 claudex doctor 查看详情"
         )
     if report.dropped:
         keys_text = "、".join(".".join(path) for path in report.dropped)
@@ -883,9 +926,11 @@ def _announce(selection: Selection, main_model: Model) -> None:
     集合换算（`effort.resolve`）之后不同时写成“保存值→实际值”。
     """
     level = _effort_text(view.saved_effort(main_model.gateway_id), main_model)
+    # “为”与英文的档位之间加空格，与“缺省”之间不加
+    joint = "" if level == "缺省" else " "
     note(
-        f"claudex：这一次：profile {selection.profile} · 主模型 {selection.main}"
-        f"（{_MAIN_ORIGINS[selection.main_from]}） · 推理强度 {level}"
+        f"claudex：这一次使用 profile {selection.profile}，主模型 {selection.main}"
+        f"（{_MAIN_ORIGINS[selection.main_from]}），推理强度为{joint}{level}"
     )
 
 
@@ -929,8 +974,8 @@ def launch(
     main_model = _require(found, selection.main)
     if fast and main_model.source_type != "codex":
         note(
-            f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 在 "
-            f"{main_model.source_type} 类来源上"
+            f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 属于 "
+            f"{main_model.source_type} 类来源"
         )
     report = view.sync(before_rewrite=late_absorber(config, saved_at_start))
     _report_view(report)

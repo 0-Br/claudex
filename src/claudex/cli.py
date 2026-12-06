@@ -94,15 +94,18 @@ class Command:
 
 
 def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[str]]:
-    """把参数分成位置参数与开关；出现不认识的开关时是用法错误。"""
+    """把参数分成位置参数与开关；出现无法识别的开关时是用法错误。"""
     positional: list[str] = []
     flags: set[str] = set()
     for arg in args:
         if arg.startswith("-"):
             if arg not in allowed:
-                raise UsageError(
-                    f"不认识的选项 {arg}", f"这个命令接受的选项是 {' '.join(allowed)}"
+                accepted = (
+                    f"这个命令接受的选项是 {' '.join(allowed)}"
+                    if allowed
+                    else "这个命令不接受任何选项"
                 )
+                raise UsageError(f"无法识别的选项 {arg}", accepted)
             flags.add(arg)
         else:
             positional.append(arg)
@@ -130,8 +133,11 @@ def _private_dir(path: Path) -> list[Path]:
 
 def _source(config: Config, name: str) -> Source:
     if name not in config.sources:
-        known = "、".join(config.sources) or "（没有）"
-        raise UsageError(f"配置里没有来源 {name!r}", f"已有的来源是 {known}")
+        known = "、".join(config.sources)
+        raise UsageError(
+            f"配置里没有来源 {name!r}",
+            f"已有的来源是 {known}" if known else "配置里没有任何来源",
+        )
     return config.sources[name]
 
 
@@ -155,7 +161,7 @@ def _launch(args: list[str]) -> int:
             rest = args[index + 1 :]
             break
         if arg not in LAUNCH_OPTIONS:
-            raise UsageError(f"不认识的启动选项 {arg}", LAUNCH_HINT)
+            raise UsageError(f"无法识别的启动选项 {arg}", LAUNCH_HINT)
         if arg in seen:
             raise UsageError(f"启动选项 {arg} 写了不止一次")
         seen.add(arg)
@@ -219,16 +225,16 @@ def _init(args: list[str]) -> int:
     for path in created:
         emit(f"已建立 {path}")
     if not created:
-        emit("都已存在，没有改动")
+        emit("配置目录、数据目录、本机的两枚 key 与配置文件都已存在，没有改动")
     return 0
 
 
 def _efforts_text(efforts: tuple[str, ...] | None) -> str:
     if efforts is None:
-        return "档位 未核实"
+        return "档位：未核实"
     if not efforts:
-        return "档位 不支持"
-    return "档位 " + " ".join(efforts)
+        return "档位：不支持"
+    return "档位：" + " ".join(efforts)
 
 
 def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
@@ -259,7 +265,7 @@ def _in_menu(profile: Profile, model: lineup.Model) -> bool:
 
 
 def _role_text(roles: list[str], menu: bool) -> str:
-    names = ["主模型" if role == "main" else f"{role} 级" for role in roles]
+    names = ["主模型" if role == "main" else f"{role} 级别" for role in roles]
     if menu:
         names.append("menu")
     return "[" + "、".join(names) + "]" if names else ""
@@ -301,7 +307,16 @@ def _models(args: list[str]) -> int:
         record = None
     remembered = record.model if record is not None else None
     models = [m for m in found.models if source_name in (None, m.source)]
+    unusable = [
+        item
+        for item in found.unusable.values()
+        if source_name in (None, item.model.source)
+    ]
     if "--json" in flags:
+        entries: list[tuple[lineup.Model, lineup.Unusable | None]] = [
+            (m, None) for m in models
+        ]
+        entries.extend((item.model, item) for item in unusable)
         payload = {
             "gateway": "running" if status.healthy else "not_running",
             "profile": profile_name,
@@ -313,14 +328,16 @@ def _models(args: list[str]) -> int:
                     "ref": m.ref,
                     "gateway_id": m.gateway_id,
                     "name": m.name,
-                    "context": m.context,
+                    "usable": item is None,
+                    "unusable_reason": None if item is None else item.reason,
+                    "input_limit": m.context,
                     "efforts": None if m.efforts is None else list(m.efforts),
                     "rewrites": dict(effort.rewrites(m.efforts)) if m.efforts else {},
                     "roles": _roles(chosen, m.ref),
                     "menu": _in_menu(chosen, m),
                     "aa_intelligence": m.intelligence,
                 }
-                for m in models
+                for m, item in entries
             ],
         }
         emit(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -333,20 +350,20 @@ def _models(args: list[str]) -> int:
     if remembered is not None:
         emit(f"  记住的主模型：{remembered}")
     for tier in TIERS:
-        emit(f"  {tier} 级：{chosen.tiers[tier]}")
+        emit(f"  {tier} 级别：{chosen.tiers[tier]}")
     if chosen.menu:
         emit(f"  menu：{'、'.join(chosen.menu)}")
-    layer = {"live": "在线", "cache": "缓存", "none": "没有数据"}
     for source in config.sources.values():
         if source_name not in (None, source.name):
             continue
-        origin = layer[found.origins[source.name]]
-        emit(f"来源 {source.name}（{source.type}，数据：{origin}）")
+        origin = lineup.origin_text(source.type, found.origins[source.name])
+        data = f"：{origin}" if origin is not None else ""
+        emit(f"来源 {source.name}（类型 {source.type}）{data}")
         # 模型一行以两个空格加模型引用起头，补全脚本按这个形状抽取模型引用
         for m in (m for m in models if m.source == source.name):
             parts = [f"  {m.ref}", m.name]
             if m.context is not None:
-                parts.append(f"上下文 {m.context}")
+                parts.append(f"输入上限 {m.context}")
             parts.append(_efforts_text(m.efforts))
             if m.intelligence is not None:
                 parts.append(f"AA {m.intelligence}")
@@ -359,6 +376,17 @@ def _models(args: list[str]) -> int:
                 if mapping:
                     text = " ".join(f"{a}→{b}" for a, b in mapping.items())
                     emit(f"      换算：{text}")
+    if unusable:
+        # 这一组的行以“两个空格加短横”起头，补全脚本的抽取规则不会匹配它们
+        emit(f"不可用（输入上限不足 {lineup.MIN_INPUT} 或者取不到）：")
+        for item in unusable:
+            parts = [f"  - {item.model.ref}", lineup.unusable_text(item)]
+            roles = _role_text(
+                _roles(chosen, item.model.ref), _in_menu(chosen, item.model)
+            )
+            if roles:
+                parts.append(roles)
+            emit("  ".join(parts))
     for ref in found.missing:
         emit(f"[!] {ref} 不在网关的清单里")
     return 0
@@ -367,7 +395,7 @@ def _models(args: list[str]) -> int:
 def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     source = config.sources[name]
     if source.type not in GENERIC_TYPES:
-        raise UsageError(f"--upstream 只用于通用来源，{name!r} 是 {source.type} 类")
+        raise UsageError(f"--upstream 只用于通用来源，{name!r} 是 {source.type} 类来源")
     key = keys.read_source_key(name)
     if key is None:
         raise KeyFileError(
@@ -430,8 +458,8 @@ def _profile(args: list[str]) -> int:
             dropped = pending.model
             pending.drop()
         if dropped is not None:
-            emit(f"已去掉会话里还没有读出的保存 {dropped}")
-        emit("已删去全部 profile 记住的主模型，下一次各从 main 开始")
+            emit(f"已删去会话里还没有读出的已保存主模型 {dropped}")
+        emit("已删去全部 profile 记住的主模型，下一次启动时各 profile 都从 main 开始")
         return 0
     config = _config()
     with view.pending_save() as pending:
@@ -454,7 +482,7 @@ def _profile(args: list[str]) -> int:
         if record is not None:
             profiles.forget(name)
     if dropped is not None:
-        emit(f"已去掉会话里还没有读出的保存 {dropped}")
+        emit(f"已删去会话里还没有读出的已保存主模型 {dropped}")
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
@@ -471,8 +499,8 @@ def _key(args: list[str]) -> int:
     source = _source(config, name)
     if source.type not in GENERIC_TYPES:
         raise UsageError(
-            f"{name!r} 是订阅来源，不用 key",
-            f"订阅来源用 claudex login {name} 登录",
+            f"{name!r} 是订阅来源，不需要 key",
+            f"订阅来源使用 claudex login {name} 登录",
         )
     keys.write_source_key(name, sys.stdin.read())
     emit(f"已写入 {paths.source_key_file(name)}")
@@ -488,7 +516,8 @@ def _login(args: list[str]) -> int:
     source = _source(config, name)
     if source.type not in SUBSCRIPTION_TYPES:
         raise UsageError(
-            f"{name!r} 是通用来源，不用登录", f"通用来源用 claudex key set {name}"
+            f"{name!r} 是通用来源，不需要登录",
+            f"通用来源使用 claudex key set {name} 写入 key",
         )
     for directory in (paths.data_dir(), paths.auth_dir()):
         if not directory.is_dir():
@@ -530,7 +559,7 @@ def _gateway(args: list[str]) -> int:
         _flags(rest, ())
         config = _config()
         running = process.ensure_running(config, lineup.static_metadata(config))
-        state = "已拉起" if running.started else "已在运行"
+        state = "已启动" if running.started else "已在运行"
         emit(f"网关{state}，端口 {running.port}")
         return 0
     if action in ("stop", "restart"):
@@ -539,11 +568,16 @@ def _gateway(args: list[str]) -> int:
         if not _confirm("这会切断正在经网关工作的会话，继续吗？", flags):
             note("claudex：已取消")
             return 1
+        # stop 报错（例如端口上的网关不是 claudex 启动的）时 restart 随之中止
         stopped = process.stop(config)
         emit("网关已停止" if stopped else "网关没有在运行")
         if action == "restart":
             running = process.ensure_running(config, lineup.static_metadata(config))
-            emit(f"网关已拉起，端口 {running.port}")
+            if not running.started:
+                # 两步之间另一个 claudex 抢先启动了网关，这里沿用了它
+                emit(f"网关已在运行，没有重启，端口 {running.port}")
+                return 1
+            emit(f"网关已启动，端口 {running.port}")
         return 0
     if action == "status":
         _flags(rest, ())
@@ -558,8 +592,8 @@ def _gateway(args: list[str]) -> int:
             and status.running_version != status.installed_version
         ):
             emit(
-                "运行中的不是已安装的版本；运行 claudex gateway restart 换成已安装的"
-                "版本，这会切断正在经网关工作的会话"
+                "运行中的网关不是已安装的版本；运行 claudex gateway restart "
+                "换成已安装的版本，这会切断正在经网关工作的会话"
             )
         pid = f"（进程 {status.pid}）" if status.pid is not None else ""
         emit(f"进程：{'运行中' if status.running else '没有运行'}{pid}")
@@ -602,11 +636,20 @@ def _percent(fraction: float) -> str:
     return f"{fraction * 100:.0f}%"
 
 
-def _window_text(window: quota.QuotaWindow) -> str:
+def _moment(epoch: int) -> str:
+    return time.strftime("%m-%d %H:%M", time.localtime(epoch))
+
+
+def _window_text(window: quota.QuotaWindow, read_at: int | None) -> str:
+    """一个窗口的一行。重置时刻已经过去时写“已过期（记于 <时刻>）”：记下的时刻
+    取窗口自己的 `recorded_at`（逐模型信号的观测时刻），否则取来源的读取时刻。"""
+    if window.expired(time.time()):
+        recorded = window.recorded_at if window.recorded_at is not None else read_at
+        when = f"（记于 {_moment(recorded)}）" if recorded is not None else ""
+        return f"{window.label} 已过期{when}"
     text = f"{window.label} 已用 {_percent(window.used_fraction)}"
     if window.resets_at is not None:
-        moment = time.strftime("%m-%d %H:%M", time.localtime(window.resets_at))
-        text += f"（{moment} 重置）"
+        text += f"（{_moment(window.resets_at)} 重置）"
     return text
 
 
@@ -628,16 +671,17 @@ def _quota(args: list[str]) -> int:
     if not snapshot.items:
         emit("配置里没有带额度的来源")
     for item in snapshot.items.values():
-        emit(f"来源 {item.source}（{item.source_type}）")
+        emit(f"来源 {item.source}（类型 {item.source_type}）")
         for window in item.windows:
-            emit(f"  {_window_text(window)}")
+            emit(f"  {_window_text(window, item.read_at)}")
         if item.credits is not None:
             emit(f"  credits {item.credits:g}")
-        for model_id, windows in item.images:
-            texts = "；".join(_window_text(w) for w in windows)
-            emit(f"  图像 {model_id}：{texts}")
+        # 网关从响应头按模型记下的信号，文本模型也有，所以不称“图像”
+        for model_id, windows in item.model_signals:
+            texts = "；".join(_window_text(w, item.read_at) for w in windows)
+            emit(f"  模型 {model_id}：{texts}")
         for bucket in item.buckets:
-            emit(f"  {_window_text(bucket.window)}")
+            emit(f"  {_window_text(bucket.window, item.read_at)}")
         if item.balance is not None:
             emit(f"  余额 ${item.balance:.2f}")
         if item.failure is not None:
@@ -678,14 +722,18 @@ def _probe(args: list[str]) -> int:
         emit(f"  工具调用：{_yes_no(result.tools)}")
         if result.efforts:
             texts = " ".join(
-                f"{level}:{_yes_no(ok)}" for level, ok in result.efforts.items()
+                f"{level}：{_yes_no(ok)}" for level, ok in result.efforts.items()
             )
             emit(f"  推理档位：{texts}")
         if result.efforts_note is not None:
             emit(f"  {result.efforts_note}")
-        emit(f"  图片输入：{_yes_no(result.image)}")
+        # 只说明上游没有拒绝带图片的请求，不说明上游读到了图片（设计 0.5 1.3）
+        if result.image is None:
+            emit("  带图片的请求：没有检验")
+        else:
+            emit(f"  上游{'' if result.image else '不'}接受带图片的请求")
         if result.suggestion:
-            emit("  可以写进 claudex.toml 的取值：")
+            emit("  可以写入 claudex.toml 的取值：")
             for line in result.suggestion:
                 emit(f"    {line}")
     return 0
@@ -712,10 +760,13 @@ def _help(args: list[str]) -> int:
     emit("  claudex <命令> [参数]")
     emit("")
     emit("启动选项：")
-    emit("  --profile <名>   这一次用这个 profile；不写时用默认的 profile")
-    emit("  --model <级别名或模型引用>   主模型取这一次这个级别上的模型，或者这个模型")
+    emit("  --profile <名>   这一次使用这个 profile；不写时使用默认的 profile")
+    emit(
+        "  --model <级别名或模型引用>   主模型采用这一次这个级别上的模型，"
+        "或者采用这个模型"
+    )
     emit("  --fable|--opus|--sonnet|--haiku <模型引用>   这个级别换成所给的模型")
-    emit("  --all <模型引用>   四个级别与主模型都取这个模型")
+    emit("  --all <模型引用>   四个级别与主模型都采用这个模型")
     emit("  --fast   对 Codex 来源的请求使用 Fast")
     emit("")
     emit("命令：")
@@ -764,7 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _launch(args)
         close = difflib.get_close_matches(first, list(COMMANDS), n=3)
         similar = f"；相近的命令：{'、'.join(close)}" if close else ""
-        raise UsageError(f"不认识的命令或选项 {first}{similar}", LAUNCH_HINT)
+        raise UsageError(f"无法识别的命令或选项 {first}{similar}", LAUNCH_HINT)
     except ClaudexError as error:
         return report(error)
 

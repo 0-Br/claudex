@@ -132,7 +132,7 @@ DATA: dict[str, object] = {
 
 @pytest.fixture
 def running(fake_gateway: FakeGateway, roots: Roots) -> Iterator[tuple[int, Path]]:
-    """以一份 v8 配置拉起假网关，返回端口与配置文件；用例结束时结束进程。"""
+    """以一份 v8 配置启动假网关，返回端口与配置文件；用例结束时结束进程。"""
     port = free_port()
     config_file = paths.gateway_config_file()
     document = v8_config(

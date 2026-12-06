@@ -1,9 +1,10 @@
 """对模型能力的探测（设计 §11）。
 
 经网关向每个模型发出几个极小的请求，检验四项：能否应答、工具调用、各推理档位是否
-被接受、图片输入；“被接受”只说明上游没有报错。档位集合已知的通用来源的模型有网关
+被接受、上游是否接受带图片的请求；“被接受”只说明上游没有报错，不说明上游读到了
+图片。一个模型的请求失败时只跳过这个模型，网关不健康时整批中止。档位集合已知的通用来源的模型有网关
 的改写规则在，不受支持的档位到不了上游，所以只检验受支持的各档，并在结果里写明。
-结果之后给出可以写进 `[models]` 的取值。
+结果之后给出可以写入 `[models]` 的取值。
 """
 
 import json
@@ -16,8 +17,11 @@ from claudex.config import GENERIC_TYPES, Config, parse_ref
 from claudex.effort import LEVELS, EffortLevel
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
-from claudex.output import ConfigError, UsageError
+from claudex.output import ConfigError, GatewayError, UsageError
 
+# 发给模型的请求的超时，单位秒；管理接口照旧用客户端缺省的超时。实测经网关送入约
+# 87.6 万 token 的请求，首字用了约 15 秒（2026-12-05），探测的请求小得多
+PROBE_TIMEOUT = 120.0
 MAX_TOKENS = 32
 HTTP_OK = 200
 ERROR_TEXT_LIMIT = 200
@@ -45,7 +49,7 @@ class ProbeResult:
 
     `reply` 为假时其余各项没有检验：`tools` 与 `image` 为 None，`efforts` 为空。
     `efforts` 是检验过的档位到是否被接受；`efforts_note` 说明没有检验全部五档的原因。
-    `error` 是应答失败时的状态码与上游的消息；`suggestion` 是可以写进配置的几行。
+    `error` 是应答失败时的状态码与上游的消息；`suggestion` 是可以写入配置的几行。
     """
 
     ref: str
@@ -99,29 +103,77 @@ def _suggestion(
     return (f'[models."{ref}"]', *lines) if lines else ()
 
 
+def _require_healthy(health: GatewayClient, ref: str) -> None:
+    """一个模型的请求失败之后检查网关；不健康时整批中止（设计 0.5 1.3 第 2 条）。"""
+    if not health.healthy():
+        raise GatewayError(
+            f"探测 {ref} 的请求失败之后，网关的健康检查没有通过，探测中止",
+            "运行 claudex gateway status 查看网关，恢复之后再探测",
+        )
+
+
+def _skipped(error: GatewayError) -> str:
+    return f"请求失败：{error.message}；网关仍然健康，跳过这个模型其余的检验"
+
+
 def _probe_one(
-    client: GatewayClient, config: Config, ref: str, found: lineup.Lineup
+    client: GatewayClient,
+    health: GatewayClient,
+    config: Config,
+    ref: str,
+    found: lineup.Lineup,
 ) -> ProbeResult:
+    """探测一个模型。
+
+    `client` 发给模型的请求（超时 `PROBE_TIMEOUT`），`health` 做健康检查。一个请求
+    失败（超时、连接中断、上游报错）之后检查网关：健康就把失败记在这个模型的结果里、
+    跳过它其余的检验；不健康就抛 `GatewayError`，整批中止。
+    """
     source_name, upstream = parse_ref(ref)
     source = config.sources[source_name]
-    model = found.get(ref)
+    # 不可用的模型照样可以探测，元数据取它在不可用记录里的一份（设计 1.1 第 7 条）
+    item = found.unusable.get(ref)
+    model = item.model if item is not None else found.get(ref)
     gateway_id = model.gateway_id if model else lineup.gateway_id_for(source, upstream)
-    status, text = client.messages(_base(gateway_id))
+    try:
+        status, text = client.messages(_base(gateway_id))
+    except GatewayError as error:
+        _require_healthy(health, ref)
+        return ProbeResult(ref, gateway_id, reply=False, error=_skipped(error))
     if status != HTTP_OK:
+        _require_healthy(health, ref)
         return ProbeResult(
             ref, gateway_id, reply=False, error=_error_text(status, text)
         )
+    try:
+        return _checks(client, ref, gateway_id, model, source.type)
+    except GatewayError as error:
+        _require_healthy(health, ref)
+        return ProbeResult(ref, gateway_id, reply=True, error=_skipped(error))
+
+
+def _checks(
+    client: GatewayClient,
+    ref: str,
+    gateway_id: str,
+    model: lineup.Model | None,
+    source_type: str,
+) -> ProbeResult:
+    """应答正常之后的三项检验：工具调用、各推理档位、带图片的请求。"""
     tools = _accepted(client, {**_base(gateway_id), "tools": [PROBE_TOOL]})
     known = model.efforts if model is not None else None
     note = None
     levels: tuple[EffortLevel, ...] = LEVELS
     if known == ():
-        levels, note = (), "配置里写了 efforts = []，网关不向上游发送档位，没有检验"
-    elif known and source.type in GENERIC_TYPES:
+        levels, note = (
+            (),
+            "配置里写了 efforts = []，网关不向上游发送档位，因此没有检验",
+        )
+    elif known and source_type in GENERIC_TYPES:
         levels = known
         note = (
             "档位集合已知，其余各档已被网关的规则改写、到不了上游；要重新检验全部五档，"
-            "先在 [models] 里把 efforts 写成全部五档"
+            "先在 [models] 里将 efforts 写成全部五档"
         )
     efforts: dict[EffortLevel, bool] = {}
     for level in levels:
@@ -154,7 +206,7 @@ def _probe_one(
         efforts=efforts,
         efforts_note=note,
         image=image,
-        suggestion=_suggestion(ref, source.type, efforts, image),
+        suggestion=_suggestion(ref, source_type, efforts, image),
     )
 
 
@@ -171,7 +223,7 @@ def probe(config: Config, refs: Sequence[str]) -> list[ProbeResult]:
     异常
     ----------
     UsageError
-        引用的写法不对，或者指向配置里没有的来源。
+        引用的写法不正确，或者指向配置里没有的来源。
     GatewayError
         网关拉不起来或者连不上。
     """
@@ -183,8 +235,11 @@ def probe(config: Config, refs: Sequence[str]) -> list[ProbeResult]:
         if source_name not in config.sources:
             raise UsageError(f"引用 {ref!r} 指向配置里没有的来源 {source_name!r}")
     process.ensure_running(config, lineup.static_metadata(config))
+    client_key, management_key = keys.read_client_key(), keys.read_management_key()
+    # 管理接口与健康检查照旧用客户端缺省的超时，发给模型的请求另用一个客户端
+    health = GatewayClient(config.port, client_key, management_key)
     client = GatewayClient(
-        config.port, keys.read_client_key(), keys.read_management_key()
+        config.port, client_key, management_key, timeout=PROBE_TIMEOUT
     )
-    found = lineup.build_lineup(config, client)
-    return [_probe_one(client, config, ref, found) for ref in refs]
+    found = lineup.build_lineup(config, health)
+    return [_probe_one(client, health, config, ref, found) for ref in refs]

@@ -7,6 +7,7 @@
 import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,8 +15,16 @@ from claudex import cli, doctor, lineup, paths, profiles, view
 from claudex.config import load_config
 from claudex.doctor import Finding
 from claudex.gateway import process
-from conftest import FakeGateway, MainClaude, Roots, free_port, install_version
-from fake_gateway import credential, definition
+from conftest import (
+    FakeGateway,
+    MainClaude,
+    Roots,
+    copied_version,
+    free_port,
+    install_version,
+    point_link,
+)
+from fake_gateway import DATA_NAME, LOG_NAME, cooldown, credential, definition
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -38,7 +47,7 @@ models = ["model-h"]
 
 [models."oa/model-h"]
 efforts = ["low", "high"]
-context = 90000
+context = 1000000
 
 [profiles.main]
 main = "sub/model-a"
@@ -52,7 +61,7 @@ menu = ["sub", "oa"]
 
 def _defs() -> dict[str, object]:
     return {
-        "definitions": {"codex": [definition("model-a", context_length=400000)]},
+        "definitions": {"codex": [definition("model-a", context_length=1000000)]},
         "credentials": [credential("codex", "1", "user@example.invalid")],
     }
 
@@ -213,7 +222,7 @@ def test_generated_files_permission_fixed(
 
 
 def test_missing_source_key_used_by_default(ready: Path, roots: Roots) -> None:
-    """oa/model-h 占 haiku 级：它的来源缺 key 会拦下启动，记 fail。"""
+    """oa/model-h 占 haiku 级别：它的来源缺 key 会拦下启动，记 fail。"""
     (roots.config / "keys" / "oa.key").unlink()
     findings = _of(_run(ready), "key 与登录")
     assert any(f.level == "fail" and "oa" in f.message for f in findings)
@@ -240,6 +249,262 @@ def test_missing_subscription_credential(
     assert any(
         f.level == "warn" and "claudex login sub" in (f.fix or "") for f in findings
     )
+
+
+def _with_credentials(fake_gateway: FakeGateway, *files: dict[str, object]) -> None:
+    fake_gateway.set_data({**_defs(), "credentials": list(files)})
+
+
+def _sub_findings(ready: Path) -> list[Finding]:
+    return [
+        f
+        for f in _of(_run(ready), "key 与登录")
+        if "来源 sub" in f.message or "sub 的凭据" in f.message
+    ]
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"disabled": True, "status": "disabled"},
+        {"status": "disabled"},
+        {"requires_sign_in": True, "unavailable": True, "status": "error"},
+    ],
+)
+def test_credential_unusable_is_fail(
+    ready: Path, fake_gateway: FakeGateway, state: dict[str, Any]
+) -> None:
+    """停用或需要重新登录：记问题，指向重新登录。"""
+    _with_credentials(
+        fake_gateway, credential("codex", "1", "u@example.invalid", **state)
+    )
+    findings = _sub_findings(ready)
+    assert any(
+        f.level == "fail" and "claudex login sub" in (f.fix or "") for f in findings
+    )
+    assert not any(f.level == "ok" for f in findings)
+
+
+def test_credential_cooling_is_warn(ready: Path, fake_gateway: FakeGateway) -> None:
+    """冷却中只记提醒，不使诊断以失败结束。"""
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid", cooldowns=[cooldown()]),
+    )
+    findings = _sub_findings(ready)
+    assert any(f.level == "warn" and "冷却" in f.message for f in findings)
+    assert "fail" not in {f.level for f in findings}
+
+
+def test_credential_quota_blocked_is_warn(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    _with_credentials(
+        fake_gateway, credential("codex", "1", "u@example.invalid", quota_blocked=True)
+    )
+    findings = _sub_findings(ready)
+    assert any(f.level == "warn" and "冷却" in f.message for f in findings)
+    assert "fail" not in {f.level for f in findings}
+
+
+def test_credential_one_usable_is_enough(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """同一类有几份凭据：有一份可用就算来源可用，停用的那份记提醒。"""
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid", disabled=True, status="disabled"),
+        credential("codex", "2", "v@example.invalid"),
+    )
+    findings = _sub_findings(ready)
+    assert "fail" not in {f.level for f in findings}
+    assert any(f.level == "ok" for f in findings)
+    assert any(f.level == "warn" and "停用" in f.message for f in findings)
+
+
+def test_credential_error_is_warn_not_usable(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """错误状态的凭据：记提醒并附上 status_message；它不算可用，没有 ok 的行。"""
+    _with_credentials(
+        fake_gateway,
+        credential(
+            "codex",
+            "1",
+            "u@example.invalid",
+            status="error",
+            unavailable=True,
+            status_message="token expired",
+        ),
+    )
+    findings = _sub_findings(ready)
+    errored = [f for f in findings if "凭据处于错误状态" in f.message]
+    assert [f.level for f in errored] == ["warn"]
+    assert "token expired" in errored[0].message
+    # 这一份只记提醒；来源因此没有可用的凭据，由汇总的一行记问题
+    fails = [f for f in findings if f.level == "fail"]
+    assert [f.message.split("：")[0] for f in fails] == ["来源 sub 没有可用的凭据"]
+    assert not any(f.level == "ok" for f in findings)
+
+
+def test_credential_error_beside_usable_is_warn(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid", status="error"),
+        credential("codex", "2", "v@example.invalid"),
+    )
+    findings = _sub_findings(ready)
+    assert any(f.level == "warn" and "凭据处于错误状态" in f.message for f in findings)
+    assert any(f.level == "ok" for f in findings)
+    assert "fail" not in {f.level for f in findings}
+
+
+def test_credential_disabled_shows_status_message(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    _with_credentials(
+        fake_gateway,
+        credential(
+            "codex",
+            "1",
+            "u@example.invalid",
+            disabled=True,
+            status="disabled",
+            status_message="disabled (invalid grant)",
+        ),
+    )
+    findings = _sub_findings(ready)
+    assert any(
+        f.level == "fail" and "disabled (invalid grant)" in f.message for f in findings
+    )
+
+
+def test_credential_only_errors_used_is_fail(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """来源只有错误状态的凭据、被五个位置用到：来源没有可用的凭据，记问题。"""
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid", status="error"),
+    )
+    findings = _sub_findings(ready)
+    assert any(
+        f.level == "fail"
+        and "没有可用的凭据" in f.message
+        and "claudex login sub" in (f.fix or "")
+        for f in findings
+    )
+
+
+def _add_unused_antigravity(ready: Path) -> None:
+    ready.write_text(
+        ready.read_text(encoding="utf-8") + '\n[sources.ag]\ntype = "antigravity"\n',
+        encoding="utf-8",
+    )
+
+
+def test_credential_only_errors_unused_source_is_warn(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """没有被五个位置用到的订阅来源只有错误状态的凭据：汇总一行只记提醒。"""
+    _add_unused_antigravity(ready)
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid"),
+        credential("antigravity", "2", "v@example.invalid", status="error"),
+    )
+    findings = [f for f in _of(_run(ready), "key 与登录") if "来源 ag" in f.message]
+    assert any("没有可用的凭据" in f.message for f in findings)
+    assert {f.level for f in findings} == {"warn"}
+
+
+def test_credential_sign_in_unused_source_is_fail(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """单份需要重新登录、来源没有别的可用凭据：记问题，不论来源是否被五个位置用到；
+    这时不另出“没有可用的凭据”一行。"""
+    _add_unused_antigravity(ready)
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid"),
+        credential("antigravity", "2", "v@example.invalid", requires_sign_in=True),
+    )
+    findings = [f for f in _of(_run(ready), "key 与登录") if "来源 ag" in f.message]
+    assert any(f.level == "fail" and "需要重新登录" in f.message for f in findings)
+    assert not any("没有可用的凭据" in f.message for f in findings)
+
+
+def test_credential_disabled_used_without_summary(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """被用到的来源全部停用：逐份记问题，不另出汇总一行。"""
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid", disabled=True, status="disabled"),
+    )
+    findings = _sub_findings(ready)
+    assert any(f.level == "fail" and "已被网关停用" in f.message for f in findings)
+    assert not any("没有可用的凭据" in f.message for f in findings)
+
+
+def test_subscription_without_models_unused_is_warn(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """凭据可用而订阅来源在网关里没有模型、没有被五个位置用到：记提醒。"""
+    _add_unused_antigravity(ready)
+    _with_credentials(
+        fake_gateway,
+        credential("codex", "1", "u@example.invalid"),
+        credential("antigravity", "2", "v@example.invalid"),
+    )
+    findings = [f for f in _of(_run(ready), "key 与登录") if "来源 ag" in f.message]
+    assert any(f.level == "warn" and "没有任何模型" in f.message for f in findings)
+    assert "fail" not in {f.level for f in findings}
+
+
+def test_credential_tos_appeal_link_never_printed(
+    ready: Path,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """上游以违反服务条款为由停用：写明原因与申诉入口在哪里，链接本身不出现。"""
+    marker = "APPEAL-MARKER-7f3a"
+    _with_credentials(
+        fake_gateway,
+        credential(
+            "codex",
+            "1",
+            "u@example.invalid",
+            disabled=True,
+            status="disabled",
+            status_message="tos_violation",
+            tos_appeal_url=f"https://example.invalid/appeal?id={marker}",
+        ),
+    )
+    findings = _sub_findings(ready)
+    assert any(f.level == "fail" and "服务条款" in f.message for f in findings)
+    assert marker not in _text(_run(ready))
+    capsys.readouterr()
+    cli.main(["doctor", "--json"])
+    cli.main(["doctor"])
+    captured = capsys.readouterr()
+    assert marker not in captured.out + captured.err
+    for root in (roots.state, roots.cache):
+        for path in root.rglob("*"):
+            if path.is_file() and path.name != DATA_NAME and path.name != LOG_NAME:
+                assert marker.encode() not in path.read_bytes(), path
+
+
+def test_subscription_without_models_is_fail(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """凭据可用而这个订阅来源在网关的清单里没有模型：被五个位置用到记问题。"""
+    fake_gateway.set_data({**_defs(), "hidden": ["model-a"]})
+    findings = _sub_findings(ready)
+    assert any(f.level == "fail" and "没有任何模型" in f.message for f in findings)
 
 
 def test_stray_key_file_reported_not_removed(ready: Path, roots: Roots) -> None:
@@ -337,6 +602,34 @@ def test_installed_v8_not_restarted_points_to_restart(
     )
 
 
+def test_gateway_without_record_found_is_warn(ready: Path, roots: Roots) -> None:
+    """网关健康而没有进程记录，按身份找得到它：记提醒，指向 restart。"""
+    cfg = load_config(ready)
+    process.stop(cfg)
+    point_link(paths.gateway_link(), copied_version(roots.gateway_versions, "8.1.1-c"))
+    process.ensure_running(cfg, lineup.static_metadata(cfg))
+    paths.gateway_pid_file().unlink()
+    findings = _of(_run(ready), "网关")
+    assert any(
+        f.level == "warn"
+        and "没有进程记录" in f.message
+        and "claudex gateway restart" in f.message
+        for f in findings
+    )
+    assert "fail" not in {f.level for f in findings}
+
+
+def test_gateway_without_record_foreign_is_fail(ready: Path) -> None:
+    """网关健康而找不到身份相符的进程：记问题，端口上的网关不是 claudex 启动的。"""
+    paths.gateway_pid_file().unlink()
+    findings = _of(_run(ready), "网关")
+    port = load_config(ready).port
+    assert any(
+        f.level == "fail" and f"端口 {port} 上的网关不是 claudex 启动的" in f.message
+        for f in findings
+    )
+
+
 def test_gateway_not_running_is_info(ready: Path) -> None:
     process.stop(load_config(ready))
     findings = _run(ready)
@@ -379,13 +672,147 @@ def test_without_fix_writes_no_cache(ready: Path) -> None:
 def test_models_section(ready: Path) -> None:
     text = ready.read_text(encoding="utf-8")
     ready.write_text(
-        text + '\n[models."sub/model-zz"]\ncontext = 1000\n', encoding="utf-8"
+        text + '\n[models."sub/model-zz"]\ncontext = 1000000\n', encoding="utf-8"
     )
     findings = _of(_run(ready), "模型")
     joined = _text(findings)
     assert any(f.level == "warn" and "sub/model-zz" in f.message for f in findings)
-    assert "oa/model-h" in joined  # 压缩窗口小于 100000 而没有写
-    assert "数据出自" in joined
+    # 数据来源一行按来源类型写；openai 类来源没有外部数据，不写这一行
+    assert "来源 sub 的模型定义取自网关" in joined
+    assert "来源 oa" not in joined
+
+
+def _with_unusable(ready: Path) -> None:
+    """haiku 用的 oa/model-h 写小的 context；oa/model-m 只经 menu 用到；extra/model-u
+    没有被任何 profile 用到。后两个都没有写 context。"""
+    text = ready.read_text(encoding="utf-8")
+    text = text.replace("context = 1000000", "context = 200000")
+    text = text.replace('models = ["model-h"]', 'models = ["model-h", "model-m"]')
+    text = text.replace('menu = ["sub", "oa"]', 'menu = ["sub", "oa", "oa/model-m"]')
+    text += (
+        '\n[sources.extra]\ntype = "anthropic"\n'
+        'base_url = "https://example.invalid/anthropic"\nmodels = ["model-u"]\n'
+    )
+    ready.write_text(text, encoding="utf-8")
+
+
+def test_models_unusable_levels(ready: Path) -> None:
+    """不可用的模型各报一行：被五个位置用到记问题，只在 menu 里或者没被用到记提醒。"""
+    _with_unusable(ready)
+    findings = _of(_run(ready), "模型")
+    by_ref = {
+        ref: [f for f in findings if ref in f.message and "不可用" in f.message]
+        for ref in ("oa/model-h", "oa/model-m", "extra/model-u")
+    }
+    (used,) = by_ref["oa/model-h"]
+    assert used.level == "fail"
+    assert "200000" in used.message
+    assert "context" in (used.fix or "")
+    assert [f.level for f in by_ref["oa/model-m"]] == ["warn"]
+    assert [f.level for f in by_ref["extra/model-u"]] == ["warn"]
+    joined = _text(findings)
+    # [models] 里的条目指向不可用的模型：不报“不在清单里”，不建议删去这一节
+    assert "不在清单里" not in joined
+    assert "删去这一节" not in joined
+    assert "上下文长度" not in joined
+
+
+def test_openrouter_without_catalog_cache_is_info(ready: Path) -> None:
+    """没有 OpenRouter 目录的缓存：这一次的数据源缺席，不记问题，不建议写 context。"""
+    text = ready.read_text(encoding="utf-8")
+    text = text.replace('haiku = "oa/model-h"', 'haiku = "or/vendor/model-c"')
+    text += '\n[sources.or]\ntype = "openrouter"\nmodels = ["vendor/model-c"]\n'
+    ready.write_text(text, encoding="utf-8")
+    assert not paths.openrouter_cache_file().exists()
+    findings = _run(ready)
+    about = [
+        f
+        for f in [*_of(findings, "模型"), *_of(findings, "profile")]
+        if "or/vendor/model-c" in f.message
+    ]
+    assert about
+    assert {f.level for f in about} <= {"info", "ok"}
+    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+    assert not any("context" in (f.fix or "") for f in about)
+
+
+def test_listed_subscription_model_without_cache_is_info(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    """网关没有运行、订阅来源列明而不在定义缓存里的模型：记说明，不记问题。"""
+    del fake_gateway
+    text = ready.read_text(encoding="utf-8")
+    text = text.replace(
+        '[sources.sub]\ntype = "codex"\n',
+        '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n',
+    )
+    text = text.replace('opus = "sub/model-a"', 'opus = "sub/model-q"')
+    ready.write_text(text, encoding="utf-8")
+    process.stop(load_config(ready))
+    findings = _run(ready)
+    about = [
+        f
+        for f in [*_of(findings, "模型"), *_of(findings, "profile")]
+        if "sub/model-q" in f.message
+    ]
+    assert about
+    assert {f.level for f in about} == {"info"}
+    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+
+
+def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> None:
+    """网关没有运行、定义缓存存在而其中没有这个 id：记说明。"""
+    text = ready.read_text(encoding="utf-8")
+    text = text.replace(
+        '[sources.sub]\ntype = "codex"\n',
+        '[sources.sub]\ntype = "codex"\nmodels = ["model-a", "model-q"]\n',
+    )
+    text = text.replace('opus = "sub/model-a"', 'opus = "sub/model-q"')
+    ready.write_text(text, encoding="utf-8")
+    _run(ready, fix=True)  # 带 --fix 写出定义缓存，其中只有 model-a
+    assert paths.definitions_cache_file().exists()
+    process.stop(load_config(ready))
+    findings = _run(ready)
+    about = [
+        f
+        for f in [*_of(findings, "模型"), *_of(findings, "profile")]
+        if "sub/model-q" in f.message
+    ]
+    assert about
+    assert {f.level for f in about} == {"info"}
+    assert any("没有取到数据，没有核对输入上限" in f.message for f in about)
+
+
+def test_profile_section_unusable(ready: Path) -> None:
+    _with_unusable(ready)
+    findings = _of(_run(ready), "profile")
+    assert any(
+        f.level == "fail"
+        and "haiku" in f.message
+        and "oa/model-h" in f.message
+        and "不可用" in f.message
+        for f in findings
+    )
+    assert any(
+        f.level == "warn"
+        and "menu" in f.message
+        and "oa/model-m" in f.message
+        and "不可用" in f.message
+        for f in findings
+    )
+    assert "不在清单里" not in _text(findings)
+
+
+def test_models_behaves_as_reminder(ready: Path) -> None:
+    text = ready.read_text(encoding="utf-8").replace(
+        "context = 1000000", 'context = 1000000\nbehaves_as = "claude-model-alpha"'
+    )
+    ready.write_text(text, encoding="utf-8")
+    findings = _of(_run(ready), "模型")
+    assert any(
+        f.level == "warn" and "oa/model-h" in f.message and "behaves_as" in f.message
+        for f in findings
+    )
 
 
 def test_models_unverified_efforts_point_to_probe(
@@ -558,7 +985,7 @@ def test_stranded_directory_mentions_partial_merge(
     (target / "sample.md").write_text("view copy\n", encoding="utf-8")
     findings = _of(_run(ready), "视图")
     (stranded,) = [f for f in findings if f.message.startswith("rules ")]
-    assert "可能已有一部分并进了您的 Claude 配置" in stranded.message
+    assert "可能已有一部分并入了您的 Claude 配置" in stranded.message
     del main_claude
 
 
@@ -589,6 +1016,32 @@ def _restore(main_claude: MainClaude, document: dict[str, object]) -> bytes:
     original = path.read_bytes()
     path.write_text(json.dumps(document), encoding="utf-8")
     return original
+
+
+def test_main_settings_model_of_unusable_model(
+    ready: Path, main_claude: MainClaude
+) -> None:
+    """用户设置的 model 是一个不可用模型的网关 id：这一行照样报出。"""
+    ready.write_text(
+        ready.read_text(encoding="utf-8").replace("context = 1000000", ""),
+        encoding="utf-8",
+    )
+    path = main_claude.dir / "settings.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["model"] = "oa/model-h"
+    original = _restore(main_claude, doc)
+    try:
+        findings = _run(ready)
+    finally:
+        path.write_bytes(original)
+    assert any(
+        "oa/model-h" in f.message and "不可用" in f.message
+        for f in _of(findings, "模型")
+    )
+    assert any(
+        f.level == "warn" and "用户设置里的 model 是网关里的模型 id" in f.message
+        for f in _of(findings, "视图")
+    )
 
 
 def test_main_settings_model_and_project_keys(

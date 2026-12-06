@@ -26,9 +26,11 @@
   `definitions`（通道名到模型定义列表），`hidden`（不出现在 `/v1/models` 里的 id），
   `credentials`（凭据清单的 `files`），`api_calls`（代发请求的应答，按
   `auth_index` 与 `url` 匹配，`header` 可以写成字符串或字符串列表），`messages`
-  （按模型 id 指定 `/v1/messages` 的状态码与应答），`rejections`（按模型 id 列出以
-  400 拒绝的特性：`tools`、`image`、`effort:<档位>`），`unhealthy`（为真时
-  `/v1/models` 一律 503），`start_delay`（开始监听之前等待的秒数）。
+  （按模型 id 指定 `/v1/messages` 的状态码与应答 `status`、`body`，以及应答之前
+  等待的秒数 `delay`；只写 `delay` 时等待之后给出缺省的应答；`truncate` 为真时
+  应答体写到一半就关闭连接，状态码取 `status`），`rejections`（按
+  模型 id 列出以 400 拒绝的特性：`tools`、`image`、`effort:<档位>`），`unhealthy`
+  （为真时 `/v1/models` 一律 503），`start_delay`（开始监听之前等待的秒数）。
 - 配置文件旁边的 `fake-gateway-requests.jsonl` 每行记一个事件：启动时记 `event`、
   `pid`、`argv`、`cwd`、`writable_path`、`umask`；每个请求记 `method`、`path`、
   `auth`（`client`、`management` 或 `none`）与 JSON 请求体，不记请求头的值；
@@ -93,7 +95,7 @@ def definition(
     model_id: str,
     *,
     display_name: str | None = None,
-    context_length: int | None = 200000,
+    context_length: int | None = 1000000,
     levels: list[str] | None = None,
     thinking: dict[str, object] | bool | None = True,
     inputs: list[str] | None = None,
@@ -134,18 +136,56 @@ def credential(
     signals: dict[str, str] | None = None,
     model_quotas: dict[str, object] | None = None,
     status: str = "active",
+    status_message: str = "",
+    disabled: bool = False,
+    unavailable: bool = False,
+    requires_sign_in: bool = False,
+    quota_blocked: bool = False,
+    cooldowns: list[dict[str, object]] | None = None,
+    tos_appeal_url: str | None = None,
 ) -> dict[str, object]:
-    """凭据清单里的一项；`signals` 的键是上游的响应头名。"""
+    """凭据清单里的一项，形状照网关 v8 的 `buildAuthFileEntryLocked`。
+
+    `signals` 的键是上游的响应头名。与状态有关的键：`status` 取 unknown、active、
+    pending、refreshing、error、disabled 之一；`disabled`、`unavailable`、
+    `requires_sign_in`、`quota_blocked` 是布尔；`cooldowns` 是冷却视图的列表（网关
+    以 home 模式运行时为 null，这里不模拟）；`tos_appeal_url` 只在上游以违反服务
+    条款为由停用凭据之后出现。读数见项目档案“CLIProxyAPI v8：claudex 用到的配置与
+    接口”。
+    """
     entry: dict[str, object] = {
         "provider": provider,
+        "type": provider,
         "auth_index": auth_index,
         "account": account,
         "status": status,
+        "status_message": status_message,
+        "disabled": disabled,
+        "unavailable": unavailable,
+        "requires_sign_in": requires_sign_in,
+        "quota_blocked": quota_blocked,
+        "cooldowns": cooldowns if cooldowns is not None else [],
         "quota": {"observed_at": OBSERVED_AT, "signals": signals or {}},
     }
     if model_quotas is not None:
         entry["model_quotas"] = model_quotas
+    if tos_appeal_url is not None:
+        entry["tos_appeal_url"] = tos_appeal_url
     return entry
+
+
+def cooldown(
+    model_key: str = "model-a", *, reason: str = "quota", remaining: int = 60
+) -> dict[str, object]:
+    """冷却视图的一项，形状照网关 v8 的 `CooldownView`：`scope` 是 credential 或
+    model，模型一级带 `model_key`。"""
+    return {
+        "scope": "model",
+        "model_key": model_key,
+        "reason": reason,
+        "retry_at": OBSERVED_AT,
+        "remaining_seconds": remaining,
+    }
 
 
 def v8_config(
@@ -159,7 +199,7 @@ def v8_config(
 ) -> dict[str, object]:
     """一份最小的 v8 布局的网关配置，供不经 claudex 生成配置的测试使用。
 
-    `generic` 与 `anthropic` 是来源名到上游 id 的映射，分别写进
+    `generic` 与 `anthropic` 是来源名到上游 id 的映射，分别写入
     `api-keys.openai-compatibility` 与 `api-keys.claude`。
     """
 
@@ -477,7 +517,22 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
                     },
                 )
                 return
-            if override:
+            delay = override.get("delay")
+            if isinstance(delay, int | float):
+                time.sleep(delay)
+            if override.get("truncate") is True:
+                # 声明的长度大于实际写出的字节，随后关闭连接：读应答体读到一半中断；
+                # 状态码取 `status`（缺省 200），可以模拟报错的应答体被截断
+                status = override.get("status", 200)
+                self.send_response(status if isinstance(status, int) else 500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                self.wfile.write(b'{"id": "msg_')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if "body" in override:
                 status = override.get("status", 200)
                 self._reply(
                     status if isinstance(status, int) else 500, override["body"]

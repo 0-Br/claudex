@@ -664,7 +664,7 @@ def test_pending_save_drop_removes_only_model() -> None:
 
 
 def test_pending_save_drop_keeps_newer_save() -> None:
-    """C4R-3：读出之后另一场会话又保存了别的模型：drop 不删这个新保存。"""
+    """读出之后另一场会话又保存了别的模型：drop 不删这个新保存。"""
     view.sync()
     doc = _view_doc()
     doc["model"] = "gw/first"

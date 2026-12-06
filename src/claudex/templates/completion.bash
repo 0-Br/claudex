@@ -3,7 +3,7 @@
 # key set 与 login 之后的来源名，--profile 与 profile reset 之后的 profile 名，
 # 以及各命令的选项。
 #
-# 用法：在 ~/.bashrc 里写 eval "$(claudex completion bash)"。
+# 用法：在 ~/.bashrc 里写入 eval "$(claudex completion bash)"。
 #
 # 来源名与 profile 名从 claudex.toml 的 [sources.<名>] 与 [profiles.<名>] 表头读出；
 # 模型引用取自 claudex models 的输出：只取模型的各行，即以两个空格加

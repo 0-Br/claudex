@@ -2,7 +2,7 @@
 
 生成的配置使用网关 v8 的布局：监听本机回环与配置的端口，客户端的 key、管理密钥、
 OAuth 凭据目录与缓存库由 claudex 写入；每个有可用 key 的通用来源各一个来源项
-（缺少 key 或者 key 文件的权限、格式不对的来源一律略去，内容与所选的 profile
+（缺少 key 或者 key 文件的权限、格式不正确的来源一律略去，内容与所选的 profile
 无关），模型
 条目的 `thinking.levels` 一律写全五档，推理档位的换算交给 `requests.payload` 的
 规则（规则的内容只出自 `effort.rewrites`）。`gateway.extra.yaml` 按设计 §4.3 并入。
@@ -49,7 +49,7 @@ FAST_RULE: dict[str, object] = {
 
 @dataclass(frozen=True)
 class RenderResult:
-    """生成的网关配置，以及因为缺少可用的 key 而没有写进去的来源。"""
+    """生成的网关配置，以及因为缺少可用的 key 而没有写入的来源。"""
 
     document: dict[str, object]
     skipped_sources: tuple[str, ...]
@@ -61,7 +61,7 @@ class RenderResult:
 
 @dataclass(frozen=True)
 class SyncResult:
-    """`sync` 的结果：这一次是否重写了配置文件，以及没有写进去的来源。"""
+    """`sync` 的结果：这一次是否重写了配置文件，以及没有写入的来源。"""
 
     rewritten: bool
     skipped_sources: tuple[str, ...]
@@ -124,7 +124,7 @@ def _generated(
         try:
             key = keys.read_source_key(source.name)
         except KeyFileError:
-            # key 文件的权限或格式不对的来源一律略去，由诊断报告；这次启动用到它时，
+            # key 文件的权限或格式不正确的来源一律略去，由诊断报告；这次启动用到它时，
             # 启动在生成网关配置之前就已中止（profile 设计 1.4）
             key = None
         if key is None:
@@ -184,7 +184,7 @@ def _check_source_names(extra: Mapping[str, object], config: Config) -> None:
                 raise ConfigError(
                     f"{paths.gateway_extra_file()} 里 api-keys.{group}[{index}] 的 "
                     f"name {name!r} 与 claudex 的来源同名",
-                    "这个来源由 claudex 生成；片段里的项换一个名字，或者删去它",
+                    "这个来源由 claudex 生成；片段里的条目改用另一个名字，或者删去它",
                 )
 
 
@@ -255,14 +255,14 @@ def render(
     返回
     ----------
     RenderResult
-        合并了片段的完整文档，以及缺少 key 而没有写进去的来源。
+        合并了片段的完整文档，以及缺少 key 而没有写入的来源。
 
     异常
     ----------
     ConfigError
         片段不合规则，或者其中的来源项与 claudex 的来源同名。
     KeyFileError
-        本机的两枚 key 读不到。来源的 key 文件缺失或者权限、格式不对时不报错，
+        本机的两枚 key 读不到。来源的 key 文件缺失或者权限、格式不正确时不报错，
         这个来源略去，记进 `skipped_sources`，所以生成的内容与所选的 profile 无关。
     """
     if extra is None:
@@ -351,7 +351,7 @@ def sync(
     返回
     ----------
     SyncResult
-        这一次是否重写，以及缺少 key 而没有写进去的来源。
+        这一次是否重写，以及缺少 key 而没有写入的来源。
 
     异常
     ----------

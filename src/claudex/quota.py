@@ -1,10 +1,10 @@
 """订阅额度与余额的读取与缓存（设计 §10.3）。
 
 Codex 来源的用量窗口与 credits、Antigravity 来源按桶的额度，经网关的管理接口以已存
-的凭据代发请求取得；网关在凭据清单里记下的图像额度信号一并读出。`openrouter` 类
+的凭据代发请求取得；网关在凭据清单里按模型记下的额度信号一并读出。`openrouter` 类
 来源的账户余额直连 OpenRouter 取得。
 
-结果写进状态目录的额度缓存，每个来源带最近一次成功读取的时刻；某个来源失败时
+结果写入状态目录的额度缓存，每个来源带最近一次成功读取的时刻；某个来源失败时
 保留上一次成功的数据，并记下失败的类别与时刻。缓存与输出里没有账户标识与 key。
 同一时刻只有一个刷新：刷新在一把不等待的锁之下进行，拿不到锁时直接返回现有的缓存。
 
@@ -12,7 +12,8 @@ Codex 来源的用量窗口与 credits、Antigravity 来源按桶的额度，经
 `credits` 对象（读其中的 `balance`，数或数字字符串都认）；Antigravity 的
 `groups[].buckets[]`，组带 `displayName`，桶的键是 `bucketId`、`displayName`、
 `remainingFraction`、`resetTime`（ISO）与 `window`（`5h` 或 `weekly`），桶里没有
-模型 id。图像信号里的重置时刻没有读数作依据，取不到时不显示。
+模型 id。逐模型信号里的重置时刻没有读数作依据，取不到时不显示。重置时刻已经过去
+的窗口不交给状态栏。
 """
 
 import contextlib
@@ -25,12 +26,15 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from typing import cast
+from typing import Literal, cast
 
 from claudex import keys, paths
 from claudex.config import Config, Source
 from claudex.gateway.client import GatewayClient
 from claudex.output import ClaudexError, GatewayError
+
+# 网关凭据清单里一项的状态，见 `credential_state`
+type CredentialState = Literal["usable", "cooling", "disabled", "sign_in", "error"]
 
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # 同一个接口的几个域名，依次尝试
@@ -45,12 +49,16 @@ ANTIGRAVITY_USER_AGENT = (
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 QUOTA_TYPES = ("codex", "antigravity", "openrouter")
 REQUEST_TIMEOUT = 15.0
-# 缓存比这更旧时，状态栏在后台拉起一次刷新
+# 缓存比这更旧时，状态栏在后台启动一次刷新
 CACHE_MAX_AGE = 60
 CACHE_FILE_MODE = 0o600
 HTTP_OK = 200
 HTTP_TOO_MANY = 429
 _NAMED_WINDOWS = {"hourly": 3600, "daily": 86_400, "weekly": 604_800}
+# 取不到窗口长度时的标签（设计 0.5 1.7）
+PRIMARY_LABEL = "主窗口"
+SECONDARY_LABEL = "次窗口"
+BUCKET_LABEL = "额度"
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86_400}
 
 
@@ -59,13 +67,19 @@ class QuotaWindow:
     """一个用量窗口。
 
     `used_fraction` 在 0 到 1 之间；`resets_at` 是 epoch 秒，`span_seconds` 是窗口的
-    时长，后两项取不到时为 None。
+    时长，后两项取不到时为 None。`recorded_at` 是这份读数记下的时刻：逐模型的额度
+    信号取信号的观测时刻，其余窗口为 None，记下的时刻取来源的 `read_at`。
     """
 
     label: str
     used_fraction: float
     resets_at: int | None
     span_seconds: int | None
+    recorded_at: int | None = None
+
+    def expired(self, now: float) -> bool:
+        """重置时刻已经过去；取不到重置时刻时不算过期。"""
+        return self.resets_at is not None and self.resets_at <= now
 
 
 @dataclass(frozen=True)
@@ -86,8 +100,9 @@ class SourceQuota:
 
     `read_at` 是最近一次成功读取的时刻；`failure` 与 `failed_at` 是最近一次失败的
     类别与时刻，最近一次成功之后没有失败时为 None。`windows` 是 Codex 的用量窗口，
-    `credits` 是 Codex 的 credits，`images` 是图像型号的额度信号，`buckets` 是
-    Antigravity 的桶，`balance` 是 OpenRouter 的余额（美元）。
+    `credits` 是 Codex 的 credits，`model_signals` 是网关从响应头记下的逐模型额度
+    信号（文本模型也有，不只图像模型），`buckets` 是 Antigravity 的桶，`balance` 是
+    OpenRouter 的余额（美元）。
     """
 
     source: str
@@ -97,7 +112,7 @@ class SourceQuota:
     failed_at: int | None = None
     windows: tuple[QuotaWindow, ...] = ()
     credits: float | None = None
-    images: tuple[tuple[str, tuple[QuotaWindow, ...]], ...] = ()
+    model_signals: tuple[tuple[str, tuple[QuotaWindow, ...]], ...] = ()
     buckets: tuple[Bucket, ...] = ()
     balance: float | None = None
 
@@ -188,7 +203,10 @@ def _codex_windows(body: Mapping[str, object]) -> tuple[QuotaWindow, ...]:
     if not isinstance(rate_limit, dict):
         raise _SourceError("response_invalid")
     windows: list[QuotaWindow] = []
-    for name in ("primary_window", "secondary_window"):
+    for name, fallback in (
+        ("primary_window", PRIMARY_LABEL),
+        ("secondary_window", SECONDARY_LABEL),
+    ):
         raw = cast("dict[str, object]", rate_limit).get(name)
         if not isinstance(raw, dict):
             continue
@@ -199,7 +217,7 @@ def _codex_windows(body: Mapping[str, object]) -> tuple[QuotaWindow, ...]:
         span = _parse_span(window.get("limit_window_seconds"))
         windows.append(
             QuotaWindow(
-                label=_span_label(span, name.split("_")[0]),
+                label=_span_label(span, fallback),
                 used_fraction=max(0.0, min(1.0, used / 100)),
                 resets_at=_parse_time(window.get("reset_at")),
                 span_seconds=span,
@@ -217,10 +235,13 @@ def _codex_credits(body: Mapping[str, object]) -> float | None:
     return None
 
 
-def _image_windows(
+def _model_signals(
     entry: Mapping[str, object],
 ) -> tuple[tuple[str, tuple[QuotaWindow, ...]], ...]:
-    """凭据清单里网关记下的图像型号的额度信号（键是上游的响应头名）。"""
+    """凭据清单里网关按模型记下的额度信号（键是上游的响应头名）。
+
+    每个窗口的 `recorded_at` 是信号的观测时刻。
+    """
     model_quotas = entry.get("model_quotas")
     if not isinstance(model_quotas, dict):
         return ()
@@ -233,7 +254,10 @@ def _image_windows(
         signal_map = cast("dict[str, object]", signals)
         observed = _parse_time(record.get("observed_at"))
         windows: list[QuotaWindow] = []
-        for part in ("Primary", "Secondary"):
+        for part, fallback in (
+            ("Primary", PRIMARY_LABEL),
+            ("Secondary", SECONDARY_LABEL),
+        ):
             used = _number(signal_map.get(f"X-Codex-{part}-Used-Percent"))
             if used is None:
                 continue
@@ -242,7 +266,13 @@ def _image_windows(
             after = _number(signal_map.get(f"X-Codex-{part}-Reset-After-Seconds"))
             resets = int(observed + after) if observed is not None and after else None
             windows.append(
-                QuotaWindow(_span_label(span, part.lower()), used / 100, resets, span)
+                QuotaWindow(
+                    _span_label(span, fallback),
+                    used / 100,
+                    resets,
+                    span,
+                    recorded_at=observed,
+                )
             )
         if windows:
             result.append((str(model_id), tuple(windows)))
@@ -271,12 +301,17 @@ def _ag_buckets(body: Mapping[str, object]) -> tuple[Bucket, ...]:
                 continue
             span = _parse_span(bucket.get("window"))
             bucket_name = _first(bucket, "displayName", "bucketId")
-            group_label = str(group_name or bucket_name or "")
-            fallback = str(bucket_name or "bucket")
+            group_label = str(group_name or bucket_name or BUCKET_LABEL)
+            span_label = _span_label(span, str(bucket_name or BUCKET_LABEL))
+            label = (
+                group_label
+                if span_label == group_label
+                else f"{group_label} {span_label}"
+            )
             buckets.append(
                 Bucket(
                     QuotaWindow(
-                        label=f"{group_label} {_span_label(span, fallback)}".strip(),
+                        label=label,
                         used_fraction=max(0.0, min(1.0, 1 - remaining)),
                         resets_at=_parse_time(bucket.get("resetTime")),
                         span_seconds=span,
@@ -293,10 +328,38 @@ def _ag_buckets(body: Mapping[str, object]) -> tuple[Bucket, ...]:
 # 读取
 
 
+def credential_state(entry: Mapping[str, object]) -> CredentialState:
+    """网关凭据清单里一项的状态，供选取凭据与诊断共用（设计 0.5 1.4）。
+
+    字段的含义照网关 v8 的 `buildAuthFileEntryLocked`（读数见项目档案“CLIProxyAPI
+    v8：claudex 用到的配置与接口”）：`disabled` 为真或者 `status` 为 `disabled`
+    是停用；`requires_sign_in` 为真是需要重新登录；`cooldowns` 非空或者
+    `quota_blocked` 为真是冷却中；不在以上三类而 `status` 为 `error` 是错误状态
+    （例如访问令牌过期、未授权）；其余是可用。冷却中的凭据照常可用，只是暂时
+    有限制；错误状态的不可用。
+    """
+    if entry.get("disabled") is True or entry.get("status") == "disabled":
+        return "disabled"
+    if entry.get("requires_sign_in") is True:
+        return "sign_in"
+    cooldowns = entry.get("cooldowns")
+    if (isinstance(cooldowns, list) and cooldowns) or entry.get(
+        "quota_blocked"
+    ) is True:
+        return "cooling"
+    if entry.get("status") == "error":
+        return "error"
+    return "usable"
+
+
+def credential_usable(entry: Mapping[str, object]) -> bool:
+    """凭据能不能拿来发请求：停用、需要重新登录与错误状态的不能，冷却中的能。"""
+    return credential_state(entry) in ("usable", "cooling")
+
+
 def _credential(files: list[dict[str, object]], provider: str) -> dict[str, object]:
     for entry in files:
-        disabled = entry.get("disabled") is True or entry.get("status") == "disabled"
-        if entry.get("provider") == provider and not disabled:
+        if entry.get("provider") == provider and credential_usable(entry):
             return entry
     raise _SourceError("credential_missing")
 
@@ -339,7 +402,7 @@ def _read_codex(
         read,
         windows=_codex_windows(body),
         credits=_codex_credits(body),
-        images=_image_windows(entry),
+        model_signals=_model_signals(entry),
     )
 
 
@@ -425,6 +488,7 @@ def _window_from(raw: object) -> QuotaWindow:
         used_fraction=float(cast("float", item["used_fraction"])),
         resets_at=cast("int | None", item.get("resets_at")),
         span_seconds=cast("int | None", item.get("span_seconds")),
+        recorded_at=cast("int | None", item.get("recorded_at")),
     )
 
 
@@ -432,7 +496,7 @@ def _item_from(raw: dict[str, object]) -> SourceQuota:
     windows = tuple(
         _window_from(w) for w in cast("list[object]", raw.get("windows") or [])
     )
-    images = tuple(
+    model_signals = tuple(
         (
             str(cast("list[object]", pair)[0]),
             tuple(
@@ -440,7 +504,7 @@ def _item_from(raw: dict[str, object]) -> SourceQuota:
                 for w in cast("list[object]", cast("list[object]", pair)[1])
             ),
         )
-        for pair in cast("list[object]", raw.get("images") or [])
+        for pair in cast("list[object]", raw.get("model_signals") or [])
     )
     buckets = tuple(
         Bucket(
@@ -457,7 +521,7 @@ def _item_from(raw: dict[str, object]) -> SourceQuota:
         failed_at=cast("int | None", raw.get("failed_at")),
         windows=windows,
         credits=cast("float | None", raw.get("credits")),
-        images=images,
+        model_signals=model_signals,
         buckets=buckets,
         balance=cast("float | None", raw.get("balance")),
     )
@@ -521,7 +585,7 @@ def _refresh_source(
 
 
 def refresh(config: Config) -> QuotaSnapshot:
-    """读取配置里每个有额度的来源，写进缓存并返回。
+    """读取配置里每个有额度的来源，写入缓存并返回。
 
     另一个刷新正在进行时不等待，返回现有的缓存（没有缓存时是空的读数）。
     """
@@ -564,20 +628,26 @@ def windows_for(
     snapshot: QuotaSnapshot,
     source: str,
     gateway_id: str,  # noqa: ARG001  各来源的取法共用一个签名；Codex 的窗口是账户级的，Antigravity 的桶不列模型
+    *,
+    now: float | None = None,
 ) -> tuple[QuotaWindow, ...]:
-    """当前模型可以显示的额度窗口。
+    """当前模型可以显示的额度窗口，不含重置时刻已经过去的（设计 0.5 1.7）。
 
     Codex 来源返回它的各个用量窗口；Antigravity 来源返回全部桶（桶里不列出模型，
-    `gateway_id` 不起作用），窗口的名字带组名；其余来源为空。
+    `gateway_id` 不起作用），窗口的名字带组名；其余来源为空。逐模型的额度信号不
+    交给状态栏。`now` 缺省取当前时刻。
     """
     item = snapshot.items.get(source)
     if item is None:
         return ()
+    moment = time.time() if now is None else now
     if item.source_type == "codex":
-        return item.windows
-    if item.source_type == "antigravity":
-        return tuple(b.window for b in item.buckets)
-    return ()
+        windows = item.windows
+    elif item.source_type == "antigravity":
+        windows = tuple(b.window for b in item.buckets)
+    else:
+        return ()
+    return tuple(w for w in windows if not w.expired(moment))
 
 
 def balance_for(snapshot: QuotaSnapshot, source: str) -> float | None:

@@ -11,7 +11,7 @@ HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.jso
 
 其余的夹具：`main_claude`（伪造的主配置与取快照的函数），`write_config`（写
 `claudex.toml`），`write_keys`（写本机的两枚 key 与上游的 key），`fake_gateway`（装好
-假网关，用例结束时结束它拉起过的进程），`fake_services`（进程内的假 HTTP 服务），
+假网关，用例结束时结束它启动过的进程），`fake_services`（进程内的假 HTTP 服务），
 `run_claudex`（以子进程运行 claudex 的入口）。
 """
 
@@ -19,6 +19,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -31,6 +32,7 @@ from pathlib import Path
 import pytest
 
 from fake_claude import RECORD_ENV
+from fake_gateway import BINARY_NAME as GATEWAY_BINARY_NAME
 from fake_gateway import DATA_NAME, LOG_NAME, install, make_env
 from fake_services import FakeServices, running_service
 
@@ -165,6 +167,28 @@ def install_version(versions_dir: Path, link: Path, version: str) -> Path:
     temporary.symlink_to(executable)
     temporary.replace(link)
     return executable
+
+
+def copied_version(versions_dir: Path, version: str) -> Path:
+    """在版本目录里放一份解释器的副本，末尾追加版本名，使各版本的内容不同。
+
+    副本不是指向解释器的链接，所以运行它的进程的 `/proc/<pid>/exe` 落在版本目录
+    之下，没有进程记录时按身份找得到；返回版本文件。网关的链接不改指。
+    """
+    executable = versions_dir / version / GATEWAY_BINARY_NAME
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(sys.executable).resolve(), executable)
+    with executable.open("ab") as stream:
+        stream.write(version.encode("ascii"))
+    make_env(executable.parent)
+    return executable
+
+
+def point_link(link: Path, target: Path) -> None:
+    """像 `gateway install` 一样把网关的链接改指 `target`。"""
+    temporary = link.with_name(f".{link.name}.switch")
+    temporary.symlink_to(target)
+    temporary.replace(link)
 
 
 def _build_main_claude(home: Path) -> None:
@@ -314,8 +338,8 @@ def _alive(pid: int) -> bool:
 def fake_gateway(roots: Roots) -> Iterator[FakeGateway]:
     """在“网关的各个版本”与“网关的链接”两个目录里装好假网关。
 
-    用例结束时结束这个假网关拉起过的全部进程（按它的事件记录里的进程号），因为
-    claudex 拉起的网关脱离了测试进程，不会随测试结束。
+    用例结束时结束这个假网关启动过的全部进程（按它的事件记录里的进程号），因为
+    claudex 启动的网关脱离了测试进程，不会随测试结束。
     """
     link = install(roots.gateway_versions, roots.bin, FAKE_GATEWAY_VERSION)
     gateway = FakeGateway(

@@ -131,7 +131,7 @@ CHANNELS = {"codex": frozenset({"model-a", "model-b", "model-e", "model-x-1"})}
 @pytest.mark.parametrize(
     ("ref", "holders"),
     [
-        ("or/vendor/model-c", ["a"]),  # a 的 haiku 级
+        ("or/vendor/model-c", ["a"]),  # a 的 haiku 级别
         ("sub/model-a", ["a", "c"]),  # a 的位置上；c 的 menu 含来源 sub
         ("or/vendor/model-d", ["a"]),  # 经 a 的 menu 里的来源名
         ("sub/model-e", ["b", "c"]),  # b 的 menu 点名，c 的 menu 含来源 sub
@@ -196,7 +196,7 @@ menu = ["cx"]
 def test_listed_subscription_models_offered_without_cache(
     write_config: WriteConfig,
 ) -> None:
-    """C4R-4：订阅来源写了 models 时，列出的 id 同样算这个来源提供，不必在缓存里。"""
+    """订阅来源写了 models 时，列出的 id 同样算这个来源提供，不必在缓存里。"""
     loaded = config.load_config(write_config(LISTED))
     assert profiles.refs_for(loaded, "model-k", {}) == ["cx/model-k"]
     assert profiles.holders(loaded, "cx/model-k", {}) == ["p"]

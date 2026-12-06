@@ -203,6 +203,26 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 - `model_quotas` 按模型 id 各有一份同样形状的记录，图像一类的模型在其中（实测，2026-12-01，8.1.8；来源 6）。
 - 这些信号是网关最近一次从上游响应头记下的值。一次读数里，账户级信号的窗口时长与 Codex 用量接口同时报出的窗口时长不同，这组信号推断来自一次图像请求的响应头（推断，单一来源，2026-11-08，CLIProxyAPI 7.3.20；来源 7）。所以信号反映的是最近一次请求所属的额度，不一定是文本请求的额度窗口。
 - v0 的管理接口里同样的清单在 `auth-files` 之下（实测，2026-11-08，CLIProxyAPI 7.3.20；来源 7）。
+- `model_quotas` 里也有文本模型的记录：一次读数里出现了三款 Codex 的文本模型；清单里还有一款图像模型，它的重置时刻已经过去一周，仍然留在清单里（实测，2026-12-05，8.1.8；来源 11）。
+
+凭据清单的每一项都由 `internal/api/handlers/management/auth_files.go` 里的 `buildAuthFileEntryLocked`（661-887 行）生成，路由是 `internal/api/server_management_v8.go` 第 47 行的 `GET /credentials`。与状态有关的键如下（源码，tag `v8.1.8`，2026-12-06；来源 12）。
+
+| 键 | 何时出现 | 取值与含义 |
+| --- | --- | --- |
+| `status` | 每个条目都有 | 取值集合是 `unknown`、`active`、`pending`、`refreshing`、`error`、`disabled`（`sdk/cliproxy/auth/status.go` 8-18 行）；清单里写的是调和之后的值 |
+| `status_message` | 每个条目都有，可以为空 | 调和之后的说明，v8 上经 `SanitizeRenewalMessage` 处理；源码里写入的取值有 `tos_violation`、`disabled`、`disabled (invalid grant)`、`unauthorized (refresh token invalid)`，调和时另认 `token expired` |
+| `disabled` | 每个条目都有 | 存储的停用标志，原意是操作者有意停用；上游以违反服务条款为由拒绝时同样设为真 |
+| `unavailable` | 每个条目都有 | 调和之后的值；持续的认证失败、凭据一级的冷却没有到期、记录的模型全部被阻塞时为真 |
+| `requires_sign_in` | 只在 v8 | 自动续期遇到终局的授权拒绝时为真，这时另有 `next_action`、`recovery_hint` 与 `renewal_event` |
+| `recovery_stage` | 只在 v8 | `sign_in_required`、`quota_blocked`、`renewal_verified`、`inference_verified`、`loaded` 之一 |
+| `quota_blocked` | 只在 v8 | 额度超限并且恢复时刻没有到，或者不可用、重试时刻没有到，并且上一次错误是 429；需要重新登录时为假 |
+| `renewal_state` | 只在 v8 | `sign_in_required`、`expired_sign_in_required`、`retry_scheduled`、`renewal_verified`、`awaiting_first_renewal` 之一 |
+| `cooldowns` | 每个条目都有 | 网关以 home 模式运行时为 null，否则是没有到期的冷却列表，每项有 `scope`（`credential` 或 `model`）、`reason`、`retry_at`、`remaining_seconds` 等；源码注明空列表不说明凭据可用 |
+| `tos_appeal_url`、`tos_appeal_url_text` | 只在 v8，并且有值时 | Antigravity 的上游以 `TOS_VIOLATION`（403 `PERMISSION_DENIED`）拒绝时，网关将凭据设为 `status=disabled`、`disabled=true`、`unavailable=true`、`status_message=tos_violation`，并将错误里的申诉信息写入凭据的元数据（`sdk/cliproxy/auth/conductor_cooldown.go` 的 `persistTOSAppealMetadata`）；清单原样转出 |
+
+调和（`reconcileAuthFileCooldownState`，`auth_files.go` 543-659 行）的要点：停用时一律报 `status=disabled`，`unavailable` 保持存储的值；持续的认证失败报 `unavailable=true`、`status=error`，需要重新登录并且说明为空时补成 `unauthorized (refresh token invalid)`；有尚未到期的凭据一级冷却时同样报 `unavailable=true`、`status=error`；只有部分模型在冷却时整份凭据报可用。对停用的凭据，调和只把 `status` 定为 `disabled`，`unavailable` 与 `status_message` 原样取凭据对象上的值（547-556 行），不保证前者为真、后者带有说明；所以判断停用要看 `disabled` 与 `status`，不看这两个键（源码，tag `v8.1.8`，2026-12-06；来源 12）。
+
+一次读数里，条目的键另有 `type`、`account_type`、`adopted`、`created_at`、`failed`、`success`、`inference_verified`、`last_refresh`、`renewal_verified`、`runtime_only` 等（实测，2026-12-05，8.1.8；来源 11），claudex 只读取上表的状态类字段。判读时有三点要注意：`status` 为 `pending`（等外部动作，例如多因素认证）、`refreshing` 或 `unknown` 时，清单不另给不可用的标志；网关以 home 模式运行时 `cooldowns` 为 null，凭据一级的冷却这时只表现为 `status=error`、`unavailable=true`，与持续的认证失败无从区分；一个通道有没有模型，要拿模型定义与 `/v1/models` 对照才知道，凭据清单本身不给出（源码，tag `v8.1.8`，2026-12-06；来源 12）。
 
 ### 7.4 `requests/api-call`
 
@@ -292,3 +312,5 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 8. 官方文档：OpenRouter 的 API 参考（`/api/v1/credits` 与 `/api/v1/key`），2026-11-08；网址未摘录。
 9. 实测：`GET https://openrouter.ai/api/v1/models`，不带凭据，2026-12-01。
 10. 实测：OpenRouter 的官方接口 `GET https://openrouter.ai/api/v1/models`，不带凭据，只统计 `benchmarks` 的键与取值的类型，2026-12-05；原始记录不随仓库保存。
+11. 实测：对运行中网关的管理接口只读地发出 `GET /v8/management/credentials`，只输出状态类字段与键名，不输出账户的标识，另读取 `claudex quota` 的输出，2026-12-05，CLIProxyAPI 8.1.8；原始记录不随仓库保存。
+12. 源码：`router-for-me/CLIProxyAPI` tag `v8.1.8` 的 `internal/api/server_management_v8.go`、`internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/auth/status.go`、`types.go`、`cooldown_view.go`、`conductor_cooldown.go`、`conductor_refresh.go`、`conductor_lifecycle.go` 与 `internal/runtime/executor/antigravity_executor_auth.go`，经 `gh api repos/router-for-me/CLIProxyAPI/contents/<文件>?ref=v8.1.8` 读取，2026-12-05 与 2026-12-06。

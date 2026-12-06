@@ -3,7 +3,7 @@
 `client.key`（网关的下游 key）与 `management.key`（管理密钥）各是一行 64 位的小写
 十六进制，由 `claudex init` 生成；通用来源的上游 key 写在 `keys/<来源名>.key`。
 key 文件的权限都是 0600，`keys/` 是 0700。key 的内容是一行，至多带一个结尾的
-换行；读取时权限或格式不对即报错。key 的内容不进入任何异常与输出。
+换行；读取时权限或格式不正确即报错。key 的内容不进入任何异常与输出。
 """
 
 import os
@@ -36,7 +36,7 @@ def _read(
 ) -> str | None:
     """读取一个 key 文件并校验；文件不存在时，`missing_fix` 为 None 则返回 None。
 
-    `rewrite_fix` 是文件不是普通文件或者格式不对时给出的办法。
+    `rewrite_fix` 是文件不是普通文件或者格式不正确时给出的办法。
     """
     try:
         info = path.stat()
@@ -55,7 +55,7 @@ def _read(
     body = _body(path.read_text(encoding="utf-8"))
     if not pattern.fullmatch(body):
         raise KeyFileError(
-            f"key 文件 {path} 的格式不对：应当只有一行 key，至多带一个结尾的换行",
+            f"key 文件 {path} 的格式不正确：应当只有一行 key，至多带一个结尾的换行",
             rewrite_fix,
         )
     return body
@@ -84,7 +84,7 @@ def read_management_key() -> str:
 def _check_source_name(name: str) -> None:
     if not _SOURCE_NAME.fullmatch(name):
         raise KeyFileError(
-            f"来源名 {name!r} 不合规则", "来源名只用小写字母、数字与连字符"
+            f"来源名 {name!r} 不符合规则", "来源名只使用小写字母、数字与连字符"
         )
 
 
@@ -139,7 +139,7 @@ def write_source_key(name: str, value: str) -> None:
     body = _body(value)
     if not _SOURCE_KEY.fullmatch(body):
         raise KeyFileError(
-            "key 的格式不对：应当是一行不含空白的文本",
+            "key 的格式不正确：应当是一行不含空白的文本",
             "从标准输入只给出 key 本身",
         )
     _require_config_dir()
@@ -193,7 +193,7 @@ def main() -> int:
     返回
     ----------
     int
-        0 成功；1 key 文件缺失、权限或格式不对；2 带了参数。失败时标准输出为空，
+        0 成功；1 key 文件缺失、权限或格式不正确；2 带了参数。失败时标准输出为空，
         原因写在标准错误。
     """
     if sys.argv[1:]:

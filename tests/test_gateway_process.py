@@ -1,4 +1,4 @@
-"""`claudex.gateway.process`：网关进程的拉起、复用、身份核对、停止与状态。
+"""`claudex.gateway.process`：网关进程的启动、复用、身份核对、停止与状态。
 
 以假网关的可执行文件为网关；时限经参数缩短，用例里没有真实的长等待。
 """
@@ -6,10 +6,8 @@
 import fcntl
 import json
 import os
-import shutil
 import signal
 import subprocess
-import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -21,8 +19,15 @@ from claudex.config import Config
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
-from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
-from fake_gateway import make_env
+from conftest import (
+    CLIENT_KEY,
+    MANAGEMENT_KEY,
+    FakeGateway,
+    Roots,
+    copied_version,
+    free_port,
+    point_link,
+)
 from fake_services import FakeServices
 
 type WriteConfig = Callable[[str], Path]
@@ -59,7 +64,7 @@ def _start_pids(fake_gateway: FakeGateway) -> list[int]:
 def cfg(
     write_config: WriteConfig, write_keys: WriteKeys, fake_gateway: FakeGateway
 ) -> Iterator[Config]:
-    """一份只有订阅来源的配置与本机 key；用例结束时结束假网关拉起的全部进程。"""
+    """一份只有订阅来源的配置与本机 key；用例结束时结束假网关启动的全部进程。"""
     write_keys()
     loaded = config.load_config(write_config(_config_text(free_port())))
     try:
@@ -75,7 +80,7 @@ def _client(cfg: Config) -> GatewayClient:
 
 
 # --------------------------------------------------------------------------
-# 拉起与复用
+# 启动与复用
 
 
 def test_start_and_ready(cfg: Config, fake_gateway: FakeGateway, roots: Roots) -> None:
@@ -254,14 +259,8 @@ def test_stop(cfg: Config) -> None:
 
 
 def _copied_version(roots: Roots, version: str) -> Path:
-    """在版本目录里放一份解释器的副本，末尾追加版本名，使各版本的内容不同。"""
-    executable = roots.gateway_versions / version / paths.GATEWAY_BINARY_NAME
-    executable.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(Path(sys.executable).resolve(), executable)
-    with executable.open("ab") as stream:
-        stream.write(version.encode("ascii"))
-    make_env(executable.parent)
-    return executable
+    """在版本目录里放一份解释器的副本（见 `conftest.copied_version`）。"""
+    return copied_version(roots.gateway_versions, version)
 
 
 def _argv0(pid: int) -> str:
@@ -271,10 +270,104 @@ def _argv0(pid: int) -> str:
 
 def _point_link(target: Path) -> None:
     """像 `gateway install` 一样把网关的链接改指 `target`。"""
-    link = paths.gateway_link()
-    temporary = link.with_name(f".{link.name}.switch")
-    temporary.symlink_to(target)
-    temporary.replace(link)
+    point_link(paths.gateway_link(), target)
+
+
+def _untracked_copy(cfg: Config, roots: Roots) -> int:
+    """以版本目录里的副本启动网关，再删去进程记录；返回网关的进程号。"""
+    _point_link(_copied_version(roots, "0.0.3-copy"))
+    running = process.ensure_running(cfg, {})
+    assert running.pid is not None
+    paths.gateway_pid_file().unlink()
+    return running.pid
+
+
+def test_stop_without_record_finds_gateway(
+    cfg: Config, fake_gateway: FakeGateway, roots: Roots
+) -> None:
+    """没有进程记录：从 /proc 找到身份相符的网关并结束它。"""
+    del fake_gateway
+    pid = _untracked_copy(cfg, roots)
+    assert process.find_untracked() == pid
+    assert process.stop(cfg) is True
+    assert not _alive(pid)
+    assert process.stop(cfg) is False
+
+
+def test_stop_without_record_resolves_install_dir(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """安装目录经符号链接给出：两侧都解析之后比较，照样找得到。"""
+    del fake_gateway
+    pid = _untracked_copy(cfg, roots)
+    alias = tmp_path / "versions-alias"
+    alias.symlink_to(roots.gateway_versions)
+    monkeypatch.setenv("CLAUDEX_GATEWAY_DIR", str(alias))
+    assert process.find_untracked() == pid
+    assert process.stop(cfg) is True
+    assert not _alive(pid)
+
+
+def test_stop_without_record_binary_deleted(
+    cfg: Config, fake_gateway: FakeGateway, roots: Roots
+) -> None:
+    """运行中的版本文件已被删去（exe 带“ (deleted)”后缀）：照样认得出。"""
+    del fake_gateway
+    pid = _untracked_copy(cfg, roots)
+    Path(f"/proc/{pid}/exe").readlink().unlink()
+    assert process.stop(cfg) is True
+    assert not _alive(pid)
+
+
+def test_stop_without_record_other_config_not_ours(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    roots: Roots,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """exe 在安装目录之下，但命令行里的配置不是这一个状态目录生成的：不是我们的网关。
+
+    把 CLAUDEX_STATE_DIR 改到别处，生成的配置随之指向别处，而端口上的网关照样健康；
+    这正是共用同一个网关目录的另一个 claudex 启动的网关。
+    """
+    del fake_gateway
+    pid = _untracked_copy(cfg, roots)
+    other = tmp_path / "other-state"
+    other.mkdir(mode=0o700)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", str(other))
+    assert paths.gateway_config_file().parent == other
+    assert process.find_untracked() is None
+    with pytest.raises(GatewayError) as caught:
+        process.stop(cfg)
+    assert "不是 claudex 启动的" in caught.value.message
+    assert _alive(pid)
+
+
+def test_stop_foreign_gateway_on_port_is_error(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    """端口上的网关健康、却找不到身份相符的进程：不结束任何进程，报错。
+
+    缺省安装的假网关的版本文件是指向解释器的链接，进程的 exe 不在安装目录之下。
+    """
+    running = process.ensure_running(cfg, {})
+    assert running.pid is not None
+    paths.gateway_pid_file().unlink()
+    assert process.find_untracked() is None
+    with pytest.raises(GatewayError) as caught:
+        process.stop(cfg)
+    assert f"端口 {cfg.port} 上的网关不是 claudex 启动的" in caught.value.message
+    assert _alive(running.pid)
+    # 读到的进程命令行不出现在报错里
+    text = f"{caught.value.message}{caught.value.fix}"
+    assert "-config" not in text
+    assert str(paths.gateway_config_file()) not in text
+    assert len(_start_pids(fake_gateway)) == 1
 
 
 def test_restart_after_upgrade_runs_new_version(

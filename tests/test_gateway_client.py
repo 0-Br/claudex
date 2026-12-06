@@ -37,7 +37,7 @@ def _start(
 
 @pytest.fixture
 def port(fake_gateway: FakeGateway, roots: Roots) -> Iterator[int]:
-    """拉起假网关并等到就绪，返回端口。"""
+    """启动假网关并等到就绪，返回端口。"""
     chosen = free_port()
     fake_gateway.set_data(
         {

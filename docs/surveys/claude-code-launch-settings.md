@@ -20,7 +20,7 @@
 核对：2026-12-01
 
 - `modelPicker` 写在 `--settings` 传入的文件里生效；`replaceBuiltInOptions` 为真时，`/model` 只列出 Default 一行与自己写的各行，每行的 `model` 照字面发给网关（§3“`/model` 的清单：`modelPicker` 与四个级别的变量”）。
-- Claude Code 不认识的模型 id 按 1000000 的窗口对待，五个推理档位照原样发出，单次输出的上限是 32000；行里写入 `behavesAs` 之后改按所写型号的规格对待。`modelSettings` 的键可以直接写成网关的模型 id，`autoCompactWindow` 与 `maxEffortLevel` 照常生效（§4“不认识的模型 id、`behavesAs` 与 `modelSettings`”）。
+- Claude Code 不认识的模型 id 按 1000000 的窗口对待，五个推理档位照原样发出，单次输出的上限是 32000，回答在 32000 处截断之后接着写的那一次请求，输出的上限是 128000；行里写入 `behavesAs` 之后改按所写型号的规格对待。`modelSettings` 的键可以直接写成网关的模型 id，`autoCompactWindow` 与 `maxEffortLevel` 照常生效（§4“不认识的模型 id、`behavesAs` 与 `modelSettings`”）。
 - `--settings` 文件里的 `model` 优先于用户设置里的 `model`，用户设置里的 `model` 又优先于环境变量 `ANTHROPIC_DEFAULT_MODEL`；`availableModels` 一旦设置，会把不在其中的选择器行滤掉（§5“主模型由谁决定：`model`、`ANTHROPIC_DEFAULT_MODEL` 与 `availableModels`”）。
 - 文档写明 `/model` 的回车选择写入用户设置的 `model`，没有查到能关掉这次写入的开关（§6“会话里的选择保存到哪里”）。
 - `CLAUDE_CONFIG_DIR` 指向一个由链接组成的目录时，Claude Code 经链接照常读写主配置，会话记录与 `.claude.json` 都落在链接所指的位置，两种启动方式的会话可以互相 `--continue`；主配置里还没有的条目被建在这个目录里（§7“`CLAUDE_CONFIG_DIR` 与由链接组成的配置目录”）。
@@ -76,7 +76,7 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 | 项 | 读数 |
 | --- | --- |
 | 上下文窗口 | 1000000；`get_context_usage` 的 `autocompactSource` 是 `unknown-model` |
-| 单次输出的上限 | 请求里的 `max_tokens` 是 32000 |
+| 单次输出的上限 | 请求里的 `max_tokens` 是 32000，2.1.337 上读到的数值与此相同。一次回答以 `stop_reason=max_tokens`、输出 32000 结束之后，接着写的那一次请求的 `max_tokens` 是 128000（实测，2026-12-05，2.1.337；来源 19） |
 | 缺省的推理强度 | `high` |
 | 推理档位 | `low`、`medium`、`high`、`xhigh`、`max` 五档都照原样写入 `output_config.effort` |
 | 思考与上下文管理 | `thinking` 是 `{"type": "adaptive"}`，请求带 `context_management` |
@@ -97,7 +97,7 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 
 `behavesAs` 写在 `modelPicker` 的一行里，文档原文：“Set it to the ID of a model your Claude Code version already knows … Claude Code then applies that known model's capabilities and effort defaults to the entry instead of treating its model as unknown. The entry's label and the model ID Claude Code sends in requests don't change.”（官方文档，2026-11-29，对照 2.1.332，要求 2.1.257 以上；来源 2）。
 
-- 实测，`behavesAs` 写入一个 1M 窗口、单次输出上限 128000 的当前 Claude 型号：结果里的 `canonicalModel` 变成所写的型号，`max_tokens` 变成 128000，缺省的推理强度变成 `medium`，清单里标出支持 Fast，标准错误里没有“不认识”的那一行。经别名选中同一个 id（`--model fable`）时同样生效（实测，2026-11-29，2.1.332；来源 12）。
+- 实测，`behavesAs` 写入一个 1M 窗口、单次输出上限 128000 的当前 Claude 型号：结果里的 `canonicalModel` 变成所写的型号，`max_tokens` 变成 128000，缺省的推理强度变成 `medium`，清单里标出支持 Fast，标准错误里没有“不认识”的那一行。经别名选中同一个 id（`--model fable`）时同样生效（实测，2026-11-29，2.1.332；来源 12）。在 2.1.337 上，`behavesAs` 写入一个当前的 Claude 型号时，请求的 `max_tokens` 同样是 128000，标准错误里没有“不认识”的那一行（实测，2026-12-05；来源 19）。
 - 实测，`behavesAs` 写入一个较旧的、窗口 200000、档位里没有 `xhigh` 的 Claude 型号：窗口变成 200000，清单里的档位没有 `xhigh`，`--effort xhigh` 发出的是 `high`（实测，2026-11-29，2.1.332；来源 12）。文档对这一点的说法是“If you set a level the active model does not support, Claude Code falls back to the highest supported level at or below the one you set.”（官方文档，2026-11-29；来源 1）。
 - 由此，`behavesAs` 不只改变窗口与档位，也改变单次输出的上限；上游的模型不接受所写型号的输出上限时，请求会被上游拒绝。变更说明 2.1.326 与 2.1.330 有按错误里报出的上限自动重试的条目（变更说明，2026-11-29；来源 11），这种重试在网关之后是否起作用，未核实：缺少一次上游以输出上限拒绝请求的读数，维护者可以使用假网关返回这类错误来核对。
 - `modelOverrides: {"<Claude 型号的 id>": "gw/beta"}` 同样使 `gw/beta` 的 `canonicalModel` 变成那个 Claude 型号，这时 `modelSettings` 以那个 Claude 型号的 id 为键的条目对它生效（实测，2026-11-29，2.1.332；来源 12）。文档另写明，给网关的 id 加一条以它为值的 `modelOverrides` 条目，可以消去 `[claude-code:unrecognized_model]` 那一行：“To stop the `[claude-code:unrecognized_model]` diagnostic line for an ID such as a gateway alias, add an entry with that ID as its value.”（官方文档，2026-11-29；来源 1）。
@@ -135,7 +135,7 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 
 Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 
-- 不设 `ANTHROPIC_DEFAULT_MODEL` 时，Default 一行解析到 opus 级指定的 id 并加上 `[1m]`（读到 `gw/beta[1m]`），与以 `model: "fable"` 启动的模型不是同一个。
+- 不设 `ANTHROPIC_DEFAULT_MODEL` 时，Default 一行解析到 opus 级别指定的 id 并加上 `[1m]`（读到 `gw/beta[1m]`），与以 `model: "fable"` 启动的模型不是同一个。
 - 设置 `ANTHROPIC_DEFAULT_MODEL` 为一个别名或 id、同时不写 `model` 键时，Default 一行指向这个模型，说明里带“Set by ANTHROPIC_DEFAULT_MODEL”，会话启动的模型也是它。
 
 `availableModels` 一旦设置，不在其中的 `modelPicker` 行被滤掉；经 `--model` 选一个不在其中的 id 时，会话换成缺省的模型，没有报错（实测，2026-11-29，2.1.332；来源 12）。不设 `availableModels` 时，清单之外的 id 经 `--model` 照常可用（实测，2026-11-29，2.1.332；来源 12）。文档在 `ANTHROPIC_CUSTOM_MODEL_OPTION` 一节写的是另一种结果：“Otherwise Claude Code filters the custom entry from the picker and rejects a `--model` selection of it like any other excluded model.”（官方文档，2026-11-29，对照 2.1.332；来源 1）；变更说明 2.1.323 又写“Fixed `claude -p` silently using another model in text output when settings block the requested one; it now warns on stderr”（变更说明，2026-11-29；来源 11）。实测使用的是 stream-json 输出，读到的是换成缺省模型而不报错，与文档的“rejects”不一致；交互会话与文本输出下是拒绝、换模型还是警告，未核实，缺少这两种形态的读数。几处设置文件里的 `availableModels` 取并集去重，受管设置里设了就以受管设置为准（官方文档，2026-11-29，原文未摘录；来源 3）。
@@ -289,7 +289,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - 不认识的 id 之下 `effort` 是否出现：§4.1 读到这样的 id 照常发出档位，但状态栏是否把它当作支持推理强度的模型没有读数；所选的档位高于 `maxEffortLevel` 时界面与 `effort.level` 怎样显示。
 - `cost.total_cost_usd` 对不认识的 id 怎样计价，是否包含 subagent 的花费。
 - 经网关、以 `apiKeyHelper` 鉴权的会话里 `rate_limits` 是否出现。文档写明网关应当原样转发 `anthropic-ratelimit-unified-*` 响应头（官方文档，llm-gateway-protocol 页，2026-11-29，原文未摘录；来源 5），但会话的输入里有没有这个字段，取决于网关与上游是否给出这些头。
-- `context_window.context_window_size` 对不认识的 id 是否是 1000000，带 `modelSettings` 的 `autoCompactWindow` 时是否改变。
+- `context_window.context_window_size` 对不认识的 id 是否是 1000000，带 `modelSettings` 的 `autoCompactWindow` 时是否改变。旁证：2026-12-05 一次经网关的交互会话（2.1.337，启动设置里写了 `autoCompactWindow`，自动压缩处于关闭状态），`/context` 的分母是 1m，`/config` 的压缩窗口一项显示启动设置写的值；状态栏输入里的这个字段本身没有读取。
 
 ## 来源
 
@@ -311,3 +311,4 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 16. 实测：插件目录的实验，四种放法，不联网，2026-12-01，Claude Code 2.1.332；原始记录不随仓库保存。
 17. 源码：Claude Code 2.1.280 与 2.1.281 的程序里状态栏载荷的构造段，`LC_ALL=C grep -aoE '.{80}model_scoped.{120}' <程序>`，2026-09-24。
 18. 实测：交互会话里的保存实验，共两轮，使用假主目录、视图目录与本地的假网关，由维护者在终端里操作，另有一个进程每 0.2 秒记录一次视图目录用户设置的变化，2026-12-05，Claude Code 2.1.336；原始记录不随仓库保存。
+19. 实测：输出上限的实验，隔离的假主目录，`claude -p` 只连接本机的假网关，假网关记下每次请求的 `max_tokens`，实验分三种情形：不认识的 id、`modelPicker` 行写了 `behavesAs` 的 id、第一次回答报告在 32000 处截断；2026-12-05，Claude Code 2.1.337；原始记录不随仓库保存。

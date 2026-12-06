@@ -5,10 +5,13 @@
 """
 
 import json
+import os
+import shlex
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from importlib import resources
 from pathlib import Path
 from typing import cast
 
@@ -44,6 +47,9 @@ type = "codex"
 type = "openai"
 base_url = "{base_url}"
 models = ["model-h"]
+
+[models."oa/model-h"]
+context = 1000000
 
 [profiles.main]
 main = "sub/model-a"
@@ -171,7 +177,7 @@ def test_no_arguments_launches(launched: LaunchCall, write_config: WriteConfig) 
 def test_launch_passes_saved_at_start(
     launched: LaunchCall, write_config: WriteConfig
 ) -> None:
-    """C4R-2：启动入口把开头读出的保存交给 launch，同步之前的再读据此去重提示。"""
+    """启动入口把开头读出的保存交给 launch，同步之前的再读据此去重提示。"""
     _write(write_config)
     view.sync()
     path = view.view_dir() / "settings.json"
@@ -453,7 +459,7 @@ class _Stdin:
 def gateway_ready(
     write_config: WriteConfig, write_keys: WriteKeys, fake_gateway: FakeGateway
 ) -> FakeGateway:
-    """配置、key 与假网关的模型定义；网关不预先拉起。"""
+    """配置、key 与假网关的模型定义；网关不预先启动。"""
     _write(write_config)
     write_keys("oa")
     fake_gateway.set_data(
@@ -461,7 +467,7 @@ def gateway_ready(
             "definitions": {
                 "codex": [
                     definition(
-                        "model-a", context_length=400000, levels=["low", "high"]
+                        "model-a", context_length=1000000, levels=["low", "high"]
                     ),
                     definition("model-b", thinking=None),
                 ]
@@ -484,7 +490,9 @@ def test_gateway_start_status_stop(
 ) -> None:
     monkeypatch.setattr("sys.stdin", _Stdin(""))
     assert cli.main(["gateway", "start"]) == 0
-    assert "已拉起" in capsys.readouterr().out
+    assert "网关已启动" in capsys.readouterr().out
+    assert cli.main(["gateway", "start"]) == 0
+    assert "网关已在运行" in capsys.readouterr().out
     assert cli.main(["gateway", "status"]) == 0
     out = capsys.readouterr().out
     assert "运行中" in out
@@ -516,8 +524,42 @@ def test_gateway_restart_with_yes(
 ) -> None:
     assert cli.main(["gateway", "start"]) == 0
     assert cli.main(["gateway", "restart", "--yes"]) == 0
-    assert "已拉起" in capsys.readouterr().out
+    assert "网关已启动" in capsys.readouterr().out
     assert len(_start_pids(gateway_ready)) == 2
+
+
+def test_gateway_restart_aborts_when_stop_fails(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """端口上的网关不是 claudex 启动的：stop 报错，restart 随之中止，退出码 1。"""
+    assert cli.main(["gateway", "start"]) == 0
+    paths.gateway_pid_file().unlink()
+    capsys.readouterr()
+    assert cli.main(["gateway", "restart", "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "不是 claudex 启动的" in captured.err
+    assert "已启动" not in captured.out
+    assert len(_start_pids(gateway_ready)) == 1
+
+
+def test_gateway_restart_reused_is_not_restart(
+    gateway_ready: FakeGateway,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop 之后另一个 claudex 抢先启动了网关：沿用它，说明没有重启，退出码 1。"""
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+
+    def reused(config: Config, *_args: object, **_kwargs: object) -> process.Running:
+        return process.Running(None, config.port, started=False, rewritten=False)
+
+    monkeypatch.setattr(process, "ensure_running", reused)
+    assert cli.main(["gateway", "restart", "--yes"]) == 1
+    out = capsys.readouterr().out
+    assert "网关已在运行，没有重启" in out
+    assert "已启动" not in out
+    del gateway_ready
 
 
 def test_gateway_stop_asks_on_terminal(
@@ -555,15 +597,16 @@ def test_models_with_running_gateway(
     capsys.readouterr()
     assert cli.main(["models"]) == 0
     out = capsys.readouterr().out
-    assert "来源 sub（codex，数据：在线）" in out
+    assert "来源 sub（类型 codex）：模型定义取自网关" in out
+    assert "来源 oa（类型 openai）" in out
     assert "  sub/model-a" in out
-    assert "档位 low high" in out
+    assert "档位：low high" in out
     assert "medium→low" in out
-    assert "档位 未核实" in out
+    assert "档位：未核实" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
-    assert "[主模型、fable 级、sonnet 级、menu]" in line_a
+    assert "[主模型、fable 级别、sonnet 级别、menu]" in line_a
     line_h = next(line for line in out.splitlines() if line.startswith("  oa/model-h"))
-    assert "[haiku 级、menu]" in line_h
+    assert "[haiku 级别、menu]" in line_h
     assert "  主模型：sub/model-a" in out
     assert "  menu：sub、oa" in out
     assert "记住的主模型" not in out
@@ -607,6 +650,96 @@ def test_models_remembered_and_score(
     del gateway_ready
 
 
+def _drop_context_of_model_h() -> None:
+    config_file = paths.config_file()
+    config_file.write_text(
+        config_file.read_text(encoding="utf-8").replace(
+            '[models."oa/model-h"]\ncontext = 1000000\n', ""
+        ),
+        encoding="utf-8",
+    )
+
+
+def _completion_refs(models_output: str, tmp_path: Path) -> list[str]:
+    """把 `claudex models` 的输出交给真实的补全脚本，取它补给 `--haiku` 的引用。"""
+    output = tmp_path / "models.txt"
+    output.write_text(models_output, encoding="utf-8")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claudex"
+    fake.write_text(f"#!/bin/sh\ncat {shlex.quote(str(output))}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    script = tmp_path / "completion.bash"
+    script.write_text(
+        (resources.files("claudex") / "templates" / "completion.bash").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    driver = (
+        f"source {shlex.quote(str(script))}\n"
+        "COMP_WORDS=(claudex --haiku '')\n"
+        "COMP_CWORD=2\n"
+        "_claudex\n"
+        'printf "%s\\n" "${COMPREPLY[@]}"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", driver],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        timeout=10,
+    )
+    return result.stdout.split()
+
+
+def test_models_unusable_group_not_completed(
+    gateway_ready: FakeGateway, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """不可用的模型另列一组，写明原因；补全脚本的抽取规则不取这一组的行。"""
+    _drop_context_of_model_h()
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models"]) == 0
+    out = capsys.readouterr().out
+    assert "不可用" in out
+    lines = out.splitlines()
+    group = lines.index(next(line for line in lines if line.startswith("不可用")))
+    line_h = next(line for line in lines[group:] if "oa/model-h" in line)
+    assert "取不到输入上限" in line_h
+    assert not any(line.startswith("  oa/model-h") for line in lines)
+    refs = _completion_refs(out, tmp_path)
+    assert "oa/model-h" not in refs
+    assert refs == ["sub/model-a", "sub/model-b"]
+    del gateway_ready
+
+
+def test_models_json_usability(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _drop_context_of_model_h()
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    assert cli.main(["models", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    by_ref = {m["ref"]: m for m in payload["models"]}
+    assert set(by_ref) == {"sub/model-a", "sub/model-b", "oa/model-h"}
+    assert (
+        by_ref["sub/model-a"]["usable"],
+        by_ref["sub/model-a"]["unusable_reason"],
+        by_ref["sub/model-a"]["input_limit"],
+    ) == (True, None, 1000000 - lineup.RESERVE_DEFAULT)
+    assert (
+        by_ref["oa/model-h"]["usable"],
+        by_ref["oa/model-h"]["unusable_reason"],
+        by_ref["oa/model-h"]["input_limit"],
+    ) == (False, "unknown", None)
+    # 0.5 起只有 input_limit，不再有含义改变了的 context 键
+    assert all("context" not in entry for entry in payload["models"])
+    del gateway_ready
+
+
 def test_models_profile_option(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -615,7 +748,7 @@ def test_models_profile_option(
     assert cli.main(["models", "--profile", "alt"]) == 0
     out = capsys.readouterr().out
     assert "profile alt" in out
-    assert "  fable 级：oa/model-h" in out
+    assert "  fable 级别：oa/model-h" in out
     line_a = next(line for line in out.splitlines() if line.startswith("  sub/model-a"))
     assert "级" not in line_a
     assert cli.main(["models", "--profile", "nope"]) == 2
@@ -792,7 +925,9 @@ def test_models_without_gateway(
     assert cli.main(["models"]) == 0
     captured = capsys.readouterr()
     assert "网关没有运行" in captured.err
-    assert "数据：没有数据" in captured.out
+    assert (
+        "来源 sub（类型 codex）：没有取到模型定义，网关与缓存里都没有" in captured.out
+    )
     assert _start_pids(gateway_ready) == []
 
 

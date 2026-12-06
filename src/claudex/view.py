@@ -3,7 +3,7 @@
 claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用户设置之外都是指向
 使用者配置（主配置目录）的链接，用户设置 `settings.json` 由 claudex 写出，内容是主
 设置的底稿叠加 claudex 一侧的改动。claudex 对使用者的配置只有一种写入：把视图目录
-里不是链接的条目并进主配置，并入不覆盖已有的内容；主设置任何时候都不写。
+里不是链接的条目并入主配置，并入不覆盖已有的内容；主设置任何时候都不写。
 
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
@@ -82,7 +82,7 @@ class Change:
 
 @dataclass(frozen=True)
 class Stranded:
-    """视图目录里没能并进主配置的一个顶层条目与原因。"""
+    """视图目录里没能并入主配置的一个顶层条目与原因。"""
 
     name: str
     reason: StrandedReason
@@ -92,7 +92,7 @@ class Stranded:
 class SyncReport:
     """一次同步的结果。
 
-    `linked` 是新建与改正的链接；`removed` 是删去的链接；`merged` 是并进主配置的
+    `linked` 是新建与改正的链接；`removed` 是删去的链接；`merged` 是并入主配置的
     条目；`stranded` 是没能并入的条目；`dropped` 是因冲突丢弃的 claudex 一侧改动的
     键路径；`reset` 为真表示两份设置没能比较、照主设置重写。
     """
@@ -165,7 +165,7 @@ def _parse_settings(path: Path) -> Document:
         loaded = None
     if not isinstance(loaded, dict):
         raise LaunchError(
-            f"使用者的用户设置 {path} 有内容，但不能解析成一个 JSON 对象",
+            f"Claude Code 的用户设置 {path} 有内容，但不能解析成一个 JSON 对象",
             "改正这个文件之后再启动；claudex 不按空的设置启动，"
             "以免会话里缺少权限规则与 hook",
         )
@@ -410,7 +410,7 @@ def _reason(error: OSError, default: StrandedReason) -> StrandedReason:
 
 
 def _dir_mergeable(source: Path, target: Path) -> bool:
-    """只读地核对目录 `source` 能否逐层并进已经存在的目录 `target`。"""
+    """只读地核对目录 `source` 能否逐层并入已经存在的目录 `target`。"""
     if target.is_symlink() or not target.is_dir():
         return False
     for item in source.iterdir():
@@ -435,7 +435,7 @@ def _move_file(source: Path, target: Path) -> None:
 
 
 def _merge_dir_into(source: Path, target: Path) -> None:
-    """把目录 `source` 逐层并进已经存在的目录 `target`，并空之后删去 `source`。"""
+    """把目录 `source` 逐层并入已经存在的目录 `target`，并空之后删去 `source`。"""
     for item in sorted(source.iterdir()):
         counterpart = target / item.name
         if item.is_dir() and not item.is_symlink():
@@ -449,7 +449,7 @@ def _merge_dir_into(source: Path, target: Path) -> None:
 
 
 def _merge_entry(entry: Path, target: Path) -> StrandedReason | None:
-    """把视图目录里一个不是链接的顶层条目并进主配置；返回没能并入的原因。"""
+    """把视图目录里一个不是链接的顶层条目并入主配置；返回没能并入的原因。"""
     if entry.is_dir():
         try:
             if not os.path.lexists(target):
@@ -603,8 +603,8 @@ def _check_locations() -> tuple[Path, Path]:
     main = main_claude_dir()
     if not main.is_dir():
         raise LaunchError(
-            f"使用者的 Claude 配置目录 {main} 不存在",
-            "先运行一次 claude，或者核对 CLAUDE_CONFIG_DIR；claudex 不替使用者建立它",
+            f"您的 Claude 配置目录 {main} 不存在",
+            "先运行一次 claude，或者核对 CLAUDE_CONFIG_DIR；claudex 不替您建立它",
         )
     resolved = main.resolve()
     root = paths.views_root().resolve()
@@ -614,9 +614,8 @@ def _check_locations() -> tuple[Path, Path]:
         or resolved.is_relative_to(root)
     ):
         raise LaunchError(
-            f"使用者的 Claude 配置目录 {resolved} 与视图目录的根 {root} "
-            "重合或者互相包含",
-            "改用另一个 CLAUDE_CONFIG_DIR，或者以 CLAUDEX_STATE_DIR 把状态目录移到别处",
+            f"您的 Claude 配置目录 {resolved} 与视图目录的根 {root} 重合或者互相包含",
+            "改用另一个 CLAUDE_CONFIG_DIR，或者以 CLAUDEX_STATE_DIR 将状态目录移到别处",
         )
     return resolved, main_claude_json()
 
@@ -634,8 +633,8 @@ def _locked(view: Path, timeout: float) -> Generator[None]:
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise LaunchError(
-                        f"等待视图目录的锁 {lock_file} 超过 {timeout:g} 秒",
-                        "另一个 claudex 正在同步这个视图目录，稍后重试",
+                        f"等待视图目录的锁 {lock_file} 超过 {timeout:g} 秒，仍未取得",
+                        "另一个 claudex 正在同步这个视图目录，请稍后重试",
                     ) from None
                 time.sleep(POLL_SECONDS)
         try:

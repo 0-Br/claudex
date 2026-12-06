@@ -90,10 +90,10 @@ def test_error_text_has_message_and_fix() -> None:
 
 
 def test_report_returns_exit_code(capsys: pytest.CaptureFixture[str]) -> None:
-    assert output.report(UsageError("不认识的词")) == 2
+    assert output.report(UsageError("无法识别的词")) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "不认识的词" in captured.err
+    assert "无法识别的词" in captured.err
 
 
 def test_color_needs_tty(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -51,7 +51,7 @@ class ConfigError(ClaudexError):
 
 
 class KeyFileError(ClaudexError):
-    """key 文件缺失、权限或格式不对。"""
+    """key 文件缺失、权限或格式不正确。"""
 
 
 class GatewayError(ClaudexError):

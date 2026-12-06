@@ -46,7 +46,6 @@ models = ["model-e", "model-f"]
 """
 
 FULL = """
-compact_factor = 0.9
 default_profile = "daily"
 
 [gateway]
@@ -124,7 +123,6 @@ def _full_message(error: ConfigError) -> str:
 
 def test_minimal_defaults(write_config: WriteConfig) -> None:
     loaded = config.load_config(write_config(SOURCES_OK + PROFILE_OK))
-    assert loaded.compact_factor == pytest.approx(0.95)
     assert loaded.port == 8317
     assert loaded.default_profile == "daily"
     profile = loaded.profiles["daily"]
@@ -138,7 +136,7 @@ def test_minimal_defaults(write_config: WriteConfig) -> None:
 
 def test_full_example(write_config: WriteConfig) -> None:
     loaded = config.load_config(write_config(FULL))
-    assert loaded.compact_factor == pytest.approx(0.9)
+    assert not hasattr(loaded, "compact_factor")
     assert loaded.port == 18317
     assert set(loaded.sources) == {"sub", "ag", "or", "oa", "plan"}
     sub = loaded.sources["sub"]
@@ -184,11 +182,13 @@ def test_full_example(write_config: WriteConfig) -> None:
     assert loaded.extras == "slots"
 
 
-def test_compact_factor_one_allowed(write_config: WriteConfig) -> None:
-    loaded = config.load_config(
-        write_config("compact_factor = 1\n" + SOURCES_OK + PROFILE_OK)
-    )
-    assert loaded.compact_factor == pytest.approx(1.0)
+@pytest.mark.parametrize("key", ["compact_factor", "compact_window_factor"])
+def test_compact_keys_removed(write_config: WriteConfig, key: str) -> None:
+    """0.5 起不再写逐模型的压缩窗口：两个旧键都专门报错，写明删去即可。"""
+    error = _error(write_config, f"{key} = 0.9\n" + SOURCES_OK + PROFILE_OK)
+    assert key in error.message
+    assert "0.5" in (error.fix or "")
+    assert "删去" in (error.fix or "")
 
 
 def test_type_sets() -> None:
@@ -213,7 +213,7 @@ def test_syntax_error_names_file_and_line(write_config: WriteConfig) -> None:
 
 
 # --------------------------------------------------------------------------
-# 不认识的键与 0.1 的键
+# 无法识别的键与 0.1 的键
 
 
 def test_unknown_top_key(write_config: WriteConfig) -> None:
@@ -225,7 +225,6 @@ def test_unknown_top_key(write_config: WriteConfig) -> None:
     ("line", "hint"),
     [
         ("mcp_deny = []\n", "--"),
-        ("compact_window_factor = 0.9\n", "compact_factor"),
     ],
 )
 def test_old_top_keys_point_to_new(
@@ -280,14 +279,6 @@ def test_old_model_tables_in_source(write_config: WriteConfig) -> None:
 
 # --------------------------------------------------------------------------
 # 标量的取值
-
-
-@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "'x'", "true"])
-def test_compact_factor_range(write_config: WriteConfig, value: str) -> None:
-    error = _error(
-        write_config, f"compact_factor = {value}\n" + SOURCES_OK + PROFILE_OK
-    )
-    assert "compact_factor" in error.message
 
 
 @pytest.mark.parametrize("value", ["0", "70000", "'8317'", "true", "1.5"])

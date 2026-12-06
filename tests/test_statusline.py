@@ -96,7 +96,7 @@ def _record(
                 "name": "Model A",
                 "source": "sub",
                 "source_type": "codex",
-                "context": 400000,
+                "input_limit": 400000,
                 "efforts": ["low", "high"],
                 "price": None,
             },
@@ -104,7 +104,7 @@ def _record(
                 "name": "Vendor C",
                 "source": "or",
                 "source_type": "openrouter",
-                "context": 200000,
+                "input_limit": 200000,
                 "efforts": ["low", "high"],
                 "price": price,
             },
@@ -112,7 +112,7 @@ def _record(
                 "name": "Model H",
                 "source": "oa",
                 "source_type": "openai",
-                "context": None,
+                "input_limit": None,
                 "efforts": None,
                 "price": price,
             },
@@ -120,7 +120,7 @@ def _record(
                 "name": "Model E",
                 "source": "plan",
                 "source_type": "anthropic",
-                "context": None,
+                "input_limit": None,
                 "efforts": [],
                 "price": None,
             },
@@ -235,7 +235,7 @@ def test_effort_removed_when_unsupported() -> None:
     assert "effort" not in statusline.rewrite(payload, _record(), None)
     info = statusline.extra(payload, _record(), None, cost_estimated=False)
     assert info.effort_actual is None
-    assert statusline.format_extra(info) == "claudex plan（anthropic）"
+    assert statusline.format_extra(info) == "claudex plan"
 
 
 def test_effort_kept_without_assurance_on_subscription_without_efforts() -> None:
@@ -245,7 +245,7 @@ def test_effort_kept_without_assurance_on_subscription_without_efforts() -> None
         "name": "Model Z",
         "source": "sub",
         "source_type": "codex",
-        "context": None,
+        "input_limit": None,
         "efforts": [],
         "price": None,
     }
@@ -253,7 +253,7 @@ def test_effort_kept_without_assurance_on_subscription_without_efforts() -> None
     assert statusline.rewrite(payload, record, None)["effort"] == {"level": "high"}
     info = statusline.extra(payload, record, None, cost_estimated=False)
     assert (info.effort_actual, info.effort_assured) == ("high", False)
-    assert statusline.format_extra(info) == "claudex sub（codex） · high?"
+    assert statusline.format_extra(info) == "claudex sub · high?"
 
 
 def test_model_id_with_one_million_suffix() -> None:
@@ -314,7 +314,7 @@ def test_format_extra_line() -> None:
     plain = statusline.extra(
         _payload("model-a", level="high"), _record(), None, cost_estimated=False
     )
-    assert statusline.format_extra(plain) == "claudex sub（codex）"
+    assert statusline.format_extra(plain) == "claudex sub"
     rich = Extra(
         source="sub",
         source_type="codex",
@@ -328,7 +328,7 @@ def test_format_extra_line() -> None:
     )
     text = statusline.format_extra(rich)
     assert text.startswith("claudex ")
-    for part in ("sub（codex）", "medium→low?", "5h 50%", "Fast", "费用为估算"):
+    for part in ("sub", "medium→low?", "5h 50%", "Fast", "费用为估算"):
         assert part in text
     assert "\n" not in text
 
@@ -355,7 +355,7 @@ def _extra(**overrides: object) -> Extra:
 
 
 def test_slots_minimal() -> None:
-    assert statusline.to_slots(_extra()) == {"after_limits": ["sub（codex）"]}
+    assert statusline.to_slots(_extra()) == {"after_limits": ["sub"]}
 
 
 @pytest.mark.parametrize(
@@ -389,18 +389,18 @@ def test_slots_windows_and_balance() -> None:
         _window("x", 0.4, None),
     )
     slots = statusline.to_slots(_extra(windows=windows))
-    assert slots["limits_label"] == "sub（codex）"
+    assert slots["limits_label"] == "sub"
     assert slots["after_limits"] == ["5h-b 10%", "1d 30%", "x 40%"]
     balance = statusline.to_slots(
         _extra(source="or", source_type="openrouter", balance=12.5)
     )
-    assert balance["after_limits"] == ["or（openrouter）", "余额 $12.50"]
+    assert balance["after_limits"] == ["or", "余额 $12.50"]
 
 
 def test_slots_no_window_fits() -> None:
     slots = statusline.to_slots(_extra(windows=(_window("1d", 0.3, 86400),)))
     assert "limits_label" not in slots
-    assert slots["after_limits"] == ["sub（codex）", "1d 30%"]
+    assert slots["after_limits"] == ["sub", "1d 30%"]
 
 
 def test_rewrite_rate_limits_from_windows() -> None:
@@ -423,7 +423,7 @@ def test_antigravity_groups_share_positions() -> None:
         "name": "Model G",
         "source": "ag",
         "source_type": "antigravity",
-        "context": None,
+        "input_limit": None,
         "efforts": ["low", "high"],
         "price": None,
     }
@@ -445,7 +445,7 @@ def test_antigravity_groups_share_positions() -> None:
         "seven_day": {"used_percentage": 40.0},
     }
     slots = statusline.to_slots(info)
-    assert slots["limits_label"] == "ag（antigravity）"
+    assert slots["limits_label"] == "ag"
     assert slots["after_limits"] == ["Family A 7d 10%", "Family A 5h 25%"]
     line = statusline.format_extra(info)
     for label in (
@@ -455,6 +455,20 @@ def test_antigravity_groups_share_positions() -> None:
         "Family B 5h 80%",
     ):
         assert label in line
+
+
+def test_expired_windows_not_shown() -> None:
+    """重置时刻已经过去的窗口：改写的 rate_limits 与附加行都不含它。"""
+    snapshot = _snapshot(
+        _window("5h", 0.5, 18000, int(time.time()) - 60),
+        _window("7d", 0.2, 604800, int(time.time()) + 3600),
+    )
+    payload = _payload()
+    info = statusline.extra(payload, _record(), snapshot, cost_estimated=False)
+    assert [w.label for w in info.windows] == ["7d"]
+    result = statusline.rewrite(payload, _record(), None, limits=info.windows)
+    assert set(cast("dict[str, object]", result["rate_limits"])) == {"seven_day"}
+    assert "5h" not in statusline.format_extra(info)
 
 
 def test_rewrite_rate_limits_none_fit() -> None:
@@ -470,7 +484,7 @@ def test_rewrite_rate_limits_none_fit() -> None:
 
 @dataclass
 class Session:
-    """一个用例的环境：渲染器记下输入的文件，后台刷新被拉起的次数。"""
+    """一个用例的环境：渲染器记下输入的文件，后台刷新被启动的次数。"""
 
     renderer_input: Path
     spawned: list[str] = field(default_factory=list)
@@ -516,7 +530,7 @@ def test_line_mode_output(
 ) -> None:
     _write_session(_record(renderer=_renderer(session)), monkeypatch)
     out, _err = _run(_payload(), monkeypatch, capsys)
-    assert out == "RENDERED\nclaudex sub（codex）"
+    assert out == "RENDERED\nclaudex sub"
     given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
     assert "rate_limits" not in given
     assert "slots" not in given
@@ -540,7 +554,7 @@ def test_slots_mode_output(
         "five_hour": {"used_percentage": 50.0, "resets_at": NOW + 100},
         "seven_day": {"used_percentage": 20.0},
     }
-    assert given["slots"]["limits_label"] == "sub（codex）"
+    assert given["slots"]["limits_label"] == "sub"
     assert "claudex" not in given
 
 
@@ -556,7 +570,7 @@ def test_slots_mode_non_subscription_has_no_rate_limits(
     _run(_payload("oa/model-h"), monkeypatch, capsys)
     given = json.loads(session.renderer_input.read_text(encoding="utf-8"))
     assert "rate_limits" not in given
-    assert given["slots"]["after_limits"] == ["oa（openai）"]
+    assert given["slots"]["after_limits"] == ["oa"]
 
 
 @pytest.mark.parametrize("extras", ["line", "slots"])
@@ -574,7 +588,7 @@ def test_fallback_line(
     out, err = _run(_payload(), monkeypatch, capsys)
     first, second = out.split("\n")
     assert "Model A" in first
-    assert second == "claudex sub（codex）"
+    assert second == "claudex sub"
     if case != "none":
         assert "渲染器" in err
 
@@ -605,7 +619,7 @@ def test_spawn_refresh_ignores_current_directory(
     monkeypatch.setattr(statusline.subprocess, "Popen", fake_popen)
     statusline._spawn_refresh()
     (argv,) = spawned
-    # -P：不把当前目录放进 sys.path，项目里同名的包不会顶替安装的 claudex
+    # -P：不把当前目录放入 sys.path，项目里同名的包不会顶替安装的 claudex
     assert argv[1:4] == ["-P", "-m", "claudex.cli"]
 
 

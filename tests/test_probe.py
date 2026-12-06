@@ -3,14 +3,19 @@
 以假网关的 `POST /v1/messages` 为对端，按 `rejections` 拒绝指定的特性。
 """
 
+import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from claudex import cli, config, paths, probe
+from claudex import cli, config, lineup, paths, probe
 from claudex.config import Config
-from claudex.output import UsageError
+from claudex.gateway import client as client_module
+from claudex.gateway import process
+from claudex.gateway.client import GatewayClient
+from claudex.output import GatewayError, UsageError
 from conftest import FakeGateway, free_port
 from fake_gateway import definition
 
@@ -33,6 +38,10 @@ models = ["model-h", "model-k"]
 
 [models."oa/model-h"]
 efforts = ["low", "high"]
+context = 1000000
+
+[models."oa/model-k"]
+context = 1000000
 
 [profiles.main]
 main = "sub/model-a"
@@ -109,6 +118,120 @@ def test_generic_with_known_efforts_tests_only_supported(
     assert "规则" in result.efforts_note
     assert _efforts_sent(fake_gateway, "oa/model-h") == ["low", "high"]
     assert 'input = ["text", "image"]' in result.suggestion
+
+
+def test_unusable_model_probed_with_its_metadata(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    """不可用的模型照样可以探测，元数据取自它在不可用记录里的一份。"""
+    del cfg
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(
+            'efforts = ["low", "high"]\ncontext = 1000000\n',
+            'efforts = ["low", "high"]\n',
+        ),
+        encoding="utf-8",
+    )
+    unusable = config.load_config(path)
+    (result,) = probe.probe(unusable, ["oa/model-h"])
+    assert result.reply is True
+    assert dict(result.efforts) == {"low": True, "high": True}
+    assert _efforts_sent(fake_gateway, "oa/model-h") == ["low", "high"]
+
+
+def test_probe_timeouts() -> None:
+    """发给模型的请求单独以 120 秒为超时；管理接口照旧 5 秒。"""
+    assert probe.PROBE_TIMEOUT == 120.0
+    assert client_module.REQUEST_TIMEOUT == 5.0
+
+
+def _slow_model_k(fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch) -> None:
+    """oa/model-k 的应答等 1 秒，探测的超时缩到 0.3 秒，使它的请求超时。"""
+    data = json.loads(fake_gateway.data_file.read_text(encoding="utf-8"))
+    data["messages"] = {"oa/model-k": {"delay": 1.0}}
+    fake_gateway.set_data(data)
+    monkeypatch.setattr(probe, "PROBE_TIMEOUT", 0.3)
+
+
+def _messages_for(fake_gateway: FakeGateway, model: str) -> int:
+    return sum(
+        1
+        for entry in fake_gateway.requests()
+        if entry.get("path") == "/v1/messages"
+        and isinstance(entry.get("body"), dict)
+        and cast("dict[str, object]", entry["body"]).get("model") == model
+    )
+
+
+def test_timeout_recorded_and_rest_continue(
+    cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一个模型的请求超时、网关仍健康：失败记在这个模型上，其余模型照常探测。"""
+    _slow_model_k(fake_gateway, monkeypatch)
+    slow, other = probe.probe(cfg, ["oa/model-k", "sub/model-a"])
+    assert slow.reply is False
+    assert slow.error is not None
+    assert "跳过" in slow.error
+    assert (slow.tools, slow.image, dict(slow.efforts)) == (None, None, {})
+    assert _messages_for(fake_gateway, "oa/model-k") == 1
+    assert other.reply is True
+    assert other.tools is True
+    assert len(other.efforts) == len(ALL)
+
+
+def test_truncated_reply_recorded_and_rest_continue(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    """应答体读到一半连接被关（IncompleteRead）：同样记在这个模型上，接着探测下一个。"""
+    data = json.loads(fake_gateway.data_file.read_text(encoding="utf-8"))
+    data["messages"] = {"oa/model-k": {"truncate": True}}
+    fake_gateway.set_data(data)
+    broken, other = probe.probe(cfg, ["oa/model-k", "sub/model-a"])
+    assert broken.reply is False
+    assert broken.error is not None
+    assert "跳过" in broken.error
+    assert other.reply is True
+    assert len(other.efforts) == len(ALL)
+
+
+def test_truncated_error_reply_recorded_and_rest_continue(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    """报错的应答体读到一半中断（HTTPError 分支里的 IncompleteRead）：同样只记在
+    这个模型上，接着探测下一个。"""
+    data = json.loads(fake_gateway.data_file.read_text(encoding="utf-8"))
+    data["messages"] = {"oa/model-k": {"truncate": True, "status": 500}}
+    fake_gateway.set_data(data)
+    broken, other = probe.probe(cfg, ["oa/model-k", "sub/model-a"])
+    assert broken.reply is False
+    assert broken.error is not None
+    assert "跳过" in broken.error
+    assert other.reply is True
+
+
+def test_unhealthy_gateway_aborts_batch(
+    cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """请求失败之后网关不健康：整批中止，不再探测下一个模型。"""
+    process.ensure_running(cfg, lineup.static_metadata(cfg))
+    _slow_model_k(fake_gateway, monkeypatch)
+    monkeypatch.setattr(probe.process, "ensure_running", lambda *_a, **_k: None)
+    monkeypatch.setattr(GatewayClient, "healthy", lambda _self: False)
+    with pytest.raises(GatewayError):
+        probe.probe(cfg, ["oa/model-k", "sub/model-a"])
+    assert _messages_for(fake_gateway, "model-a") == 0
+
+
+def test_cli_probe_image_wording(
+    cfg: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["probe", "oa/model-h"]) == 0
+    out = capsys.readouterr().out
+    assert "  上游接受带图片的请求\n" in out
+    assert "图片输入" not in out
+    del cfg
 
 
 def test_reply_failure_skips_the_rest(cfg: Config) -> None:

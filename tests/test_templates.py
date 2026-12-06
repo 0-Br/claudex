@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from claudex import cli, config
+from claudex import cli, config, lineup
 from conftest import Roots
 
 REPO = Path(__file__).resolve().parent.parent
@@ -46,6 +46,20 @@ def test_starter_covers_every_key() -> None:
     assert source_types == set(config.SOURCE_KEYS)
     model_keys = {key for entry in data["models"].values() for key in entry}
     assert model_keys == set(config.MODEL_KEYS)
+
+
+def test_starter_context_is_input_limit() -> None:
+    """起步文件不写 compact_factor；示例的 context 达标，注释写明它是输入上限。"""
+    text = _template("claudex.toml")
+    assert "compact_factor" not in text
+    assert "一次请求最多能送入的输入" in text
+    contexts = [
+        entry["context"]
+        for entry in tomllib.loads(text)["models"].values()
+        if "context" in entry
+    ]
+    assert contexts
+    assert all(value >= lineup.MIN_INPUT for value in contexts)
 
 
 def test_example_matches_starter() -> None:
@@ -148,12 +162,16 @@ def test_completion_refs_from_models_output(
         env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
         timeout=10,
     )
-    # 网关没有运行、也没有缓存：清单只有配置里列明了 models 的来源的模型
+    # 网关没有运行、也没有缓存：清单只有配置里列明、并且写了达标 context 的模型；
+    # 取不到上下文的模型列在“不可用”一组，补全不取
     loaded = config.load_config(roots.config / "claudex.toml")
-    expected = [
-        f"{source.name}/{upstream}"
-        for source in loaded.sources.values()
-        for upstream in source.models or ()
+    found = lineup.build_lineup(loaded, None)
+    expected = [model.ref for model in found.models]
+    assert expected == [
+        "or/vendor/model-c",
+        "mine/model-h",
+        "plan/model-e",
+        "plan/model-f",
     ]
     assert result.stdout.split() == expected
 

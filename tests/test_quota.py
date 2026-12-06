@@ -9,6 +9,7 @@ import json
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -16,7 +17,7 @@ from claudex import cli, config, paths, quota
 from claudex.config import Config
 from claudex.gateway import process
 from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, free_port
-from fake_gateway import credential
+from fake_gateway import cooldown, credential
 from fake_services import FakeServices
 
 type WriteConfig = Callable[[str], Path]
@@ -202,12 +203,125 @@ def test_codex_windows(env: Config) -> None:
     assert item.credits == pytest.approx(5.5)
 
 
-def test_codex_image_signals(env: Config) -> None:
+def test_codex_model_signals(env: Config) -> None:
+    """逐模型的额度信号叫 model_signals，窗口记下信号的观测时刻。"""
     item = quota.refresh(env).items["sub"]
-    images = dict(item.images)
-    window = images["model-image-a"][0]
+    signals = dict(item.model_signals)
+    window = signals["model-image-a"][0]
     assert window.used_fraction == pytest.approx(0.3)
     assert window.span_seconds == 18000
+    assert window.recorded_at == NOW
+    cached = json.loads(_cache_text())["sources"]["sub"]
+    assert "model_signals" in cached
+    assert "images" not in cached
+
+
+def test_window_labels_without_span() -> None:
+    """取不到窗口长度：写“主窗口”“次窗口”，不露出 primary、secondary。"""
+    body: dict[str, object] = {
+        "rate_limit": {
+            "primary_window": {"used_percent": 10},
+            "secondary_window": {"used_percent": 20},
+        }
+    }
+    windows = quota._codex_windows(body)
+    assert [w.label for w in windows] == ["主窗口", "次窗口"]
+    signals = quota._model_signals(
+        {
+            "model_quotas": {
+                "model-x": {
+                    "observed_at": NOW,
+                    "signals": {
+                        "X-Codex-Primary-Used-Percent": "5",
+                        "X-Codex-Secondary-Used-Percent": "6",
+                    },
+                }
+            }
+        }
+    )
+    assert [w.label for w in signals[0][1]] == ["主窗口", "次窗口"]
+
+
+def test_antigravity_bucket_without_names() -> None:
+    """桶与组都取不到名字时写“额度”，不露出 bucket。"""
+    nameless = {"groups": [{"buckets": [{"remainingFraction": 0.5, "window": "5h"}]}]}
+    (bucket,) = quota._ag_buckets(nameless)
+    assert (bucket.window.label, bucket.group) == ("额度 5h", "额度")
+    no_span = {
+        "groups": [{"displayName": "Family A", "buckets": [{"remainingFraction": 0.5}]}]
+    }
+    (bucket,) = quota._ag_buckets(no_span)
+    assert bucket.window.label == "Family A 额度"
+
+
+def _expired_snapshot(now: int) -> quota.QuotaSnapshot:
+    windows = (
+        quota.QuotaWindow("5h", 0.5, now - 60, 18000),
+        quota.QuotaWindow("7d", 0.2, now + 3600, 604800),
+    )
+    signals = (
+        (
+            "model-image-a",
+            (quota.QuotaWindow("5h", 0.3, now - 30, 18000, recorded_at=now - 7200),),
+        ),
+    )
+    buckets = (
+        quota.Bucket(quota.QuotaWindow("Family A 5h", 0.1, now - 1, 18000), "Family A"),
+        quota.Bucket(quota.QuotaWindow("Family A 7d", 0.2, None, 604800), "Family A"),
+    )
+    return quota.QuotaSnapshot(
+        {
+            "sub": quota.SourceQuota(
+                "sub",
+                "codex",
+                read_at=now - 3600,
+                windows=windows,
+                model_signals=signals,
+            ),
+            "ag": quota.SourceQuota("ag", "antigravity", read_at=now, buckets=buckets),
+        },
+        now,
+    )
+
+
+def test_windows_for_drops_expired() -> None:
+    """重置时刻已经过去的窗口不交给状态栏。"""
+    snapshot = _expired_snapshot(NOW)
+    sub = quota.windows_for(snapshot, "sub", "model-a", now=NOW)
+    assert [w.label for w in sub] == ["7d"]
+    ag = quota.windows_for(snapshot, "ag", "model-g", now=NOW)
+    assert [w.label for w in ag] == ["Family A 7d"]
+
+
+def test_cli_quota_expired_and_model_signals(
+    env: Config, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """quota 里过期的窗口写“已过期（记于 <时刻>）”：逐模型信号取信号的观测时刻，
+    其余取来源的读取时刻；逐模型信号称“模型 <id>”。"""
+    del env
+    now = int(time.time())
+    monkeypatch.setattr(quota, "load_cache", lambda: _expired_snapshot(now))
+    assert cli.main(["quota"]) == 0
+    out = capsys.readouterr().out
+
+    def moment(value: int) -> str:
+        return time.strftime("%m-%d %H:%M", time.localtime(value))
+
+    assert f"5h 已过期（记于 {moment(now - 3600)}）" in out
+    assert f"模型 model-image-a：5h 已过期（记于 {moment(now - 7200)}）" in out
+    assert "7d 已用 20%" in out
+    assert "图像" not in out
+
+
+def test_cli_quota_json_model_signals(
+    env: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["quota", "--refresh", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    sub = payload["sources"]["sub"]
+    assert "model_signals" in sub
+    assert "images" not in sub
+    del env
 
 
 def test_antigravity_all_buckets_with_group_names(env: Config) -> None:
@@ -301,6 +415,54 @@ def test_failure_keeps_last_good_data(env: Config, fake_gateway: FakeGateway) ->
 def test_rate_limited_is_cooldown(env: Config, fake_gateway: FakeGateway) -> None:
     fake_gateway.set_data(_gateway_data(ag_status=429))
     assert quota.refresh(env).items["ag"].failure == "credential_cooldown"
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"disabled": True, "status": "disabled"},
+        {"status": "disabled"},
+        {"requires_sign_in": True, "unavailable": True, "status": "error"},
+        {"unavailable": True, "status": "error", "status_message": "token expired"},
+    ],
+)
+def test_unusable_credential_not_selected(
+    env: Config, fake_gateway: FakeGateway, state: dict[str, Any]
+) -> None:
+    """停用与需要重新登录的凭据都不被选取；冷却中的照常选取。"""
+    data = _gateway_data()
+    files = cast("list[dict[str, object]]", data["credentials"])
+    files[0] = {**files[0], **state}
+    fake_gateway.set_data(data)
+    assert quota.refresh(env).items["sub"].failure == "credential_missing"
+
+
+def test_credential_state_shared_judgement() -> None:
+    """诊断与选取共用的判断：停用、需要重新登录、冷却与可用。"""
+    base = credential("codex", "1", ACCOUNT)
+    assert quota.credential_state(base) == "usable"
+    assert quota.credential_state({**base, "disabled": True}) == "disabled"
+    assert quota.credential_state({**base, "status": "disabled"}) == "disabled"
+    assert quota.credential_state({**base, "requires_sign_in": True}) == "sign_in"
+    assert quota.credential_state({**base, "cooldowns": [cooldown()]}) == "cooling"
+    assert quota.credential_state({**base, "quota_blocked": True}) == "cooling"
+    assert quota.credential_usable({**base, "quota_blocked": True}) is True
+    assert quota.credential_usable({**base, "requires_sign_in": True}) is False
+
+
+def test_credential_error_state() -> None:
+    """status 为 error 而不在冷却、也不要重新登录：错误状态，不可用。
+
+    在冷却或者需要重新登录的仍按那两类算。
+    """
+    base = credential("codex", "1", ACCOUNT)
+    errored = {**base, "status": "error", "unavailable": True}
+    assert quota.credential_state(errored) == "error"
+    assert quota.credential_usable(errored) is False
+    assert quota.credential_state({**errored, "cooldowns": None}) == "error"
+    assert quota.credential_state({**errored, "cooldowns": [cooldown()]}) == "cooling"
+    assert quota.credential_state({**errored, "quota_blocked": True}) == "cooling"
+    assert quota.credential_state({**errored, "requires_sign_in": True}) == "sign_in"
 
 
 def test_missing_credential(env: Config, fake_gateway: FakeGateway) -> None:

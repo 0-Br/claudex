@@ -4,6 +4,7 @@
 请求头里；失败时抛 `GatewayError`，消息里写地址与状态码，不写 key。
 """
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -76,13 +77,21 @@ class GatewayClient:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             with error:
-                return error.code, error.read()
-        except (urllib.error.URLError, OSError) as error:
-            reason = getattr(error, "reason", error)
-            raise GatewayError(
-                f"请求本机网关 {method} {self._url(path)} 失败：{reason}",
-                "运行 claudex gateway status 查看网关是否在运行",
-            ) from None
+                try:
+                    return error.code, error.read()
+                except (OSError, http.client.HTTPException) as broken:
+                    # 报错的应答体读到一半中断，同样是请求失败
+                    raise self._failed(method, path, broken) from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+            # HTTPException：应答读到一半连接被关（IncompleteRead）这类，同样是请求失败
+            raise self._failed(method, path, getattr(error, "reason", error)) from None
+
+    def _failed(self, method: str, path: str, reason: object) -> GatewayError:
+        """请求没有完成（连不上、超时、应答读到一半中断）时的报错。"""
+        return GatewayError(
+            f"请求本机网关 {method} {self._url(path)} 失败：{reason}",
+            "运行 claudex gateway status 查看网关是否在运行",
+        )
 
     def _json(
         self, method: str, path: str, *, management: bool, body: object = None
@@ -102,7 +111,7 @@ class GatewayClient:
             ) from None
 
     def _shape_error(self, path: str, what: str) -> GatewayError:
-        return GatewayError(f"本机网关 {self._url(path)} 的应答形状不对：{what}")
+        return GatewayError(f"本机网关 {self._url(path)} 的应答形状不正确：{what}")
 
     def _list_of_objects(
         self, value: object, path: str, what: str
@@ -111,7 +120,7 @@ class GatewayClient:
             raise self._shape_error(path, f"{what} 不是列表")
         items = cast("list[object]", value)
         if not all(isinstance(item, dict) for item in items):
-            raise self._shape_error(path, f"{what} 里有不是对象的项")
+            raise self._shape_error(path, f"{what} 里有不是对象的条目")
         return cast("list[dict[str, object]]", items)
 
     def models(self) -> list[str]:
@@ -125,7 +134,7 @@ class GatewayClient:
         )
         ids = [entry.get("id") for entry in entries]
         if not all(isinstance(model_id, str) for model_id in ids):
-            raise self._shape_error(path, "data 里有没有 id 的项")
+            raise self._shape_error(path, "data 里有没有 id 的条目")
         return cast("list[str]", ids)
 
     def model_definitions(self, channel: str) -> list[dict[str, object]]:

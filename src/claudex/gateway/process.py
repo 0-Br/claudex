@@ -1,21 +1,23 @@
-"""网关进程的拉起、复用、身份核对、停止与状态。
+"""网关进程的启动、复用、身份核对、停止与状态。
 
-网关由 claudex 按需拉起，以独立的会话在后台常驻，会话退出时不停止。拉起在一把
+网关由 claudex 按需启动，以独立的会话在后台常驻，会话退出时不停止。启动在一把
 文件锁之下进行：先看进程记录里的进程是不是网关，再按输入同步网关配置；以状态目录
-为当前目录、`umask 077`、`WRITABLE_PATH` 指向状态目录拉起，输出写进启动日志，进程
-号、端口与二进制的路径写进进程记录；之后轮询健康检查，不通过时结束刚拉起的进程。
+为当前目录、`umask 077`、`WRITABLE_PATH` 指向状态目录启动，输出写入启动日志，进程
+号、端口与二进制的路径写入进程记录；之后轮询健康检查，不通过时结束刚启动的进程。
 正在运行的网关的端口与配置不同时报错，不替使用者结束它，因为结束网关会切断正在
 经网关工作的会话。
 
-网关经一个中间进程两次派生：中间进程拉起网关、写出它的进程号之后立即退出并被
+网关经一个中间进程两次派生：中间进程启动网关、写出它的进程号之后立即退出并被
 等待，网关于是脱离 claudex 的进程树，由系统收养。这样 claudex 之后 `exec claude`
 时网关不成为 `claude` 的子进程，网关退出时不会挂在会话下成为僵尸进程。
 
-身份的核对：进程记录里的进程仍在，可执行文件与记录里拉起时“网关的链接”所指的
-版本文件解析之后相同，命令行带着 `-config <生成的配置>`。比对拉起时的版本文件而
+身份的核对：进程记录里的进程仍在，可执行文件与记录里启动时“网关的链接”所指的
+版本文件解析之后相同，命令行带着 `-config <生成的配置>`。比对启动时的版本文件而
 不比对链接现在所指的，因为安装新版本只改指链接，旧版本的网关要到重启时才结束。
 记录缺失而端口上有一个接受本机 key 的网关时照常使用；端口被不接受本机 key 的程序
-占用时报错。
+占用时报错。停止时读不到记录，就在 `/proc` 里按可执行文件位于安装目录之下、命令行
+带着生成的配置两条找网关（`find_untracked`）；找不到而端口上的网关健康时报错，不
+结束它。
 """
 
 import fcntl
@@ -44,7 +46,9 @@ SPAWN_TIMEOUT = 10.0
 POLL_SECONDS = 0.05
 SPAWN_UMASK = 0o077
 RECORD_FILE_MODE = 0o600
-# 中间进程：以独立的会话拉起网关，输出追加进启动日志，写出网关的进程号之后退出，
+# 可执行文件被删去之后，`/proc/<pid>/exe` 的链接目标末尾带的后缀
+DELETED_SUFFIX = " (deleted)"
+# 中间进程：以独立的会话启动网关，输出追加到启动日志，写出网关的进程号之后退出，
 # 不等待网关；参数依次是网关的二进制、生成的配置、启动日志
 _LAUNCHER = """\
 import subprocess
@@ -77,8 +81,8 @@ class Running:
 class Status:
     """网关的现状：进程、端口、二进制、两个版本与健康检查。
 
-    `installed_version` 是网关的链接所指的版本，即下一次拉起时运行的版本；
-    `running_version` 是正在运行的网关拉起时的版本，取自进程记录，网关不在运行、
+    `installed_version` 是网关的链接所指的版本，即下一次启动时运行的版本；
+    `running_version` 是正在运行的网关启动时的版本，取自进程记录，网关不在运行、
     没有记录或者记录里的不是版本目录里的文件时为 None。两者不同时，安装的新版本
     要到 `claudex gateway restart` 之后才生效。
     """
@@ -94,7 +98,7 @@ class Status:
 
 @dataclass(frozen=True)
 class _Record:
-    """进程记录：进程号、端口，以及拉起时网关的链接所指的版本文件。"""
+    """进程记录：进程号、端口，以及启动时网关的链接所指的版本文件。"""
 
     pid: int
     port: int
@@ -159,7 +163,7 @@ def _alive(pid: int) -> bool:
 def _is_gateway(record: _Record) -> bool:
     """记录里的进程是不是以生成的配置运行的网关。
 
-    可执行文件与记录里拉起时的版本文件比对，不与网关的链接现在所指的比对，因为
+    可执行文件与记录里启动时的版本文件比对，不与网关的链接现在所指的比对，因为
     安装新版本改指链接之后，旧版本的网关仍要认得出、停得掉。
     """
     pid = record.pid
@@ -172,11 +176,45 @@ def _is_gateway(record: _Record) -> bool:
         return False
     if exe != record.binary.resolve():
         return False
+    return _runs_generated_config(argv)
+
+
+def _runs_generated_config(argv: list[bytes]) -> bool:
+    """命令行里 `-config` 之后是不是生成的网关配置。"""
     config_file = os.fsencode(str(paths.gateway_config_file()))
     return any(
         argv[index] == b"-config" and argv[index + 1] == config_file
         for index in range(len(argv) - 1)
     )
+
+
+def find_untracked() -> int | None:
+    """没有进程记录时，在 `/proc` 里找以生成的配置运行的网关（设计 0.5 1.2）。
+
+    身份相符指两条同时成立：`/proc/<pid>/exe` 去掉“ (deleted)”后缀、解析之后位于
+    网关安装目录解析之后的路径之下；命令行里 `-config` 之后正是生成的配置。只读
+    `/proc`，不运行外部命令；读到的命令行只用于比较，不写入任何输出、日志与报错。
+
+    返回
+    ----------
+    int | None
+        第一个身份相符的进程号；没有时为 None。
+    """
+    install_dir = paths.gateway_versions_dir().resolve()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            exe = str((entry / "exe").readlink()).removesuffix(DELETED_SUFFIX)
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if not Path(exe).resolve().is_relative_to(install_dir):
+            continue
+        if _alive(pid) and _runs_generated_config(argv):
+            return pid
+    return None
 
 
 def _terminate(pid: int, timeout: float) -> bool:
@@ -194,7 +232,7 @@ def _terminate(pid: int, timeout: float) -> bool:
 
 
 # -----------------------------------------------------------------------------
-# 锁、拉起与就绪
+# 锁、启动与就绪
 
 
 @contextmanager
@@ -211,8 +249,8 @@ def _locked(timeout: float) -> Generator[None]:
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise GatewayError(
-                        f"等待网关的锁 {lock_file} 超过 {timeout:g} 秒",
-                        "另一个 claudex 正在拉起或停止网关，稍后重试；一直如此时检查"
+                        f"等待网关的锁 {lock_file} 超过 {timeout:g} 秒，仍未取得",
+                        "另一个 claudex 正在启动或停止网关，请稍后重试；一直如此时检查"
                         "有没有卡住的 claudex 进程",
                     ) from None
                 time.sleep(POLL_SECONDS)
@@ -223,11 +261,11 @@ def _locked(timeout: float) -> Generator[None]:
 
 
 def _spawn(binary: Path) -> int:
-    """经中间进程拉起网关，返回网关的进程号。
+    """经中间进程启动网关，返回网关的进程号。
 
-    `binary` 是进程记录里写下的版本文件；直接执行它而不经网关的链接，拉起与记录
+    `binary` 是进程记录里写下的版本文件；直接执行它而不经网关的链接，启动与记录
     之间链接被改指时，运行的仍是记录里的那一个版本。中间进程以状态目录为当前
-    目录、`umask 077`、带 `WRITABLE_PATH` 的环境运行，这些都传给它拉起的网关。
+    目录、`umask 077`、带 `WRITABLE_PATH` 的环境运行，这些都传给它启动的网关。
     启动日志在这里以 0600 建立并截断，中间进程以追加的方式写入。
     """
     state = paths.ensure_private_dir(paths.state_dir())
@@ -255,21 +293,21 @@ def _spawn(binary: Path) -> int:
         )
     except subprocess.TimeoutExpired:
         raise GatewayError(
-            f"拉起网关的中间进程在 {SPAWN_TIMEOUT:g} 秒之内没有结束",
+            f"启动网关的中间进程在 {SPAWN_TIMEOUT:g} 秒之内没有结束",
             f"查看启动日志 {log}",
         ) from None
     output = launched.stdout.strip()
     if launched.returncode != 0 or not output.isdigit():
         detail = launched.stderr.strip().splitlines()[-1:] or ["没有输出"]
         raise GatewayError(
-            f"拉起网关失败：{detail[0]}",
+            f"启动网关失败：{detail[0]}",
             f"查看启动日志 {log}",
         )
     return int(output)
 
 
 def _wait_ready(client: GatewayClient, pid: int | None, timeout: float) -> bool:
-    """在 `timeout` 秒之内轮询健康检查；刚拉起的进程提前退出时不再等。"""
+    """在 `timeout` 秒之内轮询健康检查；刚启动的进程提前退出时不再等。"""
     deadline = time.monotonic() + timeout
     while True:
         if client.healthy():
@@ -313,7 +351,7 @@ def ensure_running(
     ready_timeout: float = READY_TIMEOUT,
     extra: Mapping[str, object] | None = None,
 ) -> Running:
-    """同步网关配置，网关没有运行时拉起，等到健康检查通过。
+    """同步网关配置，网关没有运行时启动，等到健康检查通过。
 
     参数
     ----------
@@ -330,13 +368,13 @@ def ensure_running(
     返回
     ----------
     Running
-        网关的进程号与端口，这一次是否拉起了网关、是否重写了网关配置。
+        网关的进程号与端口，这一次是否启动了网关、是否重写了网关配置。
 
     异常
     ----------
     GatewayError
         网关的二进制不存在、等锁超时、正在运行的网关的端口与配置不同、端口被
-        不接受本机 key 的程序占用、拉起失败、就绪超时。
+        不接受本机 key 的程序占用、启动失败、就绪超时。
     ConfigError、KeyFileError
         生成网关配置时的错误。
     """
@@ -350,7 +388,7 @@ def ensure_running(
             raise GatewayError(
                 f"正在运行的网关（进程 {record.pid}）监听端口 {record.port}，"
                 f"而配置里的端口是 {config.port}",
-                "运行 claudex gateway restart，以新的端口重新拉起网关；"
+                "运行 claudex gateway restart，以新的端口重新启动网关；"
                 "这会切断正在经网关工作的会话",
             )
         rewritten = sync(config, metadata, extra=extra).rewritten
@@ -364,9 +402,9 @@ def ensure_running(
             return Running(None, config.port, False, rewritten)
         if status_code is not None:
             raise GatewayError(
-                f"端口 {config.port} 被别的程序占用（它对本机 key 的应答是 "
+                f"端口 {config.port} 被其他程序占用（该程序对本机 key 的应答是 "
                 f"{status_code}）",
-                "在 claudex.toml 的 [gateway] 里换一个 port，"
+                "在 claudex.toml 的 [gateway] 里改用另一个 port，"
                 "或者结束占用这个端口的程序",
             )
         binary = _linked_binary(link)
@@ -389,38 +427,54 @@ def stop(
 ) -> bool:
     """核对身份之后结束网关进程。
 
+    先按进程记录找；读不到记录、或者记录里的进程已经不是网关时删去残留的记录，再
+    按 `find_untracked` 的判据在 `/proc` 里找。两处都找不到时看端口：端口上有健康的
+    网关，说明它不是 claudex 启动的，报错而不结束任何进程（设计 0.5 1.2）。
+
     返回
     ----------
     bool
-        结束了一个网关进程时为真；没有记录、记录里的进程已经不在或者不是网关时为假，
-        这时删去残留的记录。
+        结束了一个网关进程时为真；没有找到网关、端口上也没有健康的网关时为假。
 
     异常
     ----------
     GatewayError
-        等锁超时，或者发出终止信号之后在 `stop_timeout` 秒之内没有退出。
+        等锁超时；发出终止信号之后在 `stop_timeout` 秒之内没有退出；端口上的网关
+        健康而找不到身份相符的进程。
     """
-    del config
     with _locked(lock_timeout):
         record = _read_record()
-        if record is None:
-            return False
-        if not _is_gateway(record):
+        pid: int | None = None
+        if record is not None and _is_gateway(record):
+            pid = record.pid
+        else:
             paths.gateway_pid_file().unlink(missing_ok=True)
+            pid = find_untracked()
+        if pid is None:
+            try:
+                foreign = _client(config).healthy()
+            except KeyFileError:
+                foreign = False
+            if foreign:
+                raise GatewayError(
+                    f"端口 {config.port} 上的网关不是 claudex 启动的",
+                    "claudex 不结束它；先结束这个网关的进程，再运行 claudex gateway "
+                    "start，或者在 claudex.toml 的 [gateway] 里改用另一个 port",
+                )
             return False
-        if not _terminate(record.pid, stop_timeout):
+        if not _terminate(pid, stop_timeout):
             raise GatewayError(
-                f"网关进程 {record.pid} 在 {stop_timeout:g} 秒之内没有退出",
-                f"稍后再运行一次，或者运行 kill -9 {record.pid}",
+                f"网关进程 {pid} 在 {stop_timeout:g} 秒之内没有退出",
+                f"稍后再运行一次，或者运行 kill -9 {pid}",
             )
         paths.gateway_pid_file().unlink(missing_ok=True)
         return True
 
 
 def status(config: Config) -> Status:
-    """网关的现状；只读，不拉起，不改动任何文件。
+    """网关的现状；只读，不启动，不改动任何文件。
 
-    已安装的版本取网关的链接现在所指的版本目录；运行中的版本取进程记录里拉起时
+    已安装的版本取网关的链接现在所指的版本目录；运行中的版本取进程记录里启动时
     的版本文件，因为安装新版本之后、重启之前运行的仍是旧版本。
     """
     link = paths.gateway_link()

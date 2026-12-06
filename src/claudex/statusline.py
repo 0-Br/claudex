@@ -10,7 +10,7 @@
 
 费用按响应结算：以会话的标识与这次响应的用量判定是不是新的一次响应，结算状态放在
 状态目录的 `sessions/` 下。每次运行刷新记录文件、启动设置与结算文件的修改时间；额度
-缓存比 60 秒更旧时在后台拉起一次 `claudex quota --refresh`。
+缓存比 60 秒更旧时在后台启动一次 `claudex quota --refresh`。
 """
 
 import contextlib
@@ -36,7 +36,7 @@ from claudex.quota import QuotaSnapshot, QuotaWindow
 RENDERER_TIMEOUT = 3.0
 FIVE_HOUR = 18_000
 SEVEN_DAY = 604_800
-# 窗口的时长与 5 小时、7 天相差不到十分之一才写进对应的位置
+# 窗口的时长与 5 小时、7 天相差不到十分之一才写入对应的位置
 SPAN_TOLERANCE = 0.1
 STATE_FILE_MODE = 0o600
 # Claude Code 给百万上下文的模型 id 加的后缀
@@ -115,7 +115,7 @@ def _marker(window: QuotaWindow) -> str:
 def _place(
     windows: Sequence[QuotaWindow],
 ) -> tuple[dict[str, QuotaWindow], list[QuotaWindow]]:
-    """把窗口分到 `five_hour`、`seven_day` 两个位置，返回放进去的与其余的。
+    """把窗口分到 `five_hour`、`seven_day` 两个位置，返回放入的与其余的。
 
     时长与某个位置相差不到十分之一的窗口归那个位置；一个位置有几个时取已用比例
     最高的一个，其余的与时长不相符、时长未知的窗口都归“其余”，保持原来的次序。
@@ -135,7 +135,8 @@ def _place(
 
 
 def _source_text(info: Extra) -> str:
-    return f"{info.source}（{info.source_type}）"
+    """来源标签只写来源名，不写来源类型（设计 0.5 1.6 第 1 条）。"""
+    return info.source
 
 
 def _effort_text(info: Extra) -> str | None:
@@ -173,7 +174,7 @@ def rewrite(
     cost : float | None
         结算出的费用；会话里还没有计得出费用的响应时为 None，这时去掉费用字段。
     limits : tuple[QuotaWindow, ...]
-        要写进 `rate_limits` 的窗口；为空时去掉 `rate_limits`。
+        要写入 `rate_limits` 的窗口；为空时去掉 `rate_limits`。
     """
     result = copy.deepcopy(payload)
     model = _record_model(payload, record)
@@ -396,7 +397,7 @@ def _write_state(path: Path, content: dict[str, object]) -> None:
 
 
 def _spawn_refresh() -> None:
-    """在后台拉起一次额度的刷新，不等待它。
+    """在后台启动一次额度的刷新，不等待它。
 
     `-P` 使当前目录（适配器继承来的，没有核实是哪里）不进入 `sys.path`，理由同
     `launch.statusline_command`。
@@ -411,7 +412,7 @@ def _spawn_refresh() -> None:
 
 
 def _maybe_refresh(record: SessionRecord, snapshot: QuotaSnapshot | None) -> None:
-    """额度缓存比 60 秒更旧时拉起一次刷新；60 秒之内至多拉起一次。"""
+    """额度缓存比 60 秒更旧时启动一次刷新；60 秒之内至多启动一次。"""
     types = {model["source_type"] for model in record["models"].values()}
     if not types & set(quota.QUOTA_TYPES):
         return
