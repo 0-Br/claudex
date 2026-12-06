@@ -111,7 +111,7 @@ def test_read_bad_file(text: str) -> None:
     with pytest.raises(LaunchError) as caught:
         profiles.read()
     assert str(path) in caught.value.message
-    assert "删去" in (caught.value.fix or "")
+    assert "删除" in (caught.value.fix or "")
 
 
 def test_file_shape() -> None:

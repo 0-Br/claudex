@@ -132,10 +132,10 @@ def _binary_member(data: bytes, version: str) -> bytes:
                 ):
                     stream = archive.extractfile(member)
                     if stream is None:
-                        raise GatewayError(f"版本 {version} 的归档里的二进制读不出")
+                        raise GatewayError(f"无法读取版本 {version} 归档中的二进制")
                     binary = stream.read()
     except tarfile.TarError as error:
-        raise GatewayError(f"版本 {version} 的归档不能解开：{error}") from None
+        raise GatewayError(f"无法解包版本 {version} 的归档：{error}") from None
     if binary is None:
         raise GatewayError(f"版本 {version} 的归档里没有 {BINARY_NAME}")
     return binary
@@ -201,8 +201,8 @@ def install(version: str | None) -> Installed:
     actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise GatewayError(
-            f"版本 {chosen} 的归档 SHA-256 与 {CHECKSUMS_NAME} 不符，因此没有解包",
-            "稍后重试；一直不符时不要安装这个版本",
+            f"版本 {chosen} 的归档 SHA-256 与 {CHECKSUMS_NAME} 不符，未解包",
+            "请稍后重试；如持续不符，不要安装这个版本",
         )
     binary = _place_binary(chosen, _binary_member(data, chosen))
     return Installed(chosen, binary, _switch_link(binary))

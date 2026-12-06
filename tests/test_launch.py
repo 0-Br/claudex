@@ -432,14 +432,14 @@ def _descriptions(cfg: Config, selection: launch.Selection) -> dict[str, str]:
 def test_settings_model_picker_marks_replacements(cfg: Config) -> None:
     """启动选项替换进来的模型写成这一次的替换，profile 的位置不加“这一次的”。"""
     descriptions = _descriptions(cfg, _selection(cfg, overrides={"opus": "oa/model-h"}))
-    assert "这一次的 opus 级别" in descriptions["oa/model-h"]
+    assert "本次的 opus 级别" in descriptions["oa/model-h"]
     assert "fable 级别" in descriptions["model-a"]
-    assert "这一次的" not in descriptions["model-a"]
+    assert "本次的" not in descriptions["model-a"]
     assert "级" not in descriptions["model-b"]
     everything = _descriptions(cfg, _selection(cfg, all_ref="oa/model-big"))
     big = everything["oa/model-big"]
-    assert "这一次的 fable 级别" in big
-    assert "这一次的 haiku 级别" in big
+    assert "本次的 fable 级别" in big
+    assert "本次的 haiku 级别" in big
     assert "主模型" in big
 
 
@@ -509,7 +509,7 @@ def _view_model() -> object:
         ("or/vendor-model-c", {}, "main、wide"),  # 两个 profile 都含有
         ("oa/model-zz", {}, "不对应"),  # 通用来源的 id 形状而 oa 没有列出
         # 不在订阅通道的定义缓存里：说出真实的原因
-        ("model-q", {}, "网关模型定义的缓存里没有找到"),
+        ("model-q", {}, "不在网关模型定义的缓存中"),
         (None, {}, None),  # 菜单里选 Default：键被删去，什么都不做
     ],
 )
@@ -530,7 +530,7 @@ def test_absorb_saved_model(
         assert err == ""
     else:
         assert noted in err
-        assert "没有记下" in err
+        assert "未记录" in err
 
 
 def test_absorb_from_view_records_under_view_lock(
@@ -608,7 +608,7 @@ def test_absorb_two_subscriptions(
     }
     capsys.readouterr()
     launch.absorb_saved_model(two, "opusplan")
-    assert "网关模型定义的缓存里没有找到" in capsys.readouterr().err
+    assert "不在网关模型定义的缓存中" in capsys.readouterr().err
     assert set(profiles.read()) == {"cx-p", "ag-p"}
 
 
@@ -624,7 +624,9 @@ def test_absorb_one_profile_two_sources_same_id(
     _cache_definitions({"codex": ["model-x"], "antigravity": ["model-x"]})
     launch.absorb_saved_model(two, "model-x")
     assert profiles.read() == {}
-    assert "cx-p 的几个来源都提供它，不知道是哪一个" in capsys.readouterr().err
+    assert (
+        "profile cx-p 的多个来源都提供这个模型，无法确定归属" in capsys.readouterr().err
+    )
 
 
 def test_use_remembered_subscription_not_in_cache(
@@ -639,7 +641,7 @@ def test_use_remembered_subscription_not_in_cache(
     assert _use(cfg).remembered is None
     err = capsys.readouterr().err
     assert "sub/model-q" in err
-    assert "网关模型定义的缓存里没有找到" in err
+    assert "不在网关模型定义的缓存中" in err
 
 
 def _use(
@@ -747,7 +749,7 @@ def test_use_remembered_unreadable_records(
     assert (chosen.main, chosen.remembered) == ("sub/model-a", None)
     err = capsys.readouterr().err
     assert str(path) in err
-    assert "删去" in err
+    assert "删除" in err
 
 
 def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
@@ -778,7 +780,7 @@ def test_reset_all_drops_any_pending_save(
     assert _view_model() is None
     assert profiles.read() == {}
     # 与按名字重置时一样，提示去掉了待读出的保存
-    assert "已删去会话里还没有读出的已保存主模型 model-q" in capsys.readouterr().out
+    assert "已删除会话中尚未读取的已保存主模型 model-q" in capsys.readouterr().out
     del cfg
 
 
@@ -805,7 +807,7 @@ def test_late_absorber_records_once_cache_arrives(
     同一个值这时按归属记下，不重复打印开头那条提示。"""
     launch.absorb_saved_model(cfg, "model-b")
     assert profiles.read() == {}
-    assert "没有记下" in capsys.readouterr().err
+    assert "未记录" in capsys.readouterr().err
     _cache_definitions({"codex": ["model-a", "model-b"]})
     launch.late_absorber(cfg, "model-b")("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
@@ -970,7 +972,7 @@ def test_lineup_for_unknown_input_limit_message(cfg: Config) -> None:
     with pytest.raises(LaunchError) as caught:
         launch._lineup_for(cfg, cast("Any", None), _selection(cfg), found, wait=False)
     assert "sub/model-a" in caught.value.message
-    assert "取不到" in caught.value.message
+    assert "无法取得" in caught.value.message
 
 
 class _StubClient(GatewayClient):
@@ -1500,7 +1502,7 @@ def test_launch_unusable_slot_aborts_without_waiting(
     assert time.monotonic() - started < launch.LINEUP_WAIT
     assert "profile main 的 haiku 键" in err
     assert "oa/model-h" in err
-    assert "取不到" in err
+    assert "无法取得" in err
     assert "context" in err
     assert "不在清单里" not in err
     assert len(fake_claude.runs()) == 1
@@ -1616,12 +1618,12 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     assert "sub/model-zz" in err
     assert _main_of(fake_claude, 1) == "model-a"
     assert profiles.read()["main"].model == "sub/model-zz"
-    assert "此刻不在清单里" in err
+    assert "当前不在清单里" in err
     del ready
 
 
 def _launch_line(err: str) -> str:
-    return next(line for line in err.splitlines() if "claudex：这一次使用 " in line)
+    return next(line for line in err.splitlines() if "claudex：本次启动使用 " in line)
 
 
 def test_launch_prints_one_line(
@@ -1632,7 +1634,8 @@ def test_launch_prints_one_line(
     assert code == 0, err
     line = _launch_line(err)
     assert line == (
-        "claudex：这一次使用 profile main，主模型 sub/model-a（main），推理强度为缺省"
+        "claudex：本次启动使用 profile main，主模型 sub/model-a（取自 main），"
+        "推理强度为默认值"
     )
     path = view.view_dir() / "settings.json"
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -1642,12 +1645,26 @@ def test_launch_prints_one_line(
     code, _out, err = _run(run_claudex)
     assert code == 0, err
     line = _launch_line(err)
-    assert "主模型 sub/model-b（上次保存）" in line
-    assert line.endswith("，推理强度为 low")
+    assert "主模型 sub/model-b（取自上次保存）" in line
+    assert line.endswith("，推理强度 low")
     code, _out, err = _run(run_claudex, "--model", "haiku")
     assert code == 0, err
-    assert "主模型 oa/model-h（启动选项）" in _launch_line(err)
+    assert "主模型 oa/model-h（取自启动选项）" in _launch_line(err)
     assert len(fake_claude.runs()) == 3
+    del ready
+
+
+def test_launch_line_states_fast(
+    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+) -> None:
+    """带 --fast 时启动那一行以“Fast 已开启”结尾，不带时不写 Fast。"""
+    code, _out, err = _run(run_claudex, "--fast")
+    assert code == 0, err
+    assert _launch_line(err).endswith("，Fast 已开启")
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert "Fast" not in _launch_line(err)
+    assert len(fake_claude.runs()) == 2
     del ready
 
 
@@ -1707,7 +1724,7 @@ def test_launch_line_shows_effort_after_rewrite(
     path.write_text(json.dumps(document), encoding="utf-8")
     code, _out, err = _run(run_claudex, "--model", "opus")
     assert code == 0, err
-    assert "推理强度为 max→high" in _launch_line(err)
+    assert "推理强度 max→high" in _launch_line(err)
     del ready
 
 

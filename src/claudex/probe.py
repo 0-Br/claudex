@@ -107,13 +107,13 @@ def _require_healthy(health: GatewayClient, ref: str) -> None:
     """一个模型的请求失败之后检查网关；不健康时整批中止（设计 0.5 1.3 第 2 条）。"""
     if not health.healthy():
         raise GatewayError(
-            f"探测 {ref} 的请求失败之后，网关的健康检查没有通过，探测中止",
+            f"探测 {ref} 的请求失败之后，网关的健康检查未通过，探测已中止",
             "运行 claudex gateway status 查看网关，恢复之后再探测",
         )
 
 
 def _skipped(error: GatewayError) -> str:
-    return f"请求失败：{error.message}；网关仍然健康，跳过这个模型其余的检验"
+    return f"请求失败：{error.message}；网关仍然健康，已跳过这个模型其余的检验"
 
 
 def _probe_one(
@@ -167,13 +167,13 @@ def _checks(
     if known == ():
         levels, note = (
             (),
-            "配置里写了 efforts = []，网关不向上游发送档位，因此没有检验",
+            "配置里写了 efforts = []，网关不向上游发送档位，因此未检验",
         )
     elif known and source_type in GENERIC_TYPES:
         levels = known
         note = (
-            "档位集合已知，其余各档已被网关的规则改写、到不了上游；要重新检验全部五档，"
-            "先在 [models] 里将 efforts 写成全部五档"
+            "档位集合已知，其余各档已被网关的规则改写，无法到达上游；如需重新检验"
+            "全部五档，先在 [models] 里将 efforts 写成全部五档"
         )
     efforts: dict[EffortLevel, bool] = {}
     for level in levels:

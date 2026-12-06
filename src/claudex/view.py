@@ -165,9 +165,9 @@ def _parse_settings(path: Path) -> Document:
         loaded = None
     if not isinstance(loaded, dict):
         raise LaunchError(
-            f"Claude Code 的用户设置 {path} 有内容，但不能解析成一个 JSON 对象",
-            "改正这个文件之后再启动；claudex 不按空的设置启动，"
-            "以免会话里缺少权限规则与 hook",
+            f"Claude Code 的用户设置 {path} 有内容，但无法解析为 JSON 对象",
+            "改正这个文件之后再启动；按空的设置启动会使会话缺少权限规则与 hook，"
+            "因此 claudex 不启动",
         )
     return cast("Document", loaded)
 
@@ -604,7 +604,7 @@ def _check_locations() -> tuple[Path, Path]:
     if not main.is_dir():
         raise LaunchError(
             f"您的 Claude 配置目录 {main} 不存在",
-            "先运行一次 claude，或者核对 CLAUDE_CONFIG_DIR；claudex 不替您建立它",
+            "先运行一次 claude 以建立 Claude 配置目录，或者核对 CLAUDE_CONFIG_DIR",
         )
     resolved = main.resolve()
     root = paths.views_root().resolve()
@@ -634,7 +634,7 @@ def _locked(view: Path, timeout: float) -> Generator[None]:
                 if time.monotonic() >= deadline:
                     raise LaunchError(
                         f"等待视图目录的锁 {lock_file} 超过 {timeout:g} 秒，仍未取得",
-                        "另一个 claudex 正在同步这个视图目录，请稍后重试",
+                        "另一个 claudex 正在同步视图目录，请稍后重试",
                     ) from None
                 time.sleep(POLL_SECONDS)
         try:

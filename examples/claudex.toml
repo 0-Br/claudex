@@ -1,12 +1,12 @@
 # claudex 的配置。下面的来源名、模型 id 与地址都是示例，按您实际接入的来源改写。
 # 配置只写选择：模型的显示名、上下文长度与推理档位由 claudex 在运行时取得；
-# openai 与 anthropic 类来源没有这些数据，它们的模型要在 [models] 里写 context。
+# openai 与 anthropic 类来源没有这些数据，这两类来源的模型要在 [models] 里写 context。
 # claudex 只使用一次请求最多能送入不少于 900000 token 输入的模型。
 
 # 不写 --profile 启动时使用哪个 profile。有两个以上 profile 时必填，只有一个时可以省略。
 default_profile = "daily"
 
-# 本机网关监听的端口。可选，缺省值是 8317。
+# 本机网关监听的端口。可选，默认值是 8317。
 [gateway]
 port = 8317
 
@@ -38,14 +38,14 @@ base_url = "https://example.invalid/anthropic"
 models = ["model-e", "model-f"]
 
 # 逐模型的例外，键是模型引用 "<来源名>/<上游的模型 id>"，各项都可选，
-# 只在自动取到的值不正确或者取不到时写出。
+# 只在自动取得的值不正确或者无法取得时写入。
 [models."or/vendor/model-c"]
 context = 1000000               # 输入上限：一次请求最多能送入的输入
 efforts = ["low", "high"]       # 受支持的推理档位；空列表表示不支持推理档位
 name = "Model C"                # 显示名
-catalog = "vendor/model-c"      # 对应的 OpenRouter 目录条目：参考单价与分数取自它
+catalog = "vendor/model-c"      # 对应的 OpenRouter 目录条目：参考单价与分数取自这个条目
 input = ["text", "image"]       # 接受的输入类型，只用于 openrouter 与 openai 类来源
-behaves_as = "claude-model-id"  # 让 Claude Code 按这个 Claude 型号的规格对待它
+behaves_as = "claude-model-id"  # 让 Claude Code 按这个 Claude 型号的规格对待这个模型
 
 [models."mine/model-h"]
 context = 1000000
@@ -58,8 +58,8 @@ context = 1000000
 
 # profile 写明主模型与 fable、opus、sonnet、haiku 四个级别各使用哪个模型，五个键都必填，
 # 各是一个模型引用；同一个模型可以占几个位置。main 是主会话的起点。
-# menu 可选，列出 /model 里另外可见的来源名或模型引用；来源名表示它的全部模型。
-# 启动时使用 --profile <名> 选 profile；临时换模型使用启动选项：
+# menu 可选，列出 /model 里另外可见的来源名或模型引用；来源名表示这个来源的全部模型。
+# 启动时使用 --profile <名> 选择 profile；临时更换模型使用启动选项：
 # --model、--fable、--opus、--sonnet、--haiku、--all。
 [profiles.daily]
 main = "or/vendor/model-d:floor"

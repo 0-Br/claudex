@@ -53,23 +53,21 @@ LEGACY_CONFIG = ("gateway.base.yaml", "settings.base.json")
 STRANDED_TEXT = {
     "file_exists": "您的 Claude 配置里已有同名的文件",
     # 并入途中出错时，已搬入的部分留在主配置里（设计 §12）
-    "dir_conflict": (
-        "目录里有没能并入您的 Claude 配置的内容；可能已有一部分并入了您的 Claude 配置"
-    ),
+    "dir_conflict": ("目录中有未能并入您的 Claude 配置的内容；其中一部分可能已经并入"),
     "cross_device": "与您的 Claude 配置不在同一个文件系统上",
-    "link_failed": "建链接时原处又出现了同名的条目",
+    "link_failed": "建立链接时原位置又出现了同名的条目",
 }
 # 设置改动的种类在输出里的写法
 CHANGE_KIND_TEXT: dict[view.ChangeKind, str] = {
     "set": "新增",
-    "delete": "删去",
+    "delete": "删除",
     "replace": "改动",
     "add_items": "列表新增元素",
-    "remove_items": "列表删去元素",
+    "remove_items": "列表删除元素",
 }
 LOGIN_FILES = (".credentials.json",)
 # 取不到输入上限、原因是这一次的数据源缺席时的说明（设计 0.5 1.1 第 9 条）
-ABSENT_TEXT = "没有取到数据，没有核对输入上限"
+ABSENT_TEXT = "未取得数据，未核对输入上限"
 PROJECT_KEYS = ("availableModels", "modelOverrides")
 
 
@@ -149,14 +147,14 @@ def _section_config(ctx: _Context) -> None:
         if ctx.fix:
             for path in legacy:
                 _remove(path)
-            _add(ctx, section, "ok", f"已删去 0.1 留下的状态文件：{names}")
+            _add(ctx, section, "ok", f"已删除 0.1 遗留的状态文件：{names}")
         else:
             _add(
                 ctx,
                 section,
                 "warn",
-                f"0.1 留下的状态文件：{names}",
-                "运行 claudex doctor --fix 删去",
+                f"0.1 遗留的状态文件：{names}",
+                "运行 claudex doctor --fix 删除",
             )
     for name in LEGACY_CONFIG:
         path = paths.config_dir() / name
@@ -165,9 +163,9 @@ def _section_config(ctx: _Context) -> None:
                 ctx,
                 section,
                 "warn",
-                f"0.1 的片段 {path} 在 0.2 中不读取",
+                f"0.1 的片段 {path} 自 0.2 起不再读取",
                 "改名为 gateway.extra.yaml（v8 布局）或 claude.extra.json 并改写，"
-                "删去其中 Fast 的规则；不需要时删去它",
+                "删除其中 Fast 的规则；如不再需要，删除这个文件",
             )
 
 
@@ -236,7 +234,7 @@ def _section_keys(ctx: _Context) -> None:
         _check_mode(ctx, section, path, FILE_MODE, "fail")
     for reader, label in (
         (keys.read_client_key, "下游 key 正常"),
-        (keys.read_management_key, "管理密钥正常"),
+        (keys.read_management_key, "管理 key 正常"),
     ):
         try:
             reader()
@@ -245,7 +243,7 @@ def _section_keys(ctx: _Context) -> None:
             _add(ctx, section, "fail", error.message, error.fix)
     config = ctx.config
     if config is None:
-        _add(ctx, section, "info", "配置读不到，没有检查来源的 key 与登录")
+        _add(ctx, section, "info", "无法读取配置，已跳过来源 key 与登录的检查")
         return
     defaults = _default_sources(config)
     used = _used_sources(config)
@@ -256,11 +254,11 @@ def _section_keys(ctx: _Context) -> None:
             # 时，选中那个 profile 的启动中止，记 fail
             level: Level = "fail" if source.name in defaults else "warn"
             if source.name in defaults:
-                usage = "，某个 profile 的位置用到它，选中那个 profile 的启动会中止"
+                usage = "；被某个 profile 的五个位置使用，以该 profile 启动时会中止"
             elif source.name in used:
-                usage = "，只有 profile 的 menu 用到它，它不写入网关配置"
+                usage = "；仅被 profile 的 menu 使用，不写入网关配置"
             else:
-                usage = "，没有 profile 用到它，它不写入网关配置"
+                usage = "；未被任何 profile 使用，不写入网关配置"
             path = paths.source_key_file(source.name)
             _check_mode(ctx, section, path, FILE_MODE, level)
             try:
@@ -291,7 +289,7 @@ def _credential_list(ctx: _Context, section: str) -> list[dict[str, object]] | N
     try:
         return ctx.client.credentials()
     except GatewayError as error:
-        _add(ctx, section, "warn", f"取不到网关的凭据清单：{error.message}")
+        _add(ctx, section, "warn", f"无法取得网关的凭据清单：{error.message}")
         return None
 
 
@@ -308,7 +306,7 @@ def _check_stray_keys(ctx: _Context, section: str, config: Config) -> None:
                 section,
                 "warn",
                 f"key 文件 {path.name} 没有对应的通用来源",
-                f"配置里没有名为 {path.stem} 的通用来源；不再需要时删去 {path}",
+                f"配置里没有名为 {path.stem} 的通用来源；如不再需要，删除 {path}",
             )
 
 
@@ -323,7 +321,7 @@ def _check_unowned_credentials(
     凭据清单里的账户属于个人信息，不写入输出。
     """
     if ctx.client is None:
-        _add(ctx, section, "info", "网关没有运行，没有核对无主的凭据")
+        _add(ctx, section, "info", "网关未运行，未核对无主的凭据")
         return
     if files is None:
         return
@@ -340,9 +338,9 @@ def _check_unowned_credentials(
             ctx,
             section,
             "warn",
-            f"网关里有 {count} 份 {provider} 类的凭据，配置里没有对应这一类的订阅来源",
-            "需要时在配置里加入这一类的订阅来源；不再需要时到网关的认证目录里删去"
-            "这些凭据，claudex 不替您删除",
+            f"网关里有 {count} 份 {provider} 类的凭据，配置里没有这一类的订阅来源",
+            "如需使用，在配置中加入这一类的订阅来源；如不再需要，到网关的认证目录中"
+            "手动删除这些凭据",
         )
 
 
@@ -356,7 +354,7 @@ def _check_credential(
 ) -> None:
     """订阅来源的凭据：按来源汇总每份凭据的状态，判断取 `quota.credential_state`。"""
     if ctx.client is None:
-        _add(ctx, section, "info", f"网关没有运行，没有核对来源 {name} 的凭据")
+        _add(ctx, section, "info", f"网关未运行，未核对来源 {name} 的凭据")
         return
     if files is None:
         return
@@ -385,8 +383,8 @@ def _check_credential(
                 ctx,
                 section,
                 "warn",
-                f"{label} 凭据处于错误状态{_status_text(entry)}",
-                f"运行 claudex login {name} 重新登录；仍然如此时查看网关的日志",
+                f"{label} 处于错误状态{_status_text(entry)}",
+                f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
             )
         elif state == "sign_in":
             _add(
@@ -402,7 +400,7 @@ def _check_credential(
                 section,
                 "warn",
                 f"{label} 在冷却中，暂时受限",
-                "等冷却结束；运行 claudex quota 查看额度",
+                "等待冷却结束；运行 claudex quota 查看额度",
             )
     if usable:
         _add(ctx, section, "ok", f"来源 {name} 有可用的凭据")
@@ -414,7 +412,9 @@ def _check_credential(
         return
     # 全部处于错误状态：被某个 profile 的五个位置用到记问题，否则记提醒
     used = name in _default_sources(config)
-    usage = "某个 profile 的五个位置用到它" if used else "没有 profile 的五个位置用到它"
+    usage = (
+        "被某个 profile 的五个位置使用" if used else "未被任何 profile 的五个位置使用"
+    )
     _add(
         ctx,
         section,
@@ -448,9 +448,9 @@ def _report_disabled(
             ctx,
             section,
             level,
-            f"{label} 已被网关停用{_status_text(entry)}：上游以违反服务条款为由停用了"
-            "这份凭据，申诉的入口记在网关的凭据记录里",
-            "按网关凭据记录里的申诉入口申诉；或者改用另一个账户，运行 "
+            f"{label} 已被网关停用{_status_text(entry)}：上游以违反服务条款为由停用"
+            "这份凭据，申诉入口记录在网关的凭据记录中",
+            "按网关凭据记录中的申诉入口提出申诉；或者改用另一个账户，运行 "
             f"claudex login {name}",
         )
         return
@@ -459,7 +459,7 @@ def _report_disabled(
         section,
         level,
         f"{label} 已被网关停用{_status_text(entry)}",
-        f"运行 claudex login {name} 重新登录，或者在网关里重新启用这份凭据",
+        f"运行 claudex login {name} 重新登录，或者在网关中重新启用这份凭据",
     )
 
 
@@ -475,7 +475,7 @@ def _check_source_models(
         defined = {item.get("id") for item in client.model_definitions(source_type)}
         routable = set(client.models())
     except GatewayError as error:
-        _add(ctx, section, "warn", f"取不到来源 {name} 的模型：{error.message}")
+        _add(ctx, section, "warn", f"无法取得来源 {name} 的模型：{error.message}")
         return
     if defined & routable:
         return
@@ -484,8 +484,8 @@ def _check_source_models(
         ctx,
         section,
         level,
-        f"来源 {name} 的凭据可用，但网关的清单里没有任何模型属于它",
-        f"运行 claudex login {name} 重新登录；仍然如此时查看网关的日志",
+        f"来源 {name} 的凭据可用，但网关的清单里没有属于这个来源的模型",
+        f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
     )
 
 
@@ -516,8 +516,9 @@ def _check_untracked(ctx: _Context, port: int) -> None:
             ctx,
             section,
             "warn",
-            "网关在运行，但没有进程记录；claudex gateway restart 会找到它并重启",
-            "运行 claudex gateway restart；这会切断正在经网关工作的会话",
+            "网关正在运行，但没有进程记录",
+            "运行 claudex gateway restart，claudex 会找到并重启这个网关；"
+            "重启会中断正在经网关通信的会话",
         )
     else:
         _add(
@@ -525,7 +526,7 @@ def _check_untracked(ctx: _Context, port: int) -> None:
             section,
             "fail",
             f"端口 {port} 上的网关不是 claudex 启动的",
-            "结束这个网关的进程之后运行 claudex gateway start，或者在 claudex.toml 的 "
+            "结束这个网关的进程，再运行 claudex gateway start；或者在 claudex.toml 的 "
             "[gateway] 里改用另一个 port",
         )
 
@@ -534,7 +535,7 @@ def _section_gateway(ctx: _Context) -> None:
     section = "网关"
     config, status = ctx.config, ctx.status
     if config is None or status is None:
-        _add(ctx, section, "info", "配置读不到，没有检查网关")
+        _add(ctx, section, "info", "无法读取配置，已跳过网关检查")
         return
     if status.binary is None:
         _add(
@@ -569,25 +570,25 @@ def _section_gateway(ctx: _Context) -> None:
             "warn",
             f"运行中的网关是 {running}，已安装的版本："
             f"{status.installed_version or '未知'}",
-            "运行 claudex gateway restart 换成已安装的版本；"
-            "这会切断正在经网关工作的会话",
+            "运行 claudex gateway restart 切换到已安装的版本；"
+            "重启会中断正在经网关通信的会话",
         )
     record = paths.gateway_pid_file()
     if record.exists() and status.pid is None:
         if ctx.fix:
             record.unlink(missing_ok=True)
-            _add(ctx, section, "ok", "已删去残留的进程记录")
+            _add(ctx, section, "ok", "已删除残留的进程记录")
         else:
             _add(
                 ctx,
                 section,
                 "warn",
-                f"进程记录 {record} 指向的进程已经不是网关",
-                "运行 claudex doctor --fix 删去",
+                f"进程记录 {record} 指向的进程已不是网关",
+                "运行 claudex doctor --fix 删除",
             )
     if status.healthy:
         pid = f"进程 {status.pid}，" if status.pid is not None else ""
-        _add(ctx, section, "ok", f"网关在运行：{pid}端口 {status.port}，健康检查通过")
+        _add(ctx, section, "ok", f"网关正在运行：{pid}端口 {status.port}，健康检查通过")
         if status.pid is None:
             _check_untracked(ctx, status.port)
     elif status.running:
@@ -595,7 +596,7 @@ def _section_gateway(ctx: _Context) -> None:
             ctx,
             section,
             "fail",
-            f"网关的进程仍在运行，但端口 {status.port} 的健康检查没有通过",
+            f"网关的进程仍在运行，但端口 {status.port} 的健康检查未通过",
             "运行 claudex gateway restart",
         )
     else:
@@ -603,7 +604,7 @@ def _section_gateway(ctx: _Context) -> None:
             ctx,
             section,
             "info",
-            f"网关没有运行（端口 {status.port}）；依赖网关的各项只作说明",
+            f"网关未运行（端口 {status.port}）；依赖网关的各项仅作说明",
         )
     # 不带 --fix 时不在线取 OpenRouter 目录，也不改写缓存
     metadata = lineup.static_metadata(config, refresh=ctx.fix, readonly=not ctx.fix)
@@ -630,20 +631,19 @@ def _section_models(ctx: _Context) -> None:
     section = "模型"
     config = ctx.config
     if config is None:
-        _add(ctx, section, "info", "配置读不到，没有检查模型")
+        _add(ctx, section, "info", "无法读取配置，已跳过模型检查")
         return
     found = lineup.build_lineup(
         config, ctx.client, refresh=ctx.fix, readonly=not ctx.fix
     )
     ctx.found = found
     if ctx.client is None:
-        _add(ctx, section, "info", "网关没有运行，清单只取自缓存，没有与网关核对")
+        _add(ctx, section, "info", "网关未运行，清单仅取自缓存，未与网关核对")
     # 数据来源一行按来源类型写；openai、anthropic 类来源没有外部数据，不写
     for name, origin in found.origins.items():
         text = lineup.origin_text(config.sources[name].type, origin)
         if text is not None:
-            joint = " " if text.startswith("没有") else " 的"
-            _add(ctx, section, "info", f"来源 {name}{joint}{text}")
+            _add(ctx, section, "info", f"来源 {name} 的{text}")
     for ref in found.missing:
         _add(
             ctx,
@@ -660,7 +660,7 @@ def _section_models(ctx: _Context) -> None:
                 section,
                 "warn",
                 f"[models] 里的引用 {ref} 不在清单里",
-                "核对引用，或者删去这一节",
+                "核对引用，或者删除这一节",
             )
     _report_unusable(ctx, config, found)
     for model in (*found.models, *(item.model for item in found.unusable.values())):
@@ -671,7 +671,7 @@ def _section_models(ctx: _Context) -> None:
                 "warn",
                 f"{model.ref} 写了 behaves_as：Claude Code 按 {model.behaves_as} 计算"
                 "窗口与预留，窗口可能小于 1M",
-                "需要 1M 的窗口时删去 behaves_as",
+                "如需 1M 的窗口，删除 behaves_as",
             )
     for model in found.models:
         missing: list[str] = []
@@ -716,16 +716,16 @@ def _report_unusable(ctx: _Context, config: Config, found: lineup.Lineup) -> Non
                 ctx,
                 section,
                 "fail",
-                f"{text}；用到它的有 {'、'.join(where)}",
-                f"{lineup.UNUSABLE_FIX}，或者在这些位置改用另一个模型",
+                f"{text}；使用这个模型的位置：{'、'.join(where)}",
+                f"{lineup.unusable_fix(ref)}，或者在这些位置改用另一个模型",
             )
         else:
             _add(
                 ctx,
                 section,
                 "warn",
-                f"{text}；没有 profile 的五个位置用到它，/model 里不列出它",
-                f"{lineup.UNUSABLE_FIX}，或者从配置里去掉它",
+                f"{text}；未被任何 profile 的五个位置使用，不在 /model 中列出",
+                f"{lineup.unusable_fix(ref)}，或者从配置中删除这个模型",
             )
 
 
@@ -759,29 +759,29 @@ def _check_profile(
                 section,
                 "warn",
                 f"profile {name} 的 menu 里的 {item} 不可用："
-                f"{lineup.unusable_text(unusable)}，/model 里不列出它",
-                f"{lineup.UNUSABLE_FIX}，或者改正 menu",
+                f"{lineup.unusable_text(unusable)}；不在 /model 中列出",
+                f"{lineup.unusable_fix(item)}，或者改正 menu",
             )
         elif ctx.client is None:
             _add(
                 ctx,
                 section,
                 "info",
-                f"profile {name} 的 menu 中有 {item}，它不在缓存的清单里；"
-                "网关没有运行，没有核对",
+                f"profile {name} 的 menu 中的 {item} 不在缓存的清单里；"
+                "网关未运行，未核对",
             )
         else:
             _add(
                 ctx,
                 section,
                 "warn",
-                f"profile {name} 的 menu 里的 {item} 不在清单里，/model 里不列出它",
+                f"profile {name} 的 menu 里的 {item} 不在清单里；不在 /model 中列出",
                 "改正 menu，或者运行 claudex models 查看清单",
             )
     if remembered is not None:
         stale = (
-            "；配置里的 main 已经改过，下一次以这个 profile 启动、不带 --model 与"
-            " --all 时删去这条记录"
+            "；配置里的 main 已修改，下次以这个 profile 启动且不带 --model 与"
+            " --all 时将删除这条记录"
             if remembered.main != profile.main
             else ""
         )
@@ -790,7 +790,7 @@ def _check_profile(
             section,
             "info",
             f"profile {name} 记住的主模型：{remembered.model}{stale}",
-            f"要回到 main，运行 claudex profile reset {name}",
+            f"如需回到 main，运行 claudex profile reset {name}",
         )
 
 
@@ -819,7 +819,7 @@ def _check_slots(
                 "fail",
                 f"profile {name} {label} {ref} 不可用："
                 f"{lineup.unusable_text(unusable)}",
-                f"{lineup.UNUSABLE_FIX}；或者改用另一个模型，临时替换："
+                f"{lineup.unusable_fix(ref)}；或者改用另一个模型，临时替换："
                 f"claudex {option}{flag} <模型引用>",
             )
         elif ctx.client is None:
@@ -827,8 +827,7 @@ def _check_slots(
                 ctx,
                 section,
                 "info",
-                f"profile {name} {label} {ref} 不在缓存的清单里；"
-                "网关没有运行，没有核对",
+                f"profile {name} {label} {ref} 不在缓存的清单里；网关未运行，未核对",
             )
         else:
             _add(
@@ -844,7 +843,7 @@ def _section_profiles(ctx: _Context) -> None:
     section = "profile"
     config, found = ctx.config, ctx.found
     if config is None or found is None:
-        _add(ctx, section, "info", "配置或清单取不到，没有检查 profile")
+        _add(ctx, section, "info", "无法取得配置或清单，已跳过 profile 检查")
         return
     _add(ctx, section, "info", f"默认的 profile 是 {config.default_profile}")
     try:
@@ -859,8 +858,8 @@ def _section_profiles(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            f"配置里已经没有 profile {orphan}，{paths.profiles_file().name} 里留有它"
-            f"记住的主模型 {records[orphan].model}",
+            f"配置里已没有 profile {orphan}，{paths.profiles_file().name} 中仍留有"
+            f" profile {orphan} 记住的主模型 {records[orphan].model}",
             f"运行 claudex profile reset {orphan}",
         )
 
@@ -904,7 +903,9 @@ def _section_claude(ctx: _Context) -> None:
             return
     renderer = launch.resolve_renderer(ctx.config)
     if renderer is None:
-        _add(ctx, section, "info", "没有状态栏的渲染器，状态栏使用 claudex 内置的一行")
+        _add(
+            ctx, section, "info", "未配置状态栏的渲染器，状态栏使用 claudex 内置的一行"
+        )
         return
     try:
         program = shlex.split(renderer)[0]
@@ -918,7 +919,7 @@ def _section_claude(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            "状态栏渲染器的程序找不到",
+            "无法找到状态栏渲染器的程序",
             "核对 [statusline] renderer 或者您的用户设置里 statusLine.command",
         )
 
@@ -954,7 +955,7 @@ def _section_view(ctx: _Context) -> None:
                 ctx,
                 section,
                 "ok",
-                f"已重建视图目录里的链接：{'、'.join(rebuilt) or '没有'}",
+                f"已重建视图目录里的链接：{'、'.join(rebuilt) or '无'}",
             )
         else:
             _add(
@@ -969,9 +970,9 @@ def _section_view(ctx: _Context) -> None:
     main = view.main_claude_dir()
     for item in state.stranded:
         handling = (
-            f"比较 {current / item.name} 与 {main / item.name} 两份，"
-            f"将要留的内容放入后者，再删去 {current / item.name}，"
-            "下一次启动重新建起链接"
+            f"比较 {current / item.name} 与 {main / item.name}，"
+            f"将需要保留的内容放入后者，再删除 {current / item.name}；"
+            "下次启动时将重新建立链接"
         )
         if item.name in LOGIN_FILES:
             handling += "；这是登录凭据，以能够登录的一份为准"
@@ -979,7 +980,7 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            f"{item.name} 没能并入您的 Claude 配置：{STRANDED_TEXT[item.reason]}",
+            f"{item.name} 未能并入您的 Claude 配置：{STRANDED_TEXT[item.reason]}",
             handling,
         )
     for change in state.changes:
@@ -987,7 +988,7 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "info",
-            "claudex 一侧的设置相对上一次的底稿有改动："
+            "claudex 一侧的设置相对上次的底稿有改动："
             f"{'.'.join(change.path)}（{CHANGE_KIND_TEXT[change.kind]}）",
         )
     if state.changes:
@@ -996,8 +997,8 @@ def _section_view(ctx: _Context) -> None:
             section,
             "info",
             "这些改动只在 claudex 的会话里生效",
-            f"要放弃它们，删去 {current / view.SETTINGS_NAME}，"
-            "下一次启动按照您的用户设置重新写出",
+            f"如需放弃这些改动，删除 {current / view.SETTINGS_NAME}；"
+            "下次启动时将按您的用户设置重新生成",
         )
     root = paths.views_root()
     if root.is_dir():
@@ -1024,9 +1025,10 @@ def _section_view(ctx: _Context) -> None:
             ctx,
             section,
             "warn",
-            "您的用户设置里的 model 是网关里的模型 id，普通会话会使用它请求官方的后端",
+            "您的用户设置里的 model 是网关的模型 id，"
+            "普通会话会以这个 id 请求官方的后端",
             f"在 {main / 'settings.json'} 里将 model 改回官方的模型名或级别名（例如"
-            " opus），或者删去 model",
+            " opus），或者删除 model",
         )
     present = [key for key in PROJECT_KEYS if key in settings]
     env = settings.get("env")
@@ -1038,8 +1040,8 @@ def _section_view(ctx: _Context) -> None:
             section,
             "warn",
             f"您的用户设置里有 {'、'.join(present)}；"
-            "从主目录启动时它们会作为项目设置生效",
-            f"需要时在 {main / 'settings.json'} 里删去",
+            "从主目录启动时，这些设置会作为项目设置生效",
+            f"如需避免，在 {main / 'settings.json'} 里删除这些设置",
         )
 
 
@@ -1080,8 +1082,8 @@ def run(config_path: Path, *, fix: bool) -> list[Finding]:
                 ctx,
                 name,
                 "fail",
-                f"这一节出错：{type(error).__name__}：{error}",
-                "将这条输出报告给维护者",
+                f"本节出错：{type(error).__name__}：{error}",
+                "请将这条输出报告给维护者",
             )
         if len(ctx.findings) == count:
             _add(ctx, name, "info", "没有可报告的内容")

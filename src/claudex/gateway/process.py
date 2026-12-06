@@ -250,8 +250,8 @@ def _locked(timeout: float) -> Generator[None]:
                 if time.monotonic() >= deadline:
                     raise GatewayError(
                         f"等待网关的锁 {lock_file} 超过 {timeout:g} 秒，仍未取得",
-                        "另一个 claudex 正在启动或停止网关，请稍后重试；一直如此时检查"
-                        "有没有卡住的 claudex 进程",
+                        "另一个 claudex 正在启动或停止网关，请稍后重试；如持续出现，"
+                        "检查是否有停滞的 claudex 进程",
                     ) from None
                 time.sleep(POLL_SECONDS)
         try:
@@ -293,12 +293,12 @@ def _spawn(binary: Path) -> int:
         )
     except subprocess.TimeoutExpired:
         raise GatewayError(
-            f"启动网关的中间进程在 {SPAWN_TIMEOUT:g} 秒之内没有结束",
+            f"启动网关的中间进程未在 {SPAWN_TIMEOUT:g} 秒内结束",
             f"查看启动日志 {log}",
         ) from None
     output = launched.stdout.strip()
     if launched.returncode != 0 or not output.isdigit():
-        detail = launched.stderr.strip().splitlines()[-1:] or ["没有输出"]
+        detail = launched.stderr.strip().splitlines()[-1:] or ["无输出"]
         raise GatewayError(
             f"启动网关失败：{detail[0]}",
             f"查看启动日志 {log}",
@@ -322,7 +322,7 @@ def _wait_ready(client: GatewayClient, pid: int | None, timeout: float) -> bool:
 def _not_ready(timeout: float) -> GatewayError:
     log = paths.gateway_boot_log()
     return GatewayError(
-        f"网关在 {timeout:g} 秒之内没有通过健康检查",
+        f"网关未在 {timeout:g} 秒内通过健康检查",
         f"查看启动日志 {log}",
     )
 
@@ -389,7 +389,7 @@ def ensure_running(
                 f"正在运行的网关（进程 {record.pid}）监听端口 {record.port}，"
                 f"而配置里的端口是 {config.port}",
                 "运行 claudex gateway restart，以新的端口重新启动网关；"
-                "这会切断正在经网关工作的会话",
+                "重启会中断正在经网关通信的会话",
             )
         rewritten = sync(config, metadata, extra=extra).rewritten
         client = _client(config)
@@ -458,14 +458,14 @@ def stop(
             if foreign:
                 raise GatewayError(
                     f"端口 {config.port} 上的网关不是 claudex 启动的",
-                    "claudex 不结束它；先结束这个网关的进程，再运行 claudex gateway "
-                    "start，或者在 claudex.toml 的 [gateway] 里改用另一个 port",
+                    f"手动结束端口 {config.port} 上的网关进程，再运行 claudex "
+                    "gateway start；或者在 claudex.toml 的 [gateway] 里改用另一个 port",
                 )
             return False
         if not _terminate(pid, stop_timeout):
             raise GatewayError(
-                f"网关进程 {pid} 在 {stop_timeout:g} 秒之内没有退出",
-                f"稍后再运行一次，或者运行 kill -9 {pid}",
+                f"网关进程 {pid} 未在 {stop_timeout:g} 秒内退出",
+                f"稍后重新运行，或者运行 kill -9 {pid}",
             )
         paths.gateway_pid_file().unlink(missing_ok=True)
         return True

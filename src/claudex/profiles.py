@@ -56,8 +56,8 @@ class Remembered:
 def _bad(path: Path, problem: str) -> RecordsError:
     return RecordsError(
         f"{path} {problem}",
-        "删去这个文件；文件里只记着各 profile 记住的主模型，"
-        "删去之后各 profile 从 main 开始",
+        "删除这个文件；这个文件只记录各 profile 记住的主模型，"
+        "删除之后各 profile 从 main 开始",
     )
 
 

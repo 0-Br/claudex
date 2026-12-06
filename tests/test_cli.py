@@ -401,7 +401,7 @@ def test_init_keeps_existing_files(
     assert cli.main(["init"]) == 0
     assert path.read_text(encoding="utf-8") == before
     assert (roots.config / "client.key").read_bytes() == key_before
-    assert "没有改动" in capsys.readouterr().out
+    assert "未做改动" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------
@@ -501,7 +501,7 @@ def test_gateway_start_status_stop(
     assert cli.main(["gateway", "stop"]) == 0
     assert "已停止" in capsys.readouterr().out
     assert cli.main(["gateway", "status"]) == 0
-    assert "没有运行" in capsys.readouterr().out
+    assert "未运行" in capsys.readouterr().out
 
 
 def test_gateway_status_after_install_without_restart(
@@ -557,7 +557,7 @@ def test_gateway_restart_reused_is_not_restart(
     monkeypatch.setattr(process, "ensure_running", reused)
     assert cli.main(["gateway", "restart", "--yes"]) == 1
     out = capsys.readouterr().out
-    assert "网关已在运行，没有重启" in out
+    assert "网关已在运行，未重启" in out
     assert "已启动" not in out
     del gateway_ready
 
@@ -707,7 +707,7 @@ def test_models_unusable_group_not_completed(
     lines = out.splitlines()
     group = lines.index(next(line for line in lines if line.startswith("不可用")))
     line_h = next(line for line in lines[group:] if "oa/model-h" in line)
-    assert "取不到输入上限" in line_h
+    assert "无法取得输入上限" in line_h
     assert not any(line.startswith("  oa/model-h") for line in lines)
     refs = _completion_refs(out, tmp_path)
     assert "oa/model-h" not in refs
@@ -924,10 +924,8 @@ def test_models_without_gateway(
 ) -> None:
     assert cli.main(["models"]) == 0
     captured = capsys.readouterr()
-    assert "网关没有运行" in captured.err
-    assert (
-        "来源 sub（类型 codex）：没有取到模型定义，网关与缓存里都没有" in captured.out
-    )
+    assert "网关未运行" in captured.err
+    assert "来源 sub（类型 codex）：模型定义未取得，网关与缓存中均没有" in captured.out
     assert _start_pids(gateway_ready) == []
 
 

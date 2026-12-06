@@ -121,8 +121,8 @@ def origin_text(source_type: str, origin: Origin) -> str | None:
     """一个来源的外部数据出自哪里的说法，按来源类型写（设计 0.5 1.6 第 3 条）。
 
     订阅来源说模型定义，`openrouter` 类来源说目录；`openai`、`anthropic` 类来源
-    没有外部数据，为 None。取到时形如“模型定义取自网关”，取不到时形如“没有取到
-    模型定义，网关与缓存里都没有”。
+    没有外部数据，为 None。取到时形如“模型定义取自网关”，取不到时形如“模型定义
+    未取得，网关与缓存中均没有”；调用方以“来源 X 的”起头。
     """
     if source_type in SUBSCRIPTION_TYPES:
         what, live, after = "模型定义", "网关", "网关"
@@ -135,25 +135,28 @@ def origin_text(source_type: str, origin: Origin) -> str | None:
         return f"{what}取自{live}"
     if origin == "cache":
         return f"{what}取自缓存"
-    return f"没有取到{what}，{after}与缓存里都没有"
+    return f"{what}未取得，{after}与缓存中均没有"
 
 
 _LIMIT_ORIGIN_TEXT: dict[LimitOrigin, str] = {
     "config": "配置的 context",
     "gateway": "网关模型定义的总窗口减去预留",
     "catalog": "OpenRouter 目录的总窗口减去预留",
-    "none": "没有出处",
+    "none": "无出处",
 }
-# 写给使用者的办法：补上 context；调用方另写“或者改用另一个模型”
-UNUSABLE_FIX = "在 [models] 里为它写 context（一次请求最多能送入的输入）"
+
+
+def unusable_fix(ref: str) -> str:
+    """写给使用者的办法：为模型补上 context；调用方另写“或者改用另一个模型”。"""
+    return f"在 [models] 里为 {ref} 写 context（一次请求最多能送入的输入）"
 
 
 def unusable_text(item: Unusable) -> str:
     """不可用的原因与读数，供启动、`models` 与诊断共用的一句话。"""
     if item.reason == "unknown" or item.input_limit is None:
         return (
-            "取不到输入上限：配置里没有写 context，网关的模型定义与 OpenRouter "
-            "目录里也没有"
+            "无法取得输入上限：配置里未写 context，网关的模型定义与 OpenRouter "
+            "目录中也没有"
         )
     return (
         f"输入上限 {item.input_limit} 小于 {MIN_INPUT}"
@@ -413,10 +416,10 @@ def _fetch_catalog() -> dict[str, _CatalogEntry]:
     except urllib.error.HTTPError as error:
         error.close()
         raise GatewayError(
-            f"取不到 OpenRouter 目录 {url}：状态码 {error.code}"
+            f"无法取得 OpenRouter 目录 {url}：状态码 {error.code}"
         ) from None
     except (urllib.error.URLError, OSError, ValueError) as error:
-        raise GatewayError(f"取不到 OpenRouter 目录 {url}：{error}") from None
+        raise GatewayError(f"无法取得 OpenRouter 目录 {url}：{error}") from None
 
 
 def _catalog(

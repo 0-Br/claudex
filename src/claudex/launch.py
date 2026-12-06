@@ -42,7 +42,7 @@ from claudex.output import ConfigError, KeyFileError, LaunchError, UsageError, n
 type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
 # 订阅 id 不在网关模型定义的缓存里时，提示里写的原因（设计 1.5）
-CACHE_MISS = "在网关模型定义的缓存里没有找到（缓存还没有建立，或者模型已下线）"
+CACHE_MISS = "不在网关模型定义的缓存中（缓存尚未建立，或者模型已下线）"
 
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
@@ -167,7 +167,7 @@ def resolve_selection(
     """
     if all_ref is not None and (model is not None or overrides):
         raise UsageError(
-            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同用",
+            "--all 不能与 --model、--fable、--opus、--sonnet、--haiku 同时使用",
             "只写 --all，或者只写其余的选项",
         )
     name = config.default_profile if profile is None else profile
@@ -213,8 +213,7 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
         record = profiles.read().get(name)
     except profiles.RecordsError as error:
         note(
-            f"claudex：{error.message}；{error.fix}；"
-            f"这一次从 main（{profile.main}）开始"
+            f"claudex：{error.message}；{error.fix}；本次从 main（{profile.main}）开始"
         )
         return selection
     if record is not None and record.main != profile.main:
@@ -225,7 +224,7 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
             except profiles.RecordsError as error:
                 note(
                     f"claudex：{error.message}；{error.fix}；"
-                    f"这一次从 main（{profile.main}）开始"
+                    f"本次从 main（{profile.main}）开始"
                 )
                 return selection
             stale = record is not None and record.main != profile.main
@@ -233,19 +232,19 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
                 profiles.forget(name)
         if stale and record is not None:
             note(
-                f"claudex：profile {name} 的 main 改成了 {profile.main}，删去了它"
-                f"记住的主模型 {record.model}，这一次从 main 开始"
+                f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
+                f" profile {name} 记住的主模型 {record.model}；本次从 main 开始"
             )
             return selection
     if record is None:
         return selection
-    start = f"这一次从 main（{profile.main}）开始；记录仍然保留"
+    start = f"本次从 main（{profile.main}）开始；记录保留"
     channels = lineup.cached_definition_ids()
     if not profiles.contains(config, profile, record.model, channels):
         where = (
             CACHE_MISS
             if profiles.missing_from_cache(config, record.model, channels)
-            else "已经不在这个 profile 的五个位置与 menu 里"
+            else "已不在该 profile 的五个位置与 menu 中"
         )
         note(f"claudex：profile {name} 记住的主模型 {record.model} {where}，{start}")
         return selection
@@ -278,14 +277,14 @@ def settle_remembered(selection: Selection, found: Lineup) -> Selection:
     if item is not None:
         note(
             f"claudex：profile {selection.profile} 记住的主模型 {ref} 不可用："
-            f"{lineup.unusable_text(item)}；这一次从 main（{selection.main}）开始；"
-            "记录仍然保留"
+            f"{lineup.unusable_text(item)}；本次从 main（{selection.main}）开始；"
+            "记录保留"
         )
         return replace(selection, remembered=None)
     if found.get(ref) is None:
         note(
-            f"claudex：profile {selection.profile} 记住的主模型 {ref} 此刻不在清单里，"
-            f"这一次从 main（{selection.main}）开始；记录仍然保留"
+            f"claudex：profile {selection.profile} 记住的主模型 {ref} 当前不在清单里；"
+            f"本次从 main（{selection.main}）开始；记录保留"
         )
         return replace(selection, remembered=None)
     return replace(selection, main=ref, main_from="remembered", remembered=None)
@@ -373,14 +372,14 @@ def absorb_saved_model(
             profiles.remember(name, ref, config.profiles[name].main)
         except profiles.RecordsError as error:
             tell(
-                f"claudex：会话里保存的主模型 {ref} 没有记下：{error.message}；"
+                f"claudex：会话中保存的主模型 {ref} 未记录：{error.message}；"
                 f"{error.fix}"
             )
         return
     if not refs and saved in TIERS:
         tell(
-            f"claudex：会话里保存的主模型是级别名 {saved}，它不对应具体的模型，"
-            "没有记下；要记住主模型，请在 /model 的菜单里选择具体的模型"
+            f"claudex：会话中保存的主模型是级别名 {saved}，不对应具体的模型，"
+            "未记录；如需记住主模型，请在 /model 的菜单中选择具体的模型"
         )
         return
     shown = refs[0] if len(refs) == 1 else saved
@@ -388,14 +387,14 @@ def absorb_saved_model(
     if not refs:
         reason = _unmapped_reason(config, saved, channels)
     elif not owners:
-        reason = "它不在任何 profile 的五个位置与 menu 里"
+        reason = "不在任何 profile 的五个位置与 menu 中"
     elif len(names) == 1:
-        reason = f"{names[0]} 的几个来源都提供它，不知道是哪一个"
+        reason = f"profile {names[0]} 的多个来源都提供这个模型，无法确定归属"
     else:
-        reason = f"{'、'.join(names)} 都含有它"
+        reason = f"profile {'、'.join(names)} 都包含这个模型"
     tell(
-        f"claudex：会话里保存的主模型 {shown} 没有记下：{reason}；要从它开始，"
-        "使用 --model，或者修改 profile 的 main"
+        f"claudex：会话中保存的主模型 {shown} 未记录：{reason}；"
+        "如需从这个模型开始，使用 --model，或者修改 profile 的 main"
     )
 
 
@@ -426,7 +425,7 @@ def _describe(model: Model, labels: Sequence[str]) -> str:
 def _labels(selection: Selection, ref: str) -> list[str]:
     labels = ["主模型"] if selection.main == ref else []
     labels.extend(
-        f"这一次的 {t} 级别" if t in selection.replaced else f"{t} 级别"
+        f"本次的 {t} 级别" if t in selection.replaced else f"{t} 级别"
         for t in TIERS
         if selection.tiers[t] == ref
     )
@@ -706,9 +705,7 @@ def load_record(path: Path) -> SessionRecord:
         or not isinstance(loaded.get("fast"), bool)
         or not isinstance(loaded.get("extras"), str)
     ):
-        raise LaunchError(
-            f"记录文件 {path} 读不到或者格式不正确", "重新启动一次 claudex"
-        )
+        raise LaunchError(f"记录文件 {path} 无法读取或格式不正确", "重新启动 claudex")
     return cast("SessionRecord", loaded)
 
 
@@ -760,9 +757,9 @@ def _check_client_key_helper() -> None:
     helper = client_key_helper()
     if not helper.is_file() or not os.access(helper, os.X_OK):
         raise LaunchError(
-            f"{helper} 不存在或者不可执行，会话取不到访问网关的 key",
-            "以安装 claudex 时生成的命令运行 claudex，不要使用其他解释器运行它的模块；"
-            "仍然如此时重新安装 claudex",
+            f"{helper} 不存在或者不可执行，会话无法取得访问网关的 key",
+            "使用安装时生成的 claudex 命令启动，不要以其他解释器运行 claudex 的模块；"
+            "如仍失败，重新安装 claudex",
         )
 
 
@@ -801,7 +798,7 @@ def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> 
         if source.type in GENERIC_TYPES and keys.read_source_key(source.name) is None:
             raise LaunchError(
                 f"{label} {ref} 所在的来源 {source.name!r} 缺少 key 文件",
-                f"运行 claudex key set {source.name}，从标准输入给出它的 key",
+                f"运行 claudex key set {source.name}，从标准输入提供这个来源的 key",
             )
 
 
@@ -827,7 +824,7 @@ def _check_usable(selection: Selection, found: Lineup) -> None:
         if item is not None:
             raise LaunchError(
                 f"{label} {ref} 不可用：{lineup.unusable_text(item)}",
-                f"{lineup.UNUSABLE_FIX}；或者改用另一个模型，临时替换："
+                f"{lineup.unusable_fix(ref)}；或者改用另一个模型，临时替换："
                 f"claudex {option} <模型引用>；运行 claudex models 查看清单",
             )
 
@@ -882,34 +879,35 @@ def _report_view(report: view.SyncReport) -> None:
     if report.stranded:
         names = "、".join(item.name for item in report.stranded)
         note(
-            f"claudex：视图目录里有没能并入您的 Claude 配置的条目：{names}；"
-            "运行 claudex doctor 查看处理的办法"
+            f"claudex：视图目录里有未能并入您的 Claude 配置的条目：{names}；"
+            "运行 claudex doctor 查看处理办法"
         )
     if report.reset:
         note(
-            "claudex：claudex 一侧的设置与上一次的底稿没能比较，"
-            "已按照您的用户设置重写；运行 claudex doctor 查看详情"
+            "claudex：claudex 一侧的设置未能与上次的底稿比较，"
+            "已按您的用户设置重新生成；运行 claudex doctor 查看详情"
         )
     if report.dropped:
         keys_text = "、".join(".".join(path) for path in report.dropped)
         note(
-            f"claudex：claudex 一侧的设置改动因与您的用户设置冲突而丢弃：{keys_text}；"
+            f"claudex：claudex 一侧的设置改动与您的用户设置冲突，已丢弃：{keys_text}；"
             "运行 claudex doctor 查看详情"
         )
 
 
 _MAIN_ORIGINS: dict[MainFrom, str] = {
-    "--model": "启动选项",
-    "--all": "启动选项",
-    "remembered": "上次保存",
-    "main": "main",
+    "--model": "取自启动选项",
+    "--all": "取自启动选项",
+    "remembered": "取自上次保存",
+    "main": "取自 main",
 }
+DEFAULT_EFFORT_TEXT = "默认"
 
 
 def _effort_text(saved: str | None, model: Model) -> str:
-    """启动那一行里推理强度的写法：缺省、保存值，或者“保存值→实际值”。"""
+    """启动那一行里推理强度的写法：默认、保存值，或者“保存值→实际值”。"""
     if saved is None:
-        return "缺省"
+        return DEFAULT_EFFORT_TEXT
     if saved not in effort.LEVELS:
         return saved
     actual = effort.resolve(cast("effort.EffortLevel", saved), model.efforts)
@@ -918,19 +916,23 @@ def _effort_text(saved: str | None, model: Model) -> str:
     return saved if actual == saved else f"{saved}→{actual}"
 
 
-def _announce(selection: Selection, main_model: Model) -> None:
-    """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度。
+def _announce(selection: Selection, main_model: Model, *, fast: bool) -> None:
+    """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度，
+    带 `--fast` 时另写 Fast 已开启。
 
-    推理强度取视图用户设置里按网关 id 保存的档位，没有时写“缺省”（设计 1.5）；在
-    视图同步之后读取，同步保留 claudex 一侧保存的档位。保存的档位按这个模型的档位
-    集合换算（`effort.resolve`）之后不同时写成“保存值→实际值”。
+    推理强度取视图用户设置里按网关 id 保存的档位，没有时写“默认值”（设计 1.5）；
+    在视图同步之后读取，同步保留 claudex 一侧保存的档位。保存的档位按这个模型的
+    档位集合换算（`effort.resolve`）之后不同时写成“保存值→实际值”。
     """
     level = _effort_text(view.saved_effort(main_model.gateway_id), main_model)
-    # “为”与英文的档位之间加空格，与“缺省”之间不加
-    joint = "" if level == "缺省" else " "
+    effort_part = (
+        "推理强度为默认值" if level == DEFAULT_EFFORT_TEXT else f"推理强度 {level}"
+    )
+    fast_part = "，Fast 已开启" if fast else ""
     note(
-        f"claudex：这一次使用 profile {selection.profile}，主模型 {selection.main}"
-        f"（{_MAIN_ORIGINS[selection.main_from]}），推理强度为{joint}{level}"
+        f"claudex：本次启动使用 profile {selection.profile}，"
+        f"主模型 {selection.main}（{_MAIN_ORIGINS[selection.main_from]}），"
+        f"{effort_part}{fast_part}"
     )
 
 
@@ -979,7 +981,7 @@ def launch(
         )
     report = view.sync(before_rewrite=late_absorber(config, saved_at_start))
     _report_view(report)
-    _announce(selection, main_model)
+    _announce(selection, main_model, fast=fast)
     renderer = resolve_renderer(config)
     settings = build_settings(
         config, selection, found, fast=fast, renderer=renderer, extra=claude_extra

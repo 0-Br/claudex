@@ -188,7 +188,7 @@ def test_compact_keys_removed(write_config: WriteConfig, key: str) -> None:
     error = _error(write_config, f"{key} = 0.9\n" + SOURCES_OK + PROFILE_OK)
     assert key in error.message
     assert "0.5" in (error.fix or "")
-    assert "删去" in (error.fix or "")
+    assert "删除" in (error.fix or "")
 
 
 def test_type_sets() -> None:
