@@ -119,6 +119,8 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 
 文档写明 Claude Code 自己写入时，“writes each entry under the model's canonical name … and matches that model's alias, date-suffixed, `[1m]`, and recognized provider-specific IDs to the same entry.”（官方文档，2026-11-29，对照 2.1.332；来源 2）。对一个不认识的网关 id，`/effort` 的保存以这个网关 id 为键；选择器的行带 `behavesAs` 时同样以网关 id 为键，不落到所写 Claude 型号的条目上（实测，2026-12-05，2.1.336；来源 18）。`/autocompact` 保存时以什么为键，未核实：缺少一次交互会话的读数。
 
+交互会话里 `/context` 的分母取 Claude Code 对这个模型 id 假定的窗口：不认识的 id 是 1M，不取启动设置里 `modelSettings` 的 `autoCompactWindow`；`/context` 另列一项 `Compact buffer`。自动压缩关闭时，`autoCompactWindow` 不影响 `/context` 与状态栏的任何显示，`/config` 的压缩窗口一项仍显示它，并注明来自命令行参数。状态栏按上游报告的输入算出的上下文占用，与 `/context` 的本地估算可以相差几个点（实测，2026-12-05，2.1.337；来源 20）。
+
 ## 5. 主模型由谁决定：`model`、`ANTHROPIC_DEFAULT_MODEL` 与 `availableModels`
 
 核对：2026-11-29
@@ -237,6 +239,8 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 
 由此，当前目录下的 `.claude` 正好是主配置目录时（从主目录启动），主配置目录里的 `settings.json` 同时是用户设置与共享项目设置，存入共享项目设置的规则直接改写它；本地项目设置的规则对此后从主目录启动的普通会话同样生效。在其他目录里启动时，这类规则写入那个目录自己的 `.claude/`。
 
+交互会话的读数与此一致：从主目录启动时，`/status` 的 Setting sources 把主目录的 `.claude/settings.json` 列为共享项目设置，用户设置里的键因此也以项目设置的身份生效，例如 `/config` 的自动压缩一项注明被共享项目设置压住；交互会话照常弹出信任框，不经 `CLAUDE_CONFIG_DIR` 启动的普通会话从主目录启动时同样如此（实测，2026-12-05 与 2026-12-06，2.1.337；来源 20）。
+
 ## 9. 请求、鉴权与网关的模型发现
 
 核对：2026-11-29
@@ -289,7 +293,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - 不认识的 id 之下 `effort` 是否出现：§4.1 读到这样的 id 照常发出档位，但状态栏是否把它当作支持推理强度的模型没有读数；所选的档位高于 `maxEffortLevel` 时界面与 `effort.level` 怎样显示。
 - `cost.total_cost_usd` 对不认识的 id 怎样计价，是否包含 subagent 的花费。
 - 经网关、以 `apiKeyHelper` 鉴权的会话里 `rate_limits` 是否出现。文档写明网关应当原样转发 `anthropic-ratelimit-unified-*` 响应头（官方文档，llm-gateway-protocol 页，2026-11-29，原文未摘录；来源 5），但会话的输入里有没有这个字段，取决于网关与上游是否给出这些头。
-- `context_window.context_window_size` 对不认识的 id 是否是 1000000，带 `modelSettings` 的 `autoCompactWindow` 时是否改变。旁证：2026-12-05 一次经网关的交互会话（2.1.337，启动设置里写了 `autoCompactWindow`，自动压缩处于关闭状态），`/context` 的分母是 1m，`/config` 的压缩窗口一项显示启动设置写的值；状态栏输入里的这个字段本身没有读取。
+- `context_window.context_window_size` 对不认识的 id 是否是 1000000，带 `modelSettings` 的 `autoCompactWindow` 时是否改变。旁证是 §4.3“`modelSettings`”末段 `/context` 与 `/config` 的读数；状态栏输入里的这个字段本身没有读取。
 
 ## 来源
 
@@ -312,3 +316,4 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 17. 源码：Claude Code 2.1.280 与 2.1.281 的程序里状态栏载荷的构造段，`LC_ALL=C grep -aoE '.{80}model_scoped.{120}' <程序>`，2026-09-24。
 18. 实测：交互会话里的保存实验，共两轮，使用假主目录、视图目录与本地的假网关，由维护者在终端里操作，另有一个进程每 0.2 秒记录一次视图目录用户设置的变化，2026-12-05，Claude Code 2.1.336；原始记录不随仓库保存。
 19. 实测：输出上限的实验，隔离的假主目录，`claude -p` 只连接本机的假网关，假网关记下每次请求的 `max_tokens`，实验分三种情形：不认识的 id、`modelPicker` 行写了 `behavesAs` 的 id、第一次回答报告在 32000 处截断；2026-12-05，Claude Code 2.1.337；原始记录不随仓库保存。
+20. 实测：经网关的交互会话，从主目录启动，读 `/context`、`/config`、`/status` 与状态栏，另在不经 `CLAUDE_CONFIG_DIR` 的普通会话里从主目录启动、看是否弹出信任框，2026-12-05 与 2026-12-06，Claude Code 2.1.337；原始记录不随仓库保存。

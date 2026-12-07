@@ -59,6 +59,8 @@ claudex 以一份专用的启动设置运行 Claude Code，将模型请求经本
 
 依赖的方向：`cli` 在最上层；`launch` 与 `doctor` 使用 `view`、`lineup` 与 `gateway`；`gateway` 与 `lineup` 使用 `config`、`keys` 与 `effort`；`paths` 与 `output` 在最下层，不依赖其他模块。
 
+模型在网关里的 id 只由 `lineup.gateway_id_for` 定义：通用来源是 `<来源名>/<上游 id 把 / 换成 ->`，生成的网关配置以来源名作 `prefix`、以换过的上游 id 作别名，例如 `openrouter/moonshotai-kimi-k3.1-pro`；订阅来源就是上游的 id。网关的日志与管理接口里出现的是这个 id，按它找回配置里的模型引用。
+
 ## 启动次序
 
 1. 解析参数：遇到无法识别的词时，以退出码 2 结束。
