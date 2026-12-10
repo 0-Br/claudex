@@ -26,6 +26,15 @@ path = "src/claudex/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/claudex"]
 
+# 可编辑安装何时重建：uv 缺省只看 pyproject.toml 这类文件，只改版本号时包的元信息
+# 会停在旧版本；写了 cache-keys 就取代缺省值，所以 pyproject.toml 与 src 一并列出。
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { dir = "src" },
+    { file = "src/claudex/__init__.py" },
+]
+
 # 类型检查：standard 档，源码包与测试都在检查面内，零诊断。解释器不写在这里，
 # 运行时用 --pythonpath 指向项目环境。
 [tool.basedpyright]
