@@ -122,12 +122,17 @@ class FakeGateway:
     log_file: Path
 
     def set_data(self, data: Mapping[str, object]) -> None:
-        """写入夹具数据；假网关在下一个请求时读到。"""
+        """写入夹具数据；假网关在下一个通过鉴权的请求时读到。
+
+        可选键 `startup` 的值是从请求路径到 JSON 对象列表的映射。假网关对各路径
+        按序返回 HTTP 200 和相应对象。序列耗尽后改用常规应答；再次写入夹具数据
+        不重置正在运行的子进程里的序列进度。
+        """
         self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.data_file.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
 
     def requests(self) -> list[dict[str, object]]:
-        """假网关记下的全部事件与请求，按时间先后。"""
+        """按写入顺序读取全部事件与请求，包括健康检查及随后同路径的读取。"""
         if not self.log_file.exists():
             return []
         lines = self.log_file.read_text(encoding="utf-8").splitlines()

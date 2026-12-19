@@ -30,7 +30,9 @@
   等待的秒数 `delay`；只写 `delay` 时等待之后给出缺省的应答；`truncate` 为真时
   应答体写到一半就关闭连接，状态码取 `status`），`rejections`（按
   模型 id 列出以 400 拒绝的特性：`tools`、`image`、`effort:<档位>`），`unhealthy`
-  （为真时 `/v1/models` 一律 503），`start_delay`（开始监听之前等待的秒数）。
+  （为真时 `/v1/models` 一律 503），`start_delay`（开始监听之前等待的秒数），
+  `startup`（请求路径到 JSON 对象列表；鉴权通过且未被 `unhealthy` 拒绝时按路径
+  依次返回 HTTP 200 和一个对象，耗尽后走常规应答；进度保存在子进程内）。
 - 配置文件旁边的 `fake-gateway-requests.jsonl` 每行记一个事件：启动时记 `event`、
   `pid`、`argv`、`cwd`、`writable_path`、`umask`；每个请求记 `method`、`path`、
   `auth`（`client`、`management` 或 `none`）与 JSON 请求体，不记请求头的值；
@@ -290,6 +292,7 @@ class _Gateway:
         self.data_path = config_path.parent / DATA_NAME
         self.log_path = config_path.parent / LOG_NAME
         self.lock = threading.Lock()
+        self._startup_positions: dict[str, int] = {}
         self.content: dict[str, object] = {}
         self.signature: tuple[int, int, int] | None = None
         self.reload()
@@ -302,6 +305,21 @@ class _Gateway:
         if not self.data_path.exists():
             return {}
         return _mapping(json.loads(self.data_path.read_text(encoding="utf-8")))
+
+    def startup_response(
+        self, path: str, data: dict[str, object]
+    ) -> dict[str, object] | None:
+        """领取本路径的下一份应答；没有应答可领取时返回 None。"""
+        sequence = _list(_mapping(data.get("startup")).get(path))
+        with self.lock:
+            position = self._startup_positions.get(path, 0)
+            if position >= len(sequence):
+                return None
+            response = sequence[position]
+            if not isinstance(response, dict):
+                raise ValueError(f"startup[{path!r}][{position}] 必须是 JSON 对象")
+            self._startup_positions[path] = position + 1
+        return cast("dict[str, object]", response)
 
     def reload(self) -> None:
         """读入配置，需要时就地写回哈希与 `server-id`。"""
@@ -440,19 +458,22 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
                 # 协议版本不是凭据，记下取值供用例核对
                 entry["anthropic_version"] = self.headers.get("anthropic-version")
             gateway.log(entry)
-            data = gateway.data()
-            if path.startswith("/v8/management/"):
-                if auth != "management":
-                    self._reply(401, {"error": "unauthorized"})
-                    return
-                self._management(method, path, _mapping(body), data)
-                return
-            if auth != "client":
+            required_auth = (
+                "management" if path.startswith("/v8/management/") else "client"
+            )
+            if auth != required_auth:
                 self._reply(401, {"error": "unauthorized"})
+                return
+            data = gateway.data()
+            if (method, path) == ("GET", "/v1/models") and data.get("unhealthy"):
+                self._reply(503, {"error": "unhealthy"})
+                return
+            startup = gateway.startup_response(path, data)
+            if startup is not None:
+                self._reply(200, startup)
+            elif required_auth == "management":
+                self._management(method, path, _mapping(body), data)
             elif (method, path) == ("GET", "/v1/models"):
-                if data.get("unhealthy"):
-                    self._reply(503, {"error": "unhealthy"})
-                    return
                 models = [{"id": i, "object": "model"} for i in gateway.model_ids()]
                 self._reply(200, {"object": "list", "data": models})
             elif (method, path) == ("POST", "/v1/messages"):
