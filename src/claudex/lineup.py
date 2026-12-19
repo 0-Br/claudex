@@ -1,6 +1,7 @@
 """模型的清单与元数据：网关的模型定义、OpenRouter 目录与配置里的例外，带缓存。
 
-清单是各来源的选择与网关的 `/v1/models` 求交的结果。每个模型的五项元数据按设计
+在线清单区分路由出现和来源得到核实，使用逐凭据注册与配置型路由的独有见证核对
+归属。来源筛选不参与注册证据的取得。每个模型的五项元数据按设计
 §5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
 目录；显示名最后退到上游的 id。参考单价与智能指数取自模型对应的同一个目录条目
 （设计 1.6）。上下文换算成输入上限，小于 `MIN_INPUT` 或者取不到的模型不可用，
@@ -20,12 +21,21 @@ import urllib.request
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
 from claudex import effort, paths
-from claudex.config import GENERIC_TYPES, SUBSCRIPTION_TYPES, Config, Source, parse_ref
+from claudex.config import (
+    GENERIC_TYPES,
+    SUBSCRIPTION_TYPES,
+    Config,
+    GatewayRoutes,
+    Source,
+    gateway_id_for,
+    parse_ref,
+    read_gateway_routes,
+)
 from claudex.effort import EffortLevel
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
@@ -55,6 +65,9 @@ CACHE_SCORE_KEY = "intelligence"
 type _CatalogData = tuple[dict[str, _CatalogEntry], Origin]
 _CATALOG_SCOPE: ContextVar[dict[tuple[bool, bool], _CatalogData] | None] = ContextVar(
     "catalog_scope", default=None
+)
+_COLD_ROUTE_PROOF: ContextVar[Callable[[], GatewayRoutes | None] | None] = ContextVar(
+    "cold_route_proof", default=None
 )
 
 
@@ -173,6 +186,37 @@ def unusable_text(item: Unusable) -> str:
 
 
 @dataclass(frozen=True)
+class SourceProof:
+    """一个运行 ID 的来源判定；证据不足时可标为仍可等候。"""
+
+    owners: frozenset[str]
+    unknown: str | None = None
+    pending: bool = False
+
+    def problem(self, source: str) -> str | None:
+        """返回相对于指定来源的冲突或证据缺口。"""
+        if len(self.owners) > 1:
+            return f"模型来源冲突：{'、'.join(sorted(self.owners))} 同时登记"
+        if self.unknown is not None:
+            return f"无法核实模型来源：{self.unknown}"
+        if self.owners != {source}:
+            return (
+                "模型来源冲突：运行中的登记不属于指定来源"
+                if self.owners
+                else "无法核实模型来源：没有找到对应登记"
+            )
+        return None
+
+
+@dataclass(frozen=True)
+class CredentialSnapshot:
+    """同轮诊断所需的凭据结果，不将条目写入对象的呈现文本。"""
+
+    files: list[dict[str, object]] | None = field(repr=False)
+    error: GatewayError | None = None
+
+
+@dataclass(frozen=True)
 class Lineup:
     """这次启动可以选到的全部模型。
 
@@ -192,6 +236,17 @@ class Lineup:
     defined: Mapping[str, frozenset[str]] = field(
         default_factory=dict[str, frozenset[str]]
     )
+
+    source_proofs: Mapping[str, SourceProof] | None = None
+    credentials: CredentialSnapshot | None = field(default=None, repr=False)
+
+    def source_problem(self, config: Config, ref: str) -> str | None:
+        """返回模型引用的来源问题；未启用在线核对时不判定。"""
+        if self.source_proofs is None:
+            return None
+        name, upstream = parse_ref(ref)
+        proof = self.source_proofs.get(gateway_id_for(config.sources[name], upstream))
+        return None if proof is None else proof.problem(name)
 
     def get(self, ref: str) -> Model | None:
         """按模型引用查找可用的模型；不可用的模型经 `unusable` 取。"""
@@ -230,16 +285,6 @@ class _Definition:
 
 # -----------------------------------------------------------------------------
 # 通用的小工具
-
-
-def gateway_id_for(source: Source, upstream_id: str) -> str:
-    """模型在网关里的 id。
-
-    通用来源是 `<来源名>/<上游 id 把 / 换成 ->`，订阅来源就是上游的 id。
-    """
-    if source.type in GENERIC_TYPES:
-        return f"{source.name}/{upstream_id.replace('/', '-')}"
-    return upstream_id
 
 
 def _positive_int(value: object) -> int | None:
@@ -705,6 +750,16 @@ def catalog_scope() -> Generator[None]:
         _CATALOG_SCOPE.reset(token)
 
 
+@contextmanager
+def cold_route_scope(read_proof: Callable[[], GatewayRoutes | None]) -> Generator[None]:
+    """每轮重新读取启动证据，避免在线改写撤销证据后继续使用旧证明。"""
+    token = _COLD_ROUTE_PROOF.set(read_proof)
+    try:
+        yield
+    finally:
+        _COLD_ROUTE_PROOF.reset(token)
+
+
 def static_metadata(
     config: Config, *, refresh: bool = False, readonly: bool = False
 ) -> Mapping[str, StaticMeta]:
@@ -936,6 +991,133 @@ def build_lineup(
     )
 
 
+def registered_providers(
+    client: GatewayClient, files: Iterable[Mapping[str, object]]
+) -> dict[str, frozenset[str]]:
+    """以网关实际注册为准，按模型 ID 汇总不同的订阅提供方。"""
+    providers: dict[str, set[str]] = {}
+    for entry in files:
+        if entry.get("disabled") is True or entry.get("status") == "disabled":
+            continue
+        provider = entry.get("provider")
+        filename = entry.get("name")
+        name = filename if isinstance(filename, str) and filename else entry.get("id")
+        if (
+            not isinstance(provider, str)
+            or not provider
+            or not isinstance(name, str)
+            or not name
+        ):
+            raise GatewayError("无法核实网关的凭据注册：凭据清单缺少提供方或注册标识")
+        for model_id in client.registered_model_ids(name):
+            providers.setdefault(model_id, set()).add(provider)
+    return {model_id: frozenset(owners) for model_id, owners in providers.items()}
+
+
+def _proof_for_model(
+    model_id: str,
+    routes: frozenset[str],
+    table: GatewayRoutes,
+    subscriptions: Mapping[str, frozenset[str]] | None,
+    subscription_names: Mapping[str, str],
+    *,
+    cold_loaded: bool,
+) -> SourceProof:
+    """将配置型前缀、实时订阅注册与路由见证合在同一份判定中。"""
+    configured = table.owners(model_id)
+    names = {entry.source or "额外配置" for entry in configured}
+    if len(configured) > 1 and len(names) == 1:
+        return SourceProof(frozenset(), "多个配置条目匹配同一模型 ID，存在来源冲突")
+    if subscriptions is None:
+        return SourceProof(frozenset(names), "未能读取逐凭据注册")
+    names.update(
+        subscription_names.get(provider, f"订阅通道 {provider}")
+        for provider in subscriptions.get(model_id, ())
+    )
+    if table.force_prefix:
+        shadowing = [
+            entry
+            for entry in table.entries
+            if entry.prefix and model_id in (entry.alias, entry.upstream)
+        ]
+        if unresolved := [
+            entry
+            for entry in shadowing
+            if not (cold_loaded and f"{entry.prefix}/{entry.alias}" in routes)
+            and not table.prefix_is_observed(entry, routes)
+        ]:
+            pending = all(table.prefix_witnesses(entry) for entry in unresolved)
+            return SourceProof(
+                frozenset(names), "未确认同来源的裸路由已经消失", pending
+            )
+    return SourceProof(frozenset(names))
+
+
+def _verify_sources(
+    config: Config,
+    found: Lineup,
+    table: GatewayRoutes,
+    subscriptions: Mapping[str, frozenset[str]] | None,
+    credentials: CredentialSnapshot | None,
+) -> Lineup:
+    """在外层按网关 ID 证明归属，显示过滤不参与证据的取得。"""
+    assert found.routable is not None
+    names = {
+        source.type: source.name
+        for source in config.sources.values()
+        if source.type in SUBSCRIPTION_TYPES
+    }
+    read_proof = _COLD_ROUTE_PROOF.get()
+    cold_loaded = read_proof is not None and read_proof() == table
+    proofs = {
+        model_id: _proof_for_model(
+            model_id,
+            found.routable,
+            table,
+            subscriptions,
+            names,
+            cold_loaded=cold_loaded,
+        )
+        for model_id in found.routable
+    }
+    checked = replace(found, source_proofs=proofs, credentials=credentials)
+    return replace(
+        checked,
+        models=tuple(
+            model
+            for model in checked.models
+            if not checked.source_problem(config, model.ref)
+        ),
+        unusable={
+            ref: item
+            for ref, item in checked.unusable.items()
+            if not checked.source_problem(config, ref)
+        },
+    )
+
+
+def _registration_snapshot(
+    client: GatewayClient,
+    previous: CredentialSnapshot | None,
+    *,
+    failed: bool,
+) -> tuple[CredentialSnapshot, dict[str, frozenset[str]] | None, bool]:
+    """失败的注册端点本次不重试；成功的空清单仍允许下一轮复查。"""
+    if previous is not None and previous.error is not None:
+        return previous, None, True
+    try:
+        files = client.credentials()
+    except GatewayError as error:
+        return CredentialSnapshot(None, error), None, True
+    snapshot = CredentialSnapshot(files)
+    if failed:
+        return snapshot, None, True
+    try:
+        return snapshot, registered_providers(client, files), False
+    except GatewayError:
+        return snapshot, None, True
+
+
 def assess_registration(
     config: Config, found: Lineup, refs: Iterable[str], *, routing_only: bool = False
 ) -> WaitDecision:
@@ -947,11 +1129,16 @@ def assess_registration(
     for ref in refs:
         name, upstream = parse_ref(ref)
         source = config.sources[name]
-        routed = gateway_id_for(source, upstream) in found.routable
+        model_id = gateway_id_for(source, upstream)
+        routed = model_id in found.routable
         live_ids = found.defined.get(source.type)
         missing_definition = live_ids is not None and upstream not in live_ids
         if missing_definition:
             incomplete.add(source.type)
+        proof = (found.source_proofs or {}).get(model_id)
+        if proof is not None and proof.problem(name):
+            pending |= proof.pending
+            continue
         if routing_only:
             pending |= not routed
             continue
@@ -985,11 +1172,21 @@ def wait_for_lineup(
         else ({}, cast("Origin", "none"))
     )
     failed_channels: set[str] = set()
+    table = read_gateway_routes() if client is not None else None
+    credentials: CredentialSnapshot | None = None
+    registry_failed = False
     while True:
         routable = frozenset(client.models()) if client is not None else None
         cached = _cached_channels() if channels else {}
         definitions = _definitions(channels, client, cached, failed_channels)
         found = _assemble_lineup(config, definitions, catalog, catalog_origin, routable)
+        if client is not None and table is not None:
+            credentials, subscriptions, registry_failed = _registration_snapshot(
+                client,
+                credentials,
+                failed=registry_failed,
+            )
+            found = _verify_sources(config, found, table, subscriptions, credentials)
         decision = assess(found)
         if not readonly:
             _save_definitions(

@@ -132,6 +132,87 @@ def test_port_changed_while_running_is_error(
     assert json.loads(paths.gateway_pid_file().read_text())["pid"] == running.pid
 
 
+@pytest.mark.parametrize("credential_ready", [True, False])
+def test_opaque_removal_is_refused_until_gateway_stops(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    credential_ready: bool,
+) -> None:
+    data: dict[str, object] = {"definitions": {"codex": [{"id": "model-a"}]}}
+    if not credential_ready:
+        data["credentials"] = []
+    fake_gateway.set_data(data)
+    extra = {
+        "api-keys": {
+            "openai-compatibility": [
+                {
+                    "name": "legacy",
+                    "base-url": "https://example.invalid/v1",
+                    "keys": [{"api-key": "fake-legacy-key"}],
+                    "models": [{"name": "model-a", "alias": "model-a"}],
+                }
+            ]
+        }
+    }
+    first = process.ensure_running(cfg, {}, extra=extra)
+    assert _client(cfg).models() == ["model-a"]
+    document = paths.gateway_config_file().read_bytes()
+    digest = paths.gateway_digest_file().read_bytes()
+    record = paths.gateway_pid_file().read_bytes()
+    for _ in range(2):
+        with pytest.raises(GatewayError, match="无法核实"):
+            process.ensure_running(cfg, {}, extra={})
+        assert paths.gateway_config_file().read_bytes() == document
+        assert paths.gateway_digest_file().read_bytes() == digest
+        assert paths.gateway_pid_file().read_bytes() == record
+        assert _start_pids(fake_gateway) == [first.pid]
+        assert _client(cfg).models() == ["model-a"]
+    assert all(entry.get("path") != "/v1/messages" for entry in fake_gateway.requests())
+    assert process.stop(cfg)
+    assert process.ensure_running(cfg, {}, extra={}).started
+    assert paths.gateway_digest_file().read_bytes() != digest
+
+
+def test_observable_prefix_change_and_unrelated_options_can_reload(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+) -> None:
+    fake_gateway.set_data({"definitions": {"codex": [{"id": "model-a"}]}})
+    sources = {
+        "openai-compatibility": [
+            {
+                "name": "legacy",
+                "prefix": "legacy",
+                "base-url": "https://example.invalid/v1",
+                "keys": [{"api-key": "fake-legacy-key"}],
+                "models": [{"name": "model-a"}, {"name": "witness"}],
+            }
+        ]
+    }
+    first = process.ensure_running(
+        cfg,
+        {},
+        extra={
+            "api-keys": sources,
+            "routing": {"force-model-prefix": False},
+        },
+    )
+    assert {"model-a", "legacy/model-a", "witness", "legacy/witness"} <= set(
+        _client(cfg).models()
+    )
+    synced = process.ensure_running(cfg, {}, extra={"api-keys": sources})
+    assert synced.rewritten
+    assert not synced.started
+    assert synced.pid == first.pid
+    updated = process.ensure_running(
+        cfg, {}, extra={"api-keys": sources, "debug": True}
+    )
+    assert updated.rewritten
+    assert not updated.started
+    assert updated.pid == first.pid
+    assert _start_pids(fake_gateway) == [first.pid]
+
+
 def test_reuse_existing_process(cfg: Config, fake_gateway: FakeGateway) -> None:
     first = process.ensure_running(cfg, {})
     assert "$2a$" in paths.gateway_config_file().read_text(encoding="utf-8")
@@ -140,6 +221,47 @@ def test_reuse_existing_process(cfg: Config, fake_gateway: FakeGateway) -> None:
     assert second.pid == first.pid
     assert second.rewritten is False
     assert len(_start_pids(fake_gateway)) == 1
+
+
+def test_route_change_and_revert_cannot_restore_startup_proof(cfg: Config) -> None:
+    first = process.ensure_running(cfg, {})
+    record = paths.gateway_pid_file()
+    data = json.loads(record.read_text(encoding="utf-8"))
+    assert len(data["routing_digest"]) == 64
+    assert process.cold_route_proof(cfg, first.pid) is not None
+    extra = {
+        "api-keys": {
+            "openai-compatibility": [
+                {
+                    "name": "separate",
+                    "prefix": "separate",
+                    "base-url": "https://example.invalid/v1",
+                    "keys": [{"api-key": "fake-separate-key"}],
+                    "models": [{"name": "model-c"}],
+                }
+            ]
+        }
+    }
+    assert process.ensure_running(cfg, {}, extra=extra).pid == first.pid
+    reset = json.loads(record.read_text(encoding="utf-8"))
+    assert "routing_digest" not in reset
+    assert process.cold_route_proof(cfg, first.pid) is None
+    assert process.ensure_running(cfg, {}, extra={}).pid == first.pid
+    assert json.loads(record.read_text(encoding="utf-8")) == reset
+    assert process.cold_route_proof(cfg, first.pid) is None
+
+
+def test_old_process_record_is_managed_but_never_backfilled(cfg: Config) -> None:
+    first = process.ensure_running(cfg, {})
+    record = paths.gateway_pid_file()
+    data = json.loads(record.read_text(encoding="utf-8"))
+    del data["routing_digest"]
+    old = json.dumps(data)
+    record.write_text(old, encoding="utf-8")
+    assert process.ensure_running(cfg, {}).pid == first.pid
+    assert process.cold_route_proof(cfg, first.pid) is None
+    assert record.read_text(encoding="utf-8") == old
+    assert process.stop(cfg)
 
 
 def test_stale_record_replaced(cfg: Config, fake_gateway: FakeGateway) -> None:

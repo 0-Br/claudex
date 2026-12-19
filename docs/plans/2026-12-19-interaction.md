@@ -53,7 +53,7 @@
 | --- | --- | --- | --- | --- |
 | 一 | 审查基线与验收夹具 | 无 | 设计与计划、假网关、夹具及其测试 | 先执行 |
 | 二 | 入口校验、网关就绪和主模型 | 一 | 假客户端与假服务、直连请求、进程、清单、启动、查询、诊断、探测与测试 | 串行 |
-| 三 | 来源隔离、公开正文与工具 | 二 | 配置、清单、归属、渲染、四个入口与测试 | 串行 |
+| 三 | 来源隔离、公开正文与工具 | 二 | 配置、清单、归属、渲染、网关进程与各同步入口、测试 | 串行 |
 | 四 | 费用、额度与 Fast | 三 | 状态栏、额度、启动及测试 | 串行 |
 | 五 | 配置视图与模型设置 | 三、四 | 视图、诊断、启动及测试 | 串行 |
 | 六 | 版本整合及文档 | 一至五 | 使用说明、架构与调查读数 | 最后执行 |
@@ -90,6 +90,11 @@
 - [ ] **T3.1 模型标识及来源**：修改 `src/claudex/config.py`、`src/claudex/gateway/render.py`、`src/claudex/profiles.py`、`src/claudex/lineup.py`、`src/claudex/launch.py`、`src/claudex/probe.py`、`src/claudex/doctor.py`、`src/claudex/cli.py` 与相应测试。先用同来源 `vendor/model-a` 与 `vendor-model-a` 复现配置冲突，再验证不同来源同名、额外片段与菜单冲突。使用网关原生前缀隔离；显式关闭导致不能保证来源时报告原因，不能悄悄改写使用者的明确选择。未选目标的动态冲突只在诊断中列明。对网关不可观测的注册关系说明证据边界。
   Interfaces：`src/claudex/config.py:gateway_id_for(source: Source, upstream_id: str) -> str` 为唯一 ID 换算入口，更新原 `lineup.gateway_id_for` 的所有引用。生成别名和检查冲突复用同一个换算。另修改 `src/claudex/gateway/client.py`、`tests/test_gateway_client.py` 与 `tests/fake_gateway.py`，为 `GatewayClient` 增加 `registered_model_ids(name: str) -> frozenset[str]`，读取 `/v8/management/credentials/models` 的 `models[].id`，凭据标识作编码后的查询参数，不进入错误与日志。订阅归属结合逐凭据注册和来源类型，配置型来源不依赖凭据枚举。`Lineup` 内部按目标 ID 传递唯一、冲突、未核实的判定及原因，启动、探测、菜单和归属共用。启动早期不能确证归属的保存只作为候选，在取得证据前不写入 profile。不能按缓存和显示过滤结果给有歧义的保存定归属。不得把来源不明的 ID 直接交给 `_probe_one`。
   验证：`uv run --locked python -m pytest tests/test_config.py tests/test_profiles.py tests/test_gateway_render.py tests/test_gateway_client.py tests/test_lineup.py tests/test_launch.py tests/test_probe.py tests/test_cli.py tests/test_doctor.py tests/test_templates.py`。加入被排除或未配置的来源仍登记同名 ID、凭据接口失败及回车保存的负例。以隔离实例先确认 `credentials/models` 返回形状和能见范围。配置切换必须用相同的必需 ID 始终在场、但旧的裸别名稍后才消失的场景核验；能通过前缀独有的注册变化证实生效时以该变化为准，若不可观察，不能依赖磁盘 `/config` 或摘要。旧路由不能排除时在既有截止点后报告未核实，不向有歧义的目标发送请求。通过假上游实际接收路径验证，不拿生成文件代替结果。核对模板与副本逐字相同、两份片段可解析，并同步 README 第 5、12 节。
+- [ ] **T3.1a 在线切换的写入条件**：修改 `src/claudex/gateway/process.py`、`src/claudex/gateway/render.py`、`src/claudex/cli.py`、`src/claudex/doctor.py` 和对应测试。按设计“来源隔离”统一核对会话启动、探测、网关启动、登录与诊断修复的配置同步。对运行中无法核实的来源切换，在改写配置与摘要前拒绝，不记录待核实目标。保持正常热加载和只读查询，不自动操作现有进程。
+  验证：`uv run --locked python -m pytest tests/test_gateway_process.py tests/test_gateway_render.py tests/test_cli.py tests/test_doctor.py tests/test_launch.py tests/test_probe.py`。模拟删除唯一一个与订阅同名且没有前缀的配置来源，前后清单不变。连续两次命令都不能误放行，原配置与摘要逐字不变，未发出推理请求。核对正常设置变化、存在独有注册信号的切换、旧进程已退出后冷启动的正例和只读查询。
+- [ ] **T3.1b 启动路由摘要**：在 `src/claudex/config.py`、`src/claudex/gateway/process.py`、`src/claudex/gateway/render.py`、`src/claudex/lineup.py` 和四个入口中，按设计“来源隔离”核对进程的启动路由与实际注册。删除按文件时间推断加载顺序的逻辑，进程年龄只用于就绪窗口。
+  Interfaces：`gateway-process.json` 增加可缺失的 `routing_digest`，由进程层记录。没有保存的证据不能根据已经运行后的配置重建。沿用原有配置输入摘要与进程锁，不另设状态文件。
+  验证：运行 T3.1a 的测试和 `tests/test_lineup.py`、`tests/test_config.py`。在隔离环境核对只有一个带前缀的同名模型时冷启动与复用成功，修改日志后仍正常，凭据变化不进入摘要，旧记录不能证明冷启动，路由改变再改回不会误用旧证明。重复核对不可观测的危险切换在写入之前被拒绝。
 - [ ] **T3.2 公开正文**：修改 `src/claudex/gateway/render.py`、`tests/test_gateway_render.py`，通过现有合并规则实现默认启用与显式关闭，其他相邻键保留。不改写历史阶段。
   验证：`uv run --locked python -m pytest tests/test_gateway_render.py`。检查默认、覆盖、旧配置首次同步、重复同步不改写与文件权限。隔离交互另核对说明、工具、作答前画面、最终回复、回放去重与推理摘要的区别。
 

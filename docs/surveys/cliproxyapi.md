@@ -92,6 +92,8 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 
 强制前缀的热加载可以通过注册变化核对。两版网关在开启 `routing.force-model-prefix` 后都移除了测试模型的裸 ID，关闭后又恢复；带前缀的 ID 始终存在。因此，仅观察带前缀的 ID 不能判断切换是否完成。在同一个兼容来源中另加一条与订阅模型同名的别名后，开启与关闭时该裸 ID 都只出现一次，带前缀的 ID 也都存在。关闭时，裸 ID 的 `owned_by` 在两版上都没有变化。因此，不能从这一项推断只有一个来源；同一来源的另一条独有别名则能反映前缀规则的切换（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
 
+只有一条同名裸路由、没有独有别名时，删除来源未必在清单中留下可辨认的变化。在只有模拟订阅的实例和另有一个无前缀兼容来源的实例中，订阅登记完成后的聚合 ID、订阅逐凭据 ID 和凭据提供方列表都相同。在后一实例中移除兼容来源后，以上三项、`owned_by` 和单模型详情在约 1.2 秒的观测期内均未变化。该实验不能证明热加载成功或失败，能证明这些读数不足以区分两种配置（实测，2026-12-19，8.1.8、8.1.31；来源 31）。
+
 ### 3.4 进程、日志与更新
 
 - 实验以 `-config <文件>` 与 `-local-model` 两个选项启动网关；带 `-local-model` 时，启动仍然向外获取 Antigravity 与 xAI 客户端的版本号，各留下一条取不到的告警，不影响就绪（实测，2026-12-01，8.1.8；来源 5）。`-local-model` 的说明原文未摘录。
@@ -109,7 +111,7 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 
 | 连接 | 何时 | 怎样关闭 |
 | --- | --- | --- |
-| 模型目录 `models.json`、`codex_client_models.json`、`devin_models.json`，目录源 `https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/`，备用 `https://models.router-for.me/` | 启动时抓取一次，之后每 3 小时一次 | `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 设为 `disabled` 或 `embed`，或者命令行 `-local-model` |
+| 模型目录 `models.json`、`codex_client_models.json`、`devin_models.json`，目录源 `https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/`，备用 `https://models.router-for.me/` | 启动时抓取一次，之后每 3 小时一次 | 不显式指定目录来源，启动时使用 `-local-model` 加载内嵌目录。8.1.31 的示例配置将显式来源写为 HTTP 地址或绝对路径，显式来源优先于该选项（官方文档与实测，2026-12-19；来源 33） |
 | 管理面板资源（GitHub 发布接口与一个回退页） | 启动时一次，之后定期 | `management.disable-control-panel` 或 `disable-auto-update-panel` 为真 |
 | Antigravity 客户端的版本清单 | 启动时一次，之后定期；不看有没有 Antigravity 凭据 | 没有找到关闭的键 |
 | xAI Grok CLI 的版本（`registry.npmjs.org`），v8 新增 | 启动时一次，之后每 3 小时 | 没有找到关闭的键 |
@@ -151,7 +153,7 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 - 带前缀的请求发往上游之前先剥掉前缀，再应用别名，例如客户端的 id `<前缀>/vendor/model-c:floor` 发往上游时是 `vendor/model-c:floor`（源码，2026-09-24，v7.3.15；来源 13）。
 - 在 `openai-compatibility` 里重复同一个 `alias` 会组成一个模型池：“The client still sees only one alias in the model list. Requests to that alias will round-robin across the upstream names below”（官方文档，示例配置，2026-11-29，对照 8.1.8；来源 2）。所以两个上游模型换算出同一个别名时，它们会合成一个池，而不是报错。
 - 模型注册表按模型 id 建一条记录，几个通道共用这条记录；两个订阅通道列出同一个上游 id 时，请求会在两个通道的凭据之间路由，调用方无法指定经由哪一条（源码，2026-09-27，v7.3.20 `internal/registry/model_registry.go`；来源 13）。未核实（按 7.3.20 读）。
-- `oauth.model-alias` 只作用于 OAuth 的通道：“NOTE: These aliases do not apply to any of the upstream groups under api-keys.”（官方文档，示例配置，2026-11-29；来源 2）。
+- `oauth.model-alias` 只作用于 OAuth 的通道：“NOTE: These aliases do not apply to any of the upstream groups under api-keys.”（官方文档，示例配置，2026-11-29；来源 2）。订阅别名也能写成带斜杠的完整 ID。在强制前缀开启时，通用来源的 `oa/model-a` 先出现在聚合清单里；订阅登记后，同一个 ID 也出现在该订阅凭据的模型清单里。因此，前缀本身不证明来源唯一（实测，2026-12-19，8.1.8、8.1.31；来源 32）。
 - 示例配置另有 `models.catalog`、`models.codex-catalog` 等可选的模型目录来源，“refreshed every 3 hours”（官方文档，2026-11-29；来源 2）。
 
 ## 5. 推理档位：`thinking.levels` 与网关的夹紧
@@ -507,6 +509,14 @@ v7.3.17 起，发往 ChatGPT 后端的 Codex 请求带 `X-Codex-Routing-Hint` �
 
 除注明 v8.1.8 的两处之外，本小节未核实（按 7.3.20 读）。
 
+### 11.4 Codex 的公开说明与历史回放
+
+Codex 的 `phase: commentary` 是公开消息，不是推理摘要。默认转换时，网关将公开说明放入带专用签名标记的 `thinking` 块，Claude Code 的普通视图不显示这段正文。开启 `client.claude.show-codex-commentary` 之后，网关还会输出一个 `text` 副本，普通视图能在工具调用之前显示这段说明。带标记的内容仍参与历史回放。模拟推理摘要没有出现在普通正文中（实测，2026-12-19，Claude Code 2.1.353，CLIProxyAPI 8.1.8、8.1.31；来源 29）。
+
+网关进程的 `CPA_VISIBLE_CODEX_COMMENTARY=1` 也会开启显示，配置中的 `false` 不能抵消这个环境开关。网关为每次请求固定显示策略，热加载不改变已经开始的响应流（源码，2026-12-19，v8.1.31；来源 30）。
+
+在流式与非流式的模拟历史中，两段公开说明和最终回答在两个版本上都各回放一次。8.1.8 回放末条回答时没有阶段值，8.1.31 保留 `final_answer`。交互验收中，在提问框等待作答时，普通视图已经依次显示读取文件前的说明、读取记录和提问前的说明；作答后两段说明仍可见。这一交互读数只覆盖 8.1.31 与模拟 Codex 上游（实测，2026-12-19，Claude Code 2.1.353；来源 29）。
+
 ## 12. tool_result 里的图片
 
 核对：2026-09-24
@@ -730,3 +740,8 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 26. 源码：本仓库 tag `v0.5.1` 的 `src/claudex/quota.py` 第 40 至 45 行（`ANTIGRAVITY_QUOTA_URLS`），2026-12-07。
 27. 实测：分别以 `cli-proxy-api -config <临时目录>/gateway.yaml -local-model` 启动 CLIProxyAPI 8.1.8、8.1.31 的临时实例。配置一个带前缀的兼容来源、一条独有别名和一份只供本地登记的虚构 Codex 凭据，另作一组对照，加入一条与订阅模型同名的别名。依次读取 `GET /v1/models`、`GET /v8/management/credentials` 与 `GET /v8/management/credentials/models?name=<编码后的文件名>`。以改名替换方式开启、关闭强制前缀，分别观察带前缀和不带前缀的模型名。未请求模型或验证真实账户，2026-12-19。
 28. 源码：`gh api --method GET 'repos/router-for-me/CLIProxyAPI/contents/<路径>?ref=v8.1.31' -H 'Accept: application/vnd.github.raw'`，路径为 `internal/api/server_management_v8.go`、`internal/api/handlers/management/auth_files.go` 的 `GetAuthFileModels` 与同目录 `config_v8.go` 的 `ConfigV8`，2026-12-19。
+29. 实测：临时网关与本地模拟 Responses 上游，交替启用和关闭 `client.claude.show-codex-commentary`。按主请求中的工具结果依次返回公开说明、读取工具、第二段说明、提问工具和最终回答，另提供模拟推理摘要。核对 Claude 消息块和下一轮转回的 Responses 历史；Claude Code 以临时配置目录启动，非交互模式读取 `-p --output-format stream-json --verbose` 结果，交互模式由项目负责人在提问框等待作答时核对普通视图。Claude Code 2.1.353，CLIProxyAPI 8.1.8、8.1.31，2026-12-19。
+30. 源码：同来源 28 的读取命令，路径为 `internal/runtime/executor/helps/codex_commentary.go`、`internal/translator/common/codex_commentary.go`、`internal/translator/codex/claude/codex_claude_response.go`，2026-12-19。
+31. 实测：按来源 27 的隔离方式，每版各启动两个实例。在第二个实例中额外配置一个仅提供同名模型的无前缀兼容来源，启用强制前缀。确认订阅登记之前该模型已单独出现，再等待订阅登记、移除额外来源，间隔约 0.05 秒读取来源 27 的三个端点与 `GET /v1/models/<id>`，2026-12-19。
+32. 实测：按来源 27 的隔离方式，将虚构订阅的一个已登记模型经 `oauth.model-alias.codex` 映射为 `oa/model-a`，与前缀为 `oa`、模型别名为 `model-a` 的兼容来源对照。启用强制前缀，仅比较订阅登记前后的聚合清单和逐凭据模型清单，未发出模型请求，2026-12-19。
+33. 官方文档与实测：同来源 28 的读取命令，路径为 `config.example.yaml`，核对第 12 至 21 行。临时实例中将 `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 同时写为 `embed` 时遇到目录解析错误，省略这些键并使用 `-local-model` 则成功启动；没有分别测试各键，2026-12-19，8.1.31。

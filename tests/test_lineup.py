@@ -848,8 +848,8 @@ def test_static_metadata(write_config: WriteConfig, catalog: FakeServices) -> No
 
 def test_gateway_id_for(write_config: WriteConfig) -> None:
     cfg = _config(write_config, GENERIC)
-    assert lineup.gateway_id_for(cfg.sources["oa"], "team/model-i") == "oa/team-model-i"
-    assert lineup.gateway_id_for(cfg.sources["sub"], "model-a") == "model-a"
+    assert config.gateway_id_for(cfg.sources["oa"], "team/model-i") == "oa/team-model-i"
+    assert config.gateway_id_for(cfg.sources["sub"], "model-a") == "model-a"
 
 
 # --------------------------------------------------------------------------

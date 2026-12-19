@@ -181,6 +181,15 @@ LINEUP = Lineup(
 )
 
 
+SAVE_PROOF = replace(
+    LINEUP,
+    source_proofs={
+        model.gateway_id: lineup_module.SourceProof(frozenset({model.source}))
+        for model in LINEUP.models
+    },
+)
+
+
 @pytest.fixture
 def cfg(write_config: WriteConfig) -> Config:
     return config.load_config(write_config(SETTINGS_CONFIG))
@@ -508,9 +517,8 @@ def _view_model() -> object:
         ("model-b", {"main": "sub/model-b"}, None),  # 只有 main 含有 sub/model-b
         ("opus", {}, "级别名"),  # 直接输入 /model opus 保存的是级别名
         ("or/vendor-model-c", {}, "main、wide"),  # 两个 profile 都含有
-        ("oa/model-zz", {}, "不对应"),  # 通用来源的 id 形状而 oa 没有列出
-        # 不在订阅通道的定义缓存里：说出真实的原因
-        ("model-q", {}, "不在网关模型定义的缓存中"),
+        ("oa/model-zz", {}, "未取得运行中的模型注册证据"),
+        ("model-q", {}, "未取得运行中的模型注册证据"),
         (None, {}, None),  # 菜单里选 Default：键被删去，什么都不做
     ],
 )
@@ -522,7 +530,7 @@ def test_absorb_saved_model(
     noted: str | None,
 ) -> None:
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    launch.absorb_saved_model(cfg, saved)
+    launch.absorb_saved_model(cfg, saved, found=SAVE_PROOF)
     assert {name: r.model for name, r in profiles.read().items()} == recorded
     for name in recorded:
         assert profiles.read()[name].main == cfg.profiles[name].main
@@ -532,6 +540,13 @@ def test_absorb_saved_model(
     else:
         assert noted in err
         assert "未记录" in err
+
+
+def test_verified_registration_does_not_replace_menu_eligibility(cfg: Config) -> None:
+    _cache_definitions({"codex": ["model-b"]})
+    found = replace(SAVE_PROOF, models=(), defined={"codex": frozenset({"model-b"})})
+    launch.absorb_saved_model(cfg, "model-b", found=found)
+    assert profiles.read() == {}
 
 
 def test_absorb_from_view_records_under_view_lock(
@@ -556,14 +571,14 @@ def test_absorb_from_view_records_under_view_lock(
         original(name, ref, main)
 
     monkeypatch.setattr(profiles, "remember", remember)
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert held == [True]
     assert profiles.read()["main"].model == "sub/model-b"
 
 
 def test_absorb_keeps_record_on_default(cfg: Config) -> None:
     profiles.remember("main", "sub/model-b", "sub/model-a")
-    launch.absorb_saved_model(cfg, None)
+    launch.absorb_saved_model(cfg, None, found=SAVE_PROOF)
     assert profiles.read()["main"].model == "sub/model-b"
 
 
@@ -601,15 +616,26 @@ def test_absorb_two_subscriptions(
     不在任何通道定义里的 id 不记。"""
     two = config.load_config(write_config(TWO_SUBSCRIPTIONS))
     _cache_definitions({"codex": ["model-a", "model-b"], "antigravity": ["model-g"]})
-    launch.absorb_saved_model(two, "model-b")
-    launch.absorb_saved_model(two, "model-g")
+    proof = replace(
+        SAVE_PROOF,
+        models=(
+            _model("cx/model-b", "codex", "model-b", "Model B"),
+            _model("ag/model-g", "antigravity", "model-g", "Model G"),
+        ),
+        source_proofs={
+            "model-b": lineup_module.SourceProof(frozenset({"cx"})),
+            "model-g": lineup_module.SourceProof(frozenset({"ag"})),
+        },
+    )
+    launch.absorb_saved_model(two, "model-b", found=proof)
+    launch.absorb_saved_model(two, "model-g", found=proof)
     assert {name: r.model for name, r in profiles.read().items()} == {
         "cx-p": "cx/model-b",
         "ag-p": "ag/model-g",
     }
     capsys.readouterr()
-    launch.absorb_saved_model(two, "opusplan")
-    assert "不在网关模型定义的缓存中" in capsys.readouterr().err
+    launch.absorb_saved_model(two, "opusplan", found=proof)
+    assert "未取得运行中的模型注册证据" in capsys.readouterr().err
     assert set(profiles.read()) == {"cx-p", "ag-p"}
 
 
@@ -623,11 +649,15 @@ def test_absorb_one_profile_two_sources_same_id(
     )
     two = config.load_config(write_config(text))
     _cache_definitions({"codex": ["model-x"], "antigravity": ["model-x"]})
-    launch.absorb_saved_model(two, "model-x")
-    assert profiles.read() == {}
-    assert (
-        "profile cx-p 的多个来源都提供这个模型，无法确定归属" in capsys.readouterr().err
+    proof = replace(
+        SAVE_PROOF,
+        source_proofs={
+            "model-x": lineup_module.SourceProof(frozenset({"cx", "ag"})),
+        },
     )
+    launch.absorb_saved_model(two, "model-x", found=proof)
+    assert profiles.read() == {}
+    assert "来源冲突" in capsys.readouterr().err
 
 
 def test_use_remembered_subscription_not_in_cache(
@@ -754,7 +784,7 @@ def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
     _save_in_view("model-b")
     assert cli.main(["profile", "reset", "main"]) == 0
     assert _view_model() is None
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert profiles.read() == {}
 
 
@@ -763,7 +793,7 @@ def test_reset_other_profile_keeps_pending_save(cfg: Config) -> None:
     _save_in_view("model-b")
     assert cli.main(["profile", "reset", "lean"]) == 0
     assert _view_model() == "model-b"
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert profiles.read()["main"].model == "sub/model-b"
 
 
@@ -787,11 +817,11 @@ def test_late_absorber_redoes_same_value_after_reset(
     同步前的再读仍按归属记下它，只是不重复打印提示。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
     _save_in_view("model-b")
-    assert launch.absorb_from_view(cfg) == "model-b"
+    assert launch.absorb_from_view(cfg, found=SAVE_PROOF) == "model-b"
     assert cli.main(["profile", "reset", "main"]) == 0
     assert profiles.read() == {}
     capsys.readouterr()
-    launch.late_absorber(cfg, "model-b")("model-b")
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
 
@@ -801,11 +831,13 @@ def test_late_absorber_records_once_cache_arrives(
 ) -> None:
     """启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
     同一个值这时按归属记下，不重复打印开头那条提示。"""
-    launch.absorb_saved_model(cfg, "model-b")
+    launch.absorb_saved_model(
+        cfg, "model-b", found=replace(SAVE_PROOF, source_proofs={})
+    )
     assert profiles.read() == {}
     assert "未记录" in capsys.readouterr().err
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    launch.late_absorber(cfg, "model-b")("model-b")
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
 
@@ -815,7 +847,7 @@ def test_late_absorber_records_only_new_saves(
 ) -> None:
     """同步前在锁内再读一次：与启动开头读到的相同时不重复提示，新的保存按规则记下。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    absorb = launch.late_absorber(cfg, "opus")
+    absorb = launch.late_absorber(cfg, "opus", found=SAVE_PROOF)
     absorb("opus")
     assert capsys.readouterr().err == ""
     absorb("model-b")
@@ -1648,6 +1680,69 @@ def test_cold_launch_waits_for_required_slots_and_recovers_saved_candidate(
     assert code == 0, err
     assert _main_of(fake_claude, 0) == "model-c"
     assert "取自上次保存" in err
+
+
+def test_menu_omits_prefixed_id_shared_by_unconfigured_subscription(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    file = paths.config_file()
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
+        + '\n[models."oa/model-new"]\ncontext = 1000000\n',
+        encoding="utf-8",
+    )
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a"), definition("model-b")],
+                "antigravity": [definition("oa/model-new")],
+            }
+        }
+    )
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    settings = fake_claude.runs()[0]["settings"]
+    assert isinstance(settings, dict)
+    picker = settings["modelPicker"]
+    assert "oa/model-new" not in str(picker)
+    assert "oa/model-h" in str(picker)
+
+
+def test_saved_model_from_colliding_registration_is_not_recorded(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    file = paths.config_file()
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('opus = "sub/model-b"', 'opus = "sub/model-a"'), encoding="utf-8"
+    )
+    _warm(run_claudex, fake_claude)
+    _save_in_session("model-b")
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a"), definition("model-b")],
+                "antigravity": [definition("model-b")],
+            }
+        }
+    )
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert profiles.read() == {}
+    assert "来源冲突" in err
+    assert _main_of(fake_claude, 1) == "model-a"
+    settings = fake_claude.runs()[1]["settings"]
+    assert isinstance(settings, dict)
+    assert "model-b" not in str(settings["modelPicker"])
 
 
 def test_launch_saved_tier_name_not_remembered(

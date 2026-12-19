@@ -135,6 +135,153 @@ def test_probe_waits_for_route_before_sending_messages(
     assert delayed_messages == immediate_messages
 
 
+def test_probe_does_not_send_to_registered_collision_from_unconfigured_source(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+) -> None:
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a")],
+                "antigravity": [definition("model-a")],
+            }
+        }
+    )
+    (result,) = probe.probe(cfg, ["sub/model-a"])
+    assert not result.reply
+    assert result.error is not None
+    assert "冲突" in result.error
+    assert _messages_for(fake_gateway, "model-a") == 0
+
+
+@pytest.mark.parametrize("witness_arrives", [False, True])
+def test_probe_requires_prefix_witness_when_target_id_is_always_present(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    witness_arrives: bool,
+) -> None:
+    sources = {
+        "openai-compatibility": [
+            {
+                "name": "legacy",
+                "prefix": "legacy",
+                "base-url": "https://example.invalid/v1",
+                "keys": [{"api-key": "fake-legacy-key"}],
+                "models": [{"name": "model-a"}, {"name": "witness"}],
+            }
+        ]
+    }
+    data = {"definitions": {"codex": [definition("model-a")]}}
+    fake_gateway.set_data(data)
+    process.ensure_running(
+        cfg,
+        lineup.static_metadata(cfg),
+        extra={
+            "api-keys": sources,
+            "routing": {"force-model-prefix": False},
+        },
+    )
+    paths.gateway_extra_file().write_text(
+        json.dumps({"api-keys": sources}), encoding="utf-8"
+    )
+    old = {
+        "data": [
+            {"id": model_id}
+            for model_id in (
+                "model-a",
+                "legacy/model-a",
+                "legacy/witness",
+                "witness",
+            )
+        ]
+    }
+    new = {
+        "data": [
+            {"id": model_id}
+            for model_id in (
+                "model-a",
+                "legacy/model-a",
+                "legacy/witness",
+            )
+        ]
+    }
+    responses = [old, old, old, new] if witness_arrives else [old] * 130
+    fake_gateway.set_data({**data, "startup": {"/v1/models": responses}})
+    before = len(fake_gateway.requests())
+    (result,) = probe.probe(cfg, ["sub/model-a"])
+    requests = [e.get("path") for e in fake_gateway.requests()[before:]]
+    if witness_arrives:
+        assert result.reply
+        assert requests[: requests.index("/v1/messages")].count("/v1/models") == 4
+    else:
+        assert not result.reply
+        assert result.error is not None
+        assert "无法核实" in result.error
+        assert "/v1/messages" not in requests
+        (reused,) = probe.probe(cfg, ["sub/model-a"])
+        assert reused == result
+        assert _messages_for(fake_gateway, "model-a") == 0
+
+
+def test_probe_checks_prefixed_registration_even_without_configured_subscription(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+) -> None:
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace('[sources.sub]\ntype = "codex"\n', "").replace(
+            '"sub/model-a"', '"oa/model-h"'
+        ),
+        encoding="utf-8",
+    )
+    fake_gateway.set_data({"definitions": {"antigravity": [definition("oa/model-h")]}})
+    (result,) = probe.probe(config.load_config(path), ["oa/model-h"])
+    assert not result.reply
+    assert result.error is not None
+    assert "冲突" in result.error
+    assert _messages_for(fake_gateway, "oa/model-h") == 0
+    del cfg
+
+
+def test_probe_proves_normal_cold_start_and_reuse_with_single_prefixed_alias(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+) -> None:
+    paths.gateway_extra_file().write_text(
+        json.dumps(
+            {
+                "api-keys": {
+                    "openai-compatibility": [
+                        {
+                            "name": "duplicate",
+                            "prefix": "duplicate",
+                            "base-url": "https://example.invalid/v1",
+                            "keys": [{"api-key": "fake-duplicate-key"}],
+                            "models": [{"name": "model-a"}],
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    for _ in range(2):
+        (result,) = probe.probe(cfg, ["sub/model-a"])
+        assert result.reply, result.error
+    record = paths.gateway_pid_file().read_bytes()
+    extra_path = paths.gateway_extra_file()
+    extra = json.loads(extra_path.read_text(encoding="utf-8"))
+    extra["debug"] = True
+    extra_path.write_text(json.dumps(extra), encoding="utf-8")
+    for _ in range(2):
+        (result,) = probe.probe(cfg, ["sub/model-a"])
+        assert result.reply, result.error
+    assert paths.gateway_pid_file().read_bytes() == record
+    starts = [e for e in fake_gateway.requests() if e.get("event") == "start"]
+    assert len(starts) == 1
+
+
 def test_generic_with_known_efforts_tests_only_supported(
     cfg: Config, fake_gateway: FakeGateway
 ) -> None:
@@ -168,6 +315,31 @@ def test_unusable_model_probed_with_its_metadata(
     assert result.reply is True
     assert dict(result.efforts) == {"low": True, "high": True}
     assert _efforts_sent(fake_gateway, "oa/model-h") == ["low", "high"]
+
+
+@pytest.mark.parametrize("ref", ["sub/model-a", "oa/model-h"])
+def test_explicit_empty_efforts_explains_source_limit(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    ref: str,
+) -> None:
+    file = paths.config_file()
+    text = file.read_text(encoding="utf-8")
+    if ref.startswith("sub/"):
+        text += '\n[models."sub/model-a"]\nefforts = []\n'
+    else:
+        text = text.replace('efforts = ["low", "high"]', "efforts = []")
+    file.write_text(text, encoding="utf-8")
+    (result,) = probe.probe(config.load_config(file), [ref])
+    assert result.efforts == {}
+    assert result.efforts_note is not None
+    if ref.startswith("sub/"):
+        assert "不能保证" in result.efforts_note
+    else:
+        assert "不向上游发送档位" in result.efforts_note
+    assert _efforts_sent(fake_gateway, result.gateway_id) == []
+    assert _messages_for(fake_gateway, result.gateway_id) == 3
+    del cfg
 
 
 def test_probe_timeouts() -> None:
@@ -287,6 +459,8 @@ def test_cli_probe(cfg: Config, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["probe", "sub/model-a"]) == 0
     out = capsys.readouterr().out
     assert "sub/model-a" in out
+    assert "工具声明：接受" in out
+    assert "工具调用：" not in out
     assert 'efforts = ["low", "medium", "high"]' in out
     del cfg
 

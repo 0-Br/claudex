@@ -23,6 +23,8 @@ models = ["model-g"]
 
 # 通用来源：type 取 openrouter、openai 或 anthropic，必须列出 models；
 # openai 与 anthropic 类还要写 base_url。key 使用 claudex key set <来源名> 从标准输入写入。
+# 网关别名将上游 id 中的斜杠换成短横线。同一来源不能同时列出换算后重名的模型，
+# 例如 vendor/model-c 与 vendor-model-c。
 [sources.or]
 type = "openrouter"
 models = ["vendor/model-c", "vendor/model-d:floor"]

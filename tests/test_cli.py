@@ -533,6 +533,47 @@ def test_gateway_start_status_stop(
     assert "未运行" in capsys.readouterr().out
 
 
+def test_login_and_doctor_refuse_unobservable_route_removal(
+    gateway_ready: FakeGateway,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    extra = paths.gateway_extra_file()
+    extra.write_text(
+        json.dumps(
+            {
+                "api-keys": {
+                    "openai-compatibility": [
+                        {
+                            "name": "legacy",
+                            "base-url": "https://example.invalid/v1",
+                            "keys": [{"api-key": "fake-legacy-key"}],
+                            "models": [{"name": "model-a"}],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    old_config = paths.gateway_config_file().read_bytes()
+    old_digest = paths.gateway_digest_file().read_bytes()
+    extra.write_text("{}", encoding="utf-8")
+    paths.auth_dir().mkdir(mode=0o700, parents=True)
+    assert cli.main(["login", "sub"]) == 1
+    assert "无法核实运行中网关的来源切换" in capsys.readouterr().err
+    assert cli.main(["doctor", "--fix"]) == 1
+    assert "无法核实运行中网关的来源切换" in capsys.readouterr().out
+    assert cli.main(["models", "sub", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "来源冲突" in captured.err
+    assert [m["ref"] for m in json.loads(captured.out)["models"]] == ["sub/model-b"]
+    assert paths.gateway_config_file().read_bytes() == old_config
+    assert paths.gateway_digest_file().read_bytes() == old_digest
+    assert len(_start_pids(gateway_ready)) == 1
+
+
 def test_gateway_status_after_install_without_restart(
     gateway_ready: FakeGateway,
     roots: Roots,

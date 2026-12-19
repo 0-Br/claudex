@@ -201,8 +201,7 @@ def _launch(args: list[str]) -> int:
     selection = launch.resolve_selection(
         config, profile=profile, model=model, overrides=overrides, all_ref=all_ref
     )
-    # 会话里回车保存的主模型在确定这一次的主模型之前读出并归属，刚保存的选择在这一次
-    # 就生效（设计 1.5）
+    # 启动前只读取会话保存的候选，归属与记录须等到在线核实之后。
     saved = launch.absorb_from_view(config)
     selection = launch.use_remembered(config, selection)
     launch.launch(
@@ -313,13 +312,17 @@ def _models(args: list[str]) -> int:
         for ref in (chosen.main, *chosen.tiers.values())
         if source_name in (None, ref.split("/", 1)[0])
     )
-    found = lineup.wait_for_lineup(
-        config,
-        client,
-        deadline=deadline,
-        refresh="--refresh" in flags,
-        assess=lambda current: lineup.assess_registration(config, current, refs),
-    )
+    with lineup.cold_route_scope(lambda: process.cold_route_proof(config, status.pid)):
+        found = lineup.wait_for_lineup(
+            config,
+            client,
+            deadline=deadline,
+            refresh="--refresh" in flags,
+            assess=lambda current: lineup.assess_registration(config, current, refs),
+        )
+    for ref in dict.fromkeys(refs):
+        if problem := found.source_problem(config, ref):
+            note(f"claudex：{ref}：{problem}")
     try:
         record = profiles.read().get(profile_name)
     except profiles.RecordsError as error:
@@ -559,7 +562,7 @@ def _login(args: list[str]) -> int:
         raise GatewayError(
             f"网关的二进制 {link} 不存在", "运行 claudex gateway install"
         )
-    render.sync(config, lineup.static_metadata(config))
+    process.sync_config(config, lineup.static_metadata(config))
     command = [
         str(link),
         "-config",
@@ -751,7 +754,7 @@ def _probe(args: list[str]) -> int:
         if result.error is not None:
             emit(f"  {result.error}")
             continue
-        emit(f"  工具调用：{_yes_no(result.tools)}")
+        emit(f"  工具声明：{_yes_no(result.tools)}")
         if result.efforts:
             texts = " ".join(
                 f"{level}：{_yes_no(ok)}" for level, ok in result.efforts.items()

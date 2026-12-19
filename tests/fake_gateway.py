@@ -24,7 +24,8 @@
   占位的凭据 `<类型>-fake.json` 之后以 0 退出。
 - 配置文件旁边的 `fake-gateway.json` 是夹具数据，每个请求都重新读取，格式是：
   `definitions`（通道名到模型定义列表），`hidden`（不出现在 `/v1/models` 里的 id），
-  `credentials`（凭据清单的 `files`），`api_calls`（代发请求的应答，按
+  `credentials`（凭据清单的 `files`；省略时根据非空的通道定义构造占位凭据），
+  `registrations`（可选，凭据名称到已注册模型 ID 列表），`api_calls`（代发请求的应答，按
   `auth_index` 与 `url` 匹配，`header` 可以写成字符串或字符串列表），`messages`
   （按模型 id 指定 `/v1/messages` 的状态码与应答 `status`、`body`，以及应答之前
   等待的秒数 `delay`；只写 `delay` 时等待之后给出缺省的应答；`truncate` 为真时
@@ -42,10 +43,13 @@
 
 - `GET /v1/models`（客户端 key，`Authorization: Bearer` 或 `x-api-key`）：
   `{"object": "list", "data": [{"id": …, "object": "model"}]}`，其中是通用来源的
-  `<prefix>/<alias>` 与不带前缀的 `<alias>`，以及各通道定义里的 id，去掉 `hidden`。
+  `<prefix>/<alias>` 和各通道定义里的 id，去掉 `hidden`。强制前缀未开启时，另有
+  带前缀来源的裸 `<alias>`；没有配置前缀的来源始终保留裸 ID。
 - `GET /v8/management/routing/model-definitions/<通道>`（管理密钥，
   `Authorization: Bearer` 或 `X-Management-Key`）：`{"channel": …, "models": […]}`。
 - `GET /v8/management/credentials`：`{"files": […], "observed_at": …}`。
+- `GET /v8/management/credentials/models?name=…`：`{"models": [{"id": …}, …]}`；
+  查不到名称时返回空列表；日志只记录路径，不记录查询串。
 - `POST /v8/management/requests/api-call`：请求体有 `auth_index`、`method`、`url`、
   `header` 与可选的 `data`，缺 `method` 或 `url` 时 400 `{"error": "invalid body"}`；
   应答 `{"status_code": …, "header": {<名字>: [<取值>, …]}, "body": "…"}`，没有对应
@@ -67,7 +71,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -159,6 +163,7 @@ def credential(
         "provider": provider,
         "type": provider,
         "auth_index": auth_index,
+        "name": f"{provider}-{auth_index}.json",
         "account": account,
         "status": status,
         "status_message": status_message,
@@ -368,17 +373,51 @@ class _Gateway:
             return fake_hash(presented) == stored
         return presented == stored
 
+    def credentials(self, data: dict[str, object]) -> list[object]:
+        """显式提供的列表优先，否则为有定义的通道各生成一份虚构凭据。"""
+        if "credentials" in data:
+            return _list(data["credentials"])
+        return [
+            credential(channel, f"fake-{channel}", "fake@example.invalid")
+            for channel, models in _mapping(data.get("definitions")).items()
+            if models
+        ]
+
+    def registered_ids(self, name: str, data: dict[str, object]) -> list[object]:
+        """读取按凭据名称给出的注册 ID，缺省取对应通道的定义。"""
+        overrides = _mapping(data.get("registrations"))
+        if name in overrides:
+            return _list(overrides[name])
+        for raw in self.credentials(data):
+            item = _mapping(raw)
+            provider = item.get("provider")
+            if isinstance(provider, str) and name in (item.get("name"), item.get("id")):
+                entries = _list(_mapping(data.get("definitions")).get(provider))
+                return [
+                    _mapping(entry)["id"]
+                    for entry in entries
+                    if "id" in _mapping(entry)
+                ]
+        return []
+
     def model_ids(self) -> list[str]:
         ids: list[str] = []
         groups = _mapping(self.content.get("api-keys"))
-        for section in ("openai-compatibility", "claude"):
-            for source in _list(groups.get(section)):
+        force_prefix = (
+            _mapping(self.content.get("routing")).get("force-model-prefix") is True
+        )
+        for group in groups.values():
+            for source in _list(group):
                 source_map = _mapping(source)
                 prefix = source_map.get("prefix")
                 for model in _list(source_map.get("models")):
-                    alias = _mapping(model).get("alias")
+                    entry = _mapping(model)
+                    alias = entry.get("alias") or entry.get("name")
                     if isinstance(alias, str):
-                        ids.extend([f"{prefix}/{alias}", alias])
+                        if isinstance(prefix, str) and prefix:
+                            ids.append(f"{prefix}/{alias}")
+                        if not prefix or not force_prefix:
+                            ids.append(alias)
         data = self.data()
         for entries in _mapping(data.get("definitions")).values():
             for entry in _list(entries):
@@ -386,7 +425,7 @@ class _Gateway:
                 if isinstance(model_id, str):
                     ids.append(model_id)
         hidden = set(cast("list[str]", _list(data.get("hidden"))))
-        return [model_id for model_id in ids if model_id not in hidden]
+        return [model_id for model_id in dict.fromkeys(ids) if model_id not in hidden]
 
 
 def _header_lists(value: object) -> dict[str, list[str]]:
@@ -494,8 +533,12 @@ def _handler(gateway: _Gateway) -> type[BaseHTTPRequestHandler]:
                 models = _list(_mapping(data.get("definitions")).get(channel))
                 self._reply(200, {"channel": channel, "models": models})
             elif (method, path) == ("GET", "/v8/management/credentials"):
-                files = _list(data.get("credentials"))
+                files = gateway.credentials(data)
                 self._reply(200, {"files": files, "observed_at": OBSERVED_AT})
+            elif (method, path) == ("GET", "/v8/management/credentials/models"):
+                name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+                ids = gateway.registered_ids(name, data)
+                self._reply(200, {"models": [{"id": model_id} for model_id in ids]})
             elif (method, path) == ("POST", "/v8/management/requests/api-call"):
                 if not body.get("method") or not body.get("url"):
                     self._reply(400, {"error": "invalid body"})

@@ -1,6 +1,6 @@
 """对模型能力的探测（设计 §11）。
 
-经网关向每个模型发出几个极小的请求，检验四项：能否应答、工具调用、各推理档位是否
+经网关向每个模型发出几个极小的请求，检验四项：能否应答、是否接受工具声明、各推理档位是否
 被接受、上游是否接受带图片的请求；“被接受”只说明上游没有报错，不说明上游读到了
 图片。一个模型的请求失败时只跳过这个模型，网关不健康时整批中止。档位集合已知的通用来源的模型有网关
 的改写规则在，不受支持的档位到不了上游，所以只检验受支持的各档，并在结果里写明。
@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from claudex import keys, lineup
-from claudex.config import GENERIC_TYPES, Config, parse_ref
+from claudex.config import GENERIC_TYPES, Config, gateway_id_for, parse_ref
 from claudex.effort import LEVELS, EffortLevel
 from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
@@ -48,6 +48,7 @@ class ProbeResult:
     """一个模型的探测结果。
 
     `reply` 为假时其余各项没有检验：`tools` 与 `image` 为 None，`efforts` 为空。
+    `tools` 表示是否接受工具声明，不验证模型是否调用了工具。
     `efforts` 是检验过的档位到是否被接受；`efforts_note` 说明没有检验全部五档的原因。
     `error` 是应答失败时的状态码与上游的消息；`suggestion` 是可以写入配置的几行。
     """
@@ -134,7 +135,7 @@ def _probe_one(
     # 不可用的模型照样可以探测，元数据取它在不可用记录里的一份（设计 1.1 第 7 条）
     item = found.unusable.get(ref)
     model = item.model if item is not None else found.get(ref)
-    gateway_id = model.gateway_id if model else lineup.gateway_id_for(source, upstream)
+    gateway_id = model.gateway_id if model else gateway_id_for(source, upstream)
     try:
         status, text = client.messages(_base(gateway_id))
     except GatewayError as error:
@@ -165,9 +166,11 @@ def _checks(
     note = None
     levels: tuple[EffortLevel, ...] = LEVELS
     if known == ():
-        levels, note = (
-            (),
-            "配置里写了 efforts = []，网关不向上游发送档位，因此未检验",
+        levels = ()
+        note = (
+            "配置里写了 efforts = []，网关不向上游发送档位，因此未检验"
+            if source_type in GENERIC_TYPES
+            else "配置里写了 efforts = []，因此未检验；不能保证网关省略订阅档位"
         )
     elif known and source_type in GENERIC_TYPES:
         levels = known
@@ -244,28 +247,37 @@ def probe(config: Config, refs: Sequence[str]) -> list[ProbeResult]:
         client_key, management_key = keys.read_client_key(), keys.read_management_key()
         # 管理接口与健康检查用缺省超时，发给模型的请求另用一个客户端。
         health = GatewayClient(config.port, client_key, management_key)
-        found = lineup.wait_for_lineup(
-            config,
-            health,
-            deadline=deadline,
-            assess=lambda current: lineup.assess_registration(
+        with lineup.cold_route_scope(
+            lambda: process.cold_route_proof(config, running.pid)
+        ):
+            found = lineup.wait_for_lineup(
                 config,
-                current,
-                refs,
-                routing_only=True,
-            ),
-        )
+                health,
+                deadline=deadline,
+                assess=lambda current: lineup.assess_registration(
+                    config,
+                    current,
+                    refs,
+                    routing_only=True,
+                ),
+            )
     client = GatewayClient(
         config.port, client_key, management_key, timeout=PROBE_TIMEOUT
     )
     results: list[ProbeResult] = []
     for ref in refs:
         name, upstream = parse_ref(ref)
-        gateway_id = lineup.gateway_id_for(config.sources[name], upstream)
+        gateway_id = gateway_id_for(config.sources[name], upstream)
         if found.routable is None or gateway_id not in found.routable:
             results.append(
                 ProbeResult(ref, gateway_id, False, error="网关未登记目标路由")
             )
+        elif problem := (
+            "无法核实模型来源：没有已写入的网关配置"
+            if found.source_proofs is None
+            else found.source_problem(config, ref)
+        ):
+            results.append(ProbeResult(ref, gateway_id, False, error=problem))
         else:
             results.append(_probe_one(client, health, config, ref, found))
     return results

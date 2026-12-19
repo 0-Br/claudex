@@ -1,10 +1,9 @@
 """启动：四个级别的选择、启动设置与记录文件的生成、启动的校验与 `exec claude`。
 
-启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，会话保存的主模型已经由
-`absorb_from_view` 记下，四个级别与主模型已经由 `resolve_selection` 与
-`use_remembered` 给出候选；这里依次取不依赖网关的元数据、准备网关、等待必需模型
-登记，按最终清单确定主模型并核对本次使用的模型，再同步视图目录、写出启动
-设置与记录文件、整理环境变量，最后 `exec claude --settings <文件> <其余参数>`。
+调用方已经校验命令行与配置，并读出会话保存的主模型候选。启动先准备网关，等待
+必需模型登记并核实其来源；来源和 profile 归属都已经确认的保存才能写入记录。此后
+确定本次主模型，同步视图目录，写出启动设置与记录文件，整理环境变量，最后执行
+`exec claude --settings <文件> <其余参数>`。
 
 启动时的提示与报错只写级别、模型引用、条目的名字与设置的键路径，不写设置的取值。
 """
@@ -42,7 +41,6 @@ from claudex.output import ConfigError, KeyFileError, LaunchError, UsageError, n
 type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
 # 订阅 id 不在网关模型定义的缓存里时，提示里写的原因（设计 1.5）
-CACHE_MISS = "不在网关模型定义的缓存中（缓存尚未建立，或者模型已下线）"
 
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
@@ -291,29 +289,24 @@ def settle_remembered(selection: Selection, found: Lineup) -> Selection:
     return replace(selection, main=ref, main_from="remembered", remembered=None)
 
 
-def absorb_from_view(config: Config) -> str | None:
-    """在视图目录的锁之下读出会话保存的主模型，并在同一把锁之下归属与记录。
-
-    同时启动的几个 claudex 由这把锁逐个处理，`profiles.json` 的读改写不互相覆盖。
-    返回读出的值（没有时为 None），供同步之前判断有没有新的保存。视图目录不存在时
-    不取锁，也不建立任何目录。
-    """
+def absorb_from_view(config: Config, *, found: Lineup | None = None) -> str | None:
+    """在锁内读取保存值；只有带在线证据时才写入 profile。"""
     with view.pending_save(create_lock=False) as pending:
-        absorb_saved_model(config, pending.model)
+        if found is not None:
+            absorb_saved_model(config, pending.model, found=found)
         return pending.model
 
 
-def late_absorber(config: Config, already: str | None) -> Callable[[str | None], None]:
-    """给 `view.sync` 的 `before_rewrite`：同步之前在锁内再读一次待读出的保存。
-
-    读到的保存一律按 `absorb_saved_model` 的规则重做归属与记录（幂等），使读出之后
-    被 reset 删去而又以同一个值重新保存的、或者启动开头因定义缓存缺失而换不出引用
-    的保存，都在同步删去它之前记下；只在值等于启动开头读到的 `already` 时不重复
-    打印提示。记下的只影响下一次启动（设计 1.5）。
-    """
+def late_absorber(
+    config: Config,
+    already: str | None,
+    *,
+    found: Lineup,
+) -> Callable[[str | None], None]:
+    """在视图重写前核对迟到的保存，只以本次已经取得的在线清单为据。"""
 
     def absorb(saved: str | None) -> None:
-        absorb_saved_model(config, saved, quiet=saved == already)
+        absorb_saved_model(config, saved, found=found, quiet=saved == already)
 
     return absorb
 
@@ -332,71 +325,76 @@ def saved_owner(
     return refs, owners
 
 
-def _unmapped_reason(config: Config, saved: str, channels: profiles.ChannelIds) -> str:
-    """换不出引用的原因：订阅 id 不在定义缓存里时说出这一点，否则说不对应任何模型。"""
-    source = config.sources.get(saved.partition("/")[0])
-    if source is None or source.type not in GENERIC_TYPES:
-        for candidate in config.sources.values():
-            if candidate.type in GENERIC_TYPES:
-                continue
-            if profiles.missing_from_cache(
-                config, f"{candidate.name}/{saved}", channels
-            ):
-                return CACHE_MISS
-    return f"网关的 id {saved} 不对应配置里的任何模型"
+def _proven_saved_owner(
+    config: Config,
+    saved: str,
+    found: Lineup,
+) -> tuple[tuple[str, str] | None, str]:
+    """只有来源已核实唯一且恰属一个 profile 时才返回可记录的归属。"""
+    if saved in TIERS:
+        return None, f"级别名 {saved} 不对应具体的模型"
+    proof = (found.source_proofs or {}).get(saved)
+    if proof is None:
+        return None, "未取得运行中的模型注册证据"
+    if len(proof.owners) != 1 or proof.unknown is not None:
+        return None, proof.problem("") or "无法核实模型来源"
+    (source,) = proof.owners
+    channels = {**lineup.cached_definition_ids(), **found.defined}
+    _, owners = saved_owner(config, saved, channels)
+    eligible = [
+        (name, ref)
+        for name, ref in owners
+        if parse_ref(ref)[0] == source
+        and (found.get(ref) is not None or ref in found.unusable)
+    ]
+    if len(eligible) == 1:
+        return eligible[0], ""
+    if not eligible:
+        return None, "不对应任何 profile 中可保存的模型"
+    names = "、".join(name for name, _ in eligible)
+    return None, f"profile {names} 都包含这个模型"
 
 
 def absorb_saved_model(
-    config: Config, saved: str | None, *, quiet: bool = False
-) -> None:
-    """把会话保存的主模型记到唯一含有它的 profile 名下（设计 1.5）。
-
-    `saved` 是视图用户设置里读出的 `model`（网关里的 id）；为 None（没有保存，或者
-    在菜单里选了 Default）时什么都不做，已有的记录不动。换不出模型引用（级别名、
-    不在网关模型定义缓存里的订阅 id、通用来源没有列出的 id）、没有或有几个 profile
-    含有它、同一个 profile 的几个来源都提供它时不记，提示一行；记录文件读不出时
-    同样不记，提示一行。`quiet` 为真时只归属与记录，不打印提示。调用方持有视图
-    目录的锁；对同一个值重做是幂等的。
-    """
+    config: Config,
+    saved: str | None,
+    *,
+    found: Lineup,
+    quiet: bool = False,
+) -> tuple[str, str] | None:
+    """按本轮在线证据记录已保存的主模型；调用方须持有视图目录的锁。"""
     if saved is None:
-        return
-    channels = lineup.cached_definition_ids()
-    refs, owners = saved_owner(config, saved, channels)
-
-    def tell(text: str) -> None:
-        if not quiet:
-            note(text)
-
-    if len(owners) == 1:
-        name, ref = owners[0]
+        return None
+    owner, reason = _proven_saved_owner(config, saved, found)
+    if owner is not None:
+        name, ref = owner
         try:
             profiles.remember(name, ref, config.profiles[name].main)
         except profiles.RecordsError as error:
-            tell(
-                f"claudex：会话中保存的主模型 {ref} 未记录：{error.message}；"
-                f"{error.fix}"
-            )
-        return
-    if not refs and saved in TIERS:
-        tell(
-            f"claudex：会话中保存的主模型是级别名 {saved}，不对应具体的模型，"
-            "未记录；如需记住主模型，请在 /model 的菜单中选择具体的模型"
+            reason = f"{error.message}；{error.fix}"
+        else:
+            return owner
+    if not quiet:
+        note(
+            f"claudex：会话中保存的主模型 {saved} 未记录：{reason}；"
+            "如需从这个模型开始，使用 --model，或者修改 profile 的 main"
         )
-        return
-    shown = refs[0] if len(refs) == 1 else saved
-    names = list(dict.fromkeys(name for name, _ref in owners))
-    if not refs:
-        reason = _unmapped_reason(config, saved, channels)
-    elif not owners:
-        reason = "不在任何 profile 的五个位置与 menu 中"
-    elif len(names) == 1:
-        reason = f"profile {names[0]} 的多个来源都提供这个模型，无法确定归属"
-    else:
-        reason = f"profile {'、'.join(names)} 都包含这个模型"
-    tell(
-        f"claudex：会话中保存的主模型 {shown} 未记录：{reason}；"
-        "如需从这个模型开始，使用 --model，或者修改 profile 的 main"
-    )
+    return None
+
+
+def _tentative_saved_ref(
+    config: Config, selection: Selection, saved: str | None
+) -> str | None:
+    """在没有注册证明时只产生一个供本次等待使用的候选，不记入 profile。"""
+    if saved is None or selection.main_from != "main" or saved in TIERS:
+        return None
+    possible = {
+        source.type: frozenset({saved})
+        for source in config.sources.values()
+        if source.type not in GENERIC_TYPES
+    }
+    _, owners = saved_owner(config, saved, possible)
+    return next((ref for name, ref in owners if name == selection.profile), None)
 
 
 def _require(found: Lineup, ref: str) -> Model:
@@ -985,8 +983,10 @@ def launch(
     claude = claude_binary()
     _check_client_key_helper()
     _check_data_dirs()
-    # 有记住的主模型作为候选时，main 只是后备，等核对清单之后再查它的 key
-    _check_keys(config, selection, include_main=selection.remembered is None)
+    # 会话保存值只是候选，确认运行中的来源之前不写入 profile。
+    tentative = _tentative_saved_ref(config, selection, saved_at_start)
+    assess_selection = replace(selection, remembered=tentative or selection.remembered)
+    _check_keys(config, selection, include_main=assess_selection.remembered is None)
     with lineup.catalog_scope():
         metadata = lineup.static_metadata(config)
         running = process.ensure_running(config, metadata, extra=gateway_extra)
@@ -998,14 +998,36 @@ def launch(
         client = GatewayClient(
             config.port, keys.read_client_key(), keys.read_management_key()
         )
-        found = lineup.wait_for_lineup(
-            config,
-            client,
-            deadline=deadline,
-            assess=lambda current: _assess_launch(config, selection, current),
-        )
+        with lineup.cold_route_scope(
+            lambda: process.cold_route_proof(config, running.pid)
+        ):
+            found = lineup.wait_for_lineup(
+                config,
+                client,
+                deadline=deadline,
+                assess=lambda current: _assess_launch(
+                    config, assess_selection, current
+                ),
+            )
+    if saved_at_start is not None:
+        with view.pending_save(create_lock=False) as pending:
+            if pending.model == saved_at_start:
+                owner = absorb_saved_model(config, saved_at_start, found=found)
+                if (
+                    owner is not None
+                    and owner[0] == selection.profile
+                    and selection.main_from == "main"
+                ):
+                    selection = replace(selection, remembered=owner[1])
     selection = settle_remembered(selection, found)
     _check_keys(config, selection, include_main=True)
+    if found.source_proofs is None:
+        raise LaunchError("无法核实模型来源：没有已写入的网关配置")
+    for label, _option, ref in _slots(selection):
+        if problem := found.source_problem(config, ref):
+            raise LaunchError(
+                f"{label} {ref}：{problem}", "运行 claudex doctor 核对网关注册"
+            )
     _check_lineup(selection, found)
     main_model = _require(found, selection.main)
     if fast and main_model.source_type != "codex":
@@ -1013,7 +1035,9 @@ def launch(
             f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 属于 "
             f"{main_model.source_type} 类来源"
         )
-    report = view.sync(before_rewrite=late_absorber(config, saved_at_start))
+    report = view.sync(
+        before_rewrite=late_absorber(config, saved_at_start, found=found)
+    )
     _report_view(report)
     _announce(selection, main_model, fast=fast)
     renderer = resolve_renderer(config)

@@ -188,7 +188,11 @@ def test_doctor_does_not_retry_rejected_credentials_while_route_converges(
     assert seen.count("/v8/management/credentials") == 1
     assert seen.count("/v8/management/routing/model-definitions/codex") == 1
     assert "401" in _text(_of(findings, "key 与登录"))
-    assert not any("oa/model-h" in f.message and f.level == "fail" for f in findings)
+    issues = [
+        f.message for f in findings if "oa/model-h" in f.message and f.level == "fail"
+    ]
+    assert issues
+    assert all("无法核实模型来源" in message for message in issues)
 
 
 # --------------------------------------------------------------------------

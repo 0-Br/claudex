@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from typing import cast
+from urllib.parse import urlencode
 
 from claudex.output import GatewayError
 
@@ -62,12 +63,16 @@ class GatewayClient:
         management: bool,
         body: object = None,
         extra_headers: Mapping[str, str] | None = None,
+        query: Mapping[str, str] | None = None,
     ) -> tuple[int, bytes]:
         """发出一个请求，返回状态码与应答体；连不上时抛 `GatewayError`。"""
         key = self._management_key if management else self._client_key
         data = None if body is None else json.dumps(body).encode("utf-8")
+        url = self._url(path)
+        if query:
+            url = f"{url}?{urlencode(query)}"
         request = urllib.request.Request(
-            self._url(path),
+            url,
             data=data,
             method=method,
             headers={
@@ -85,10 +90,13 @@ class GatewayClient:
                     return error.code, error.read()
                 except (OSError, http.client.HTTPException) as broken:
                     # 报错的应答体读到一半中断，同样是请求失败
-                    raise self._failed(method, path, broken) from None
+                    detail = type(broken).__name__ if query is not None else broken
+                    raise self._failed(method, path, detail) from None
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
-            # HTTPException：应答读到一半连接被关（IncompleteRead）这类，同样是请求失败
-            raise self._failed(method, path, getattr(error, "reason", error)) from None
+            # 带私有查询参数的管理请求只保留错误类别，避免服务端回显标识。
+            reason = getattr(error, "reason", error)
+            detail = type(reason).__name__ if query is not None else reason
+            raise self._failed(method, path, detail) from None
 
     def _failed(self, method: str, path: str, reason: object) -> GatewayError:
         """请求没有完成（连不上、超时、应答读到一半中断）时的报错。"""
@@ -103,10 +111,18 @@ class GatewayClient:
         )
 
     def _json(
-        self, method: str, path: str, *, management: bool, body: object = None
+        self,
+        method: str,
+        path: str,
+        *,
+        management: bool,
+        body: object = None,
+        query: Mapping[str, str] | None = None,
     ) -> object:
         """发出请求，要求状态码 200 并且应答是 JSON，返回解析之后的内容。"""
-        status, raw = self._send(method, path, management=management, body=body)
+        status, raw = self._send(
+            method, path, management=management, body=body, query=query
+        )
         if status != 200:  # noqa: PLR2004  HTTP 的成功状态码
             raise GatewayError(
                 f"本机网关 {method} {self._url(path)} 返回状态码 {status}",
@@ -132,19 +148,33 @@ class GatewayClient:
             raise self._shape_error(path, f"{what} 里有不是对象的条目")
         return cast("list[dict[str, object]]", items)
 
-    def models(self) -> list[str]:
-        """`GET /v1/models` 列出的全部模型 id。"""
-        path = "/v1/models"
-        payload = self._json("GET", path, management=False)
+    def _read_model_ids(self, payload: object, path: str, field: str) -> list[str]:
+        """读取清单条目的字符串 ID，错误中不包含应答内容。"""
         if not isinstance(payload, dict):
             raise self._shape_error(path, "顶层不是对象")
         entries = self._list_of_objects(
-            cast("dict[str, object]", payload).get("data"), path, "data"
+            cast("dict[str, object]", payload).get(field), path, field
         )
         ids = [entry.get("id") for entry in entries]
         if not all(isinstance(model_id, str) for model_id in ids):
-            raise self._shape_error(path, "data 里有没有 id 的条目")
+            raise self._shape_error(path, f"{field} 里有没有字符串 id 的条目")
         return cast("list[str]", ids)
+
+    def models(self) -> list[str]:
+        """`GET /v1/models` 列出的全部模型 id。"""
+        path = "/v1/models"
+        return self._read_model_ids(
+            self._json("GET", path, management=False), path, "data"
+        )
+
+    def registered_model_ids(self, name: str) -> frozenset[str]:
+        """返回单份凭据在运行中网关的注册 ID；`name` 为文件名或凭据 ID。
+
+        有效空应答表示没有登记。失败时抛 `GatewayError`，不写出凭据标识、查询串或应答。
+        """
+        path = "/v8/management/credentials/models"
+        payload = self._json("GET", path, management=True, query={"name": name})
+        return frozenset(self._read_model_ids(payload, path, "models"))
 
     def model_definitions(self, channel: str) -> list[dict[str, object]]:
         """订阅通道 `channel` 的模型定义，即应答里 `models` 的各项。"""
@@ -159,7 +189,7 @@ class GatewayClient:
     def credentials(self) -> list[dict[str, object]]:
         """凭据清单，即应答里 `files` 的各项。"""
         path = "/v8/management/credentials"
-        payload = self._json("GET", path, management=True)
+        payload = self._json("GET", path, management=True, query={})
         if not isinstance(payload, dict):
             raise self._shape_error(path, "顶层不是对象")
         return self._list_of_objects(

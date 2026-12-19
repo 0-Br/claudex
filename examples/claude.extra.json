@@ -3,6 +3,12 @@
   "permissions": {
     "deny": ["Read(./.env)"]
   },
+  "modelSettings": {
+    "or/vendor-model-c": {
+      "effortLevel": "low",
+      "autoCompactWindow": 160000
+    }
+  },
   "env": {
     "EXAMPLE_VARIABLE": "1"
   }

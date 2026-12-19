@@ -116,6 +116,23 @@ def test_fixed_sections(cfg: Config, roots: Roots) -> None:
     assert document["oauth"] == {"auth-dir": str(roots.data / "auth")}
 
 
+def test_force_prefix_and_public_commentary_enabled_by_default(cfg: Config) -> None:
+    document = render.render(cfg, META).document
+    assert document["routing"] == {"force-model-prefix": True}
+    assert document["client"] == {"claude": {"show-codex-commentary": True}}
+
+
+def test_explicit_disable_and_neighbour_options_are_preserved(cfg: Config) -> None:
+    extra = {
+        "routing": {"force-model-prefix": False, "strategy": "fill-first"},
+        "client": {"claude": {"show-codex-commentary": False, "other": "placeholder"}},
+    }
+    document = render.render(cfg, META, extra=extra).document
+    assert document["routing"] == extra["routing"]
+    assert document["client"] == extra["client"]
+    assert document["management"] == {"secret-key": MANAGEMENT_KEY}
+
+
 def test_generic_sources_layout(cfg: Config) -> None:
     document = render.render(cfg, META).document
     assert [s["name"] for s in _group(document, "openai-compatibility")] == ["oa", "or"]
@@ -361,7 +378,7 @@ def test_extra_reserved_path(cfg: Config, roots: Roots) -> None:
         render.render(cfg, META)
 
 
-@pytest.mark.parametrize("group", ["openai-compatibility", "claude"])
+@pytest.mark.parametrize("group", ["openai-compatibility", "claude", "codex"])
 def test_extra_source_name_conflict(cfg: Config, roots: Roots, group: str) -> None:
     _write_extra(roots, f"api-keys:\n  {group}:\n    - name: plan\n      prefix: x\n")
     with pytest.raises(ConfigError) as caught:

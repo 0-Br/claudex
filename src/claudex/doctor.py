@@ -553,7 +553,7 @@ def _gateway_config(config: Config, *, fix: bool) -> tuple[Finding, bool]:
         if render.is_current(config, metadata):
             return Finding(section, "ok", "生成的配置与输入一致"), False
         if fix:
-            synced = render.sync(config, metadata)
+            synced = process.sync_config(config, metadata)
             return Finding(section, "ok", "已重新生成网关配置"), synced.rewritten
     except ClaudexError as error:
         return Finding(section, "fail", error.message, error.fix), False
@@ -659,7 +659,11 @@ def _assess_models(
     ctx: _Context, config: Config, found: lineup.Lineup
 ) -> lineup.WaitDecision:
     """同时核对各 profile 的位置和本轮凭据可用的订阅通道。"""
-    _read_credentials(ctx)
+    if found.credentials is None:
+        _read_credentials(ctx)
+    else:
+        ctx.credentials = found.credentials.files
+        ctx.credential_error = found.credentials.error
     refs = {
         ref
         for profile in config.profiles.values()
@@ -706,15 +710,17 @@ def _section_models(ctx: _Context) -> None:
     if config is None:
         _add(ctx, section, "info", "无法读取配置，已跳过模型检查")
         return
+    pid = ctx.status.pid if ctx.status is not None else None
     try:
-        found = lineup.wait_for_lineup(
-            config,
-            ctx.client,
-            deadline=ctx.deadline,
-            refresh=ctx.fix,
-            readonly=not ctx.fix,
-            assess=lambda current: _assess_models(ctx, config, current),
-        )
+        with lineup.cold_route_scope(lambda: process.cold_route_proof(config, pid)):
+            found = lineup.wait_for_lineup(
+                config,
+                ctx.client,
+                deadline=ctx.deadline,
+                refresh=ctx.fix,
+                readonly=not ctx.fix,
+                assess=lambda current: _assess_models(ctx, config, current),
+            )
     except GatewayError:
         # 即使清单失败，仍单独报告此刻取得的凭据。
         _read_credentials(ctx)
@@ -745,6 +751,22 @@ def _section_models(ctx: _Context) -> None:
                 f"[models] 里的引用 {ref} 不在清单里",
                 "核对引用，或者删除这一节",
             )
+    refs = {
+        ref
+        for profile in config.profiles.values()
+        for ref in (profile.main, *profile.tiers.values())
+    }
+    refs.update(config.models)
+    for source in config.sources.values():
+        upstream_ids = (
+            source.models
+            if source.models is not None
+            else found.defined.get(source.type, ())
+        )
+        refs.update(f"{source.name}/{upstream}" for upstream in upstream_ids)
+    for ref in sorted(refs):
+        if problem := found.source_problem(config, ref):
+            _add(ctx, section, "warn", f"{ref}：{problem}", "核对网关来源配置与注册")
     _report_unusable(ctx, config, found)
     for model in (*found.models, *(item.model for item in found.unusable.values())):
         if model.behaves_as is not None:
@@ -891,7 +913,15 @@ def _check_slots(
     )
     for label, flag, ref in slots:
         unusable = found.unusable.get(ref)
-        if found.get(ref) is not None:
+        if problem := found.source_problem(config, ref):
+            _add(
+                ctx,
+                section,
+                "fail",
+                f"profile {name} {label} {ref}：{problem}",
+                "核对网关的来源配置与注册",
+            )
+        elif found.get(ref) is not None:
             _add(ctx, section, "ok", f"profile {name} {label}：{ref}")
         elif unusable is not None and unusable.source_absent:
             _add(ctx, section, "info", f"profile {name} {label} {ref}：{ABSENT_TEXT}")
