@@ -1173,6 +1173,58 @@ def test_main_settings_model_and_project_keys(
     assert "oa/model-h" not in text
 
 
+@pytest.mark.parametrize(
+    "old_name", [".last-update-result.json", "mcp-needs-auth-cache.json"]
+)
+def test_special_view_files_are_reported_without_fixing_or_merging(
+    ready: Path,
+    main_claude: MainClaude,
+    old_name: str,
+    tmp_path: Path,
+) -> None:
+    directory = view.view_dir()
+    old_target = main_claude.dir / old_name
+    old_target.write_text("synthetic-old-shared-state", encoding="utf-8")
+    old_link = directory / old_name
+    old_link.symlink_to(old_target)
+    foreign_name = (
+        {".last-update-result.json", "mcp-needs-auth-cache.json"} - {old_name}
+    ).pop()
+    foreign_target = tmp_path / "foreign-placeholder"
+    foreign_target.touch()
+    foreign_link = directory / foreign_name
+    foreign_link.symlink_to(foreign_target)
+    login = directory / ".credentials.json"
+    login.unlink()
+    login.write_text("synthetic-independent-login", encoding="utf-8")
+    login_mode = login.stat().st_mode
+    ordinary = directory / "CLAUDE.md"
+    ordinary.unlink()
+    snapshot = main_claude.snapshot()
+    for fix in (False, True):
+        text = _text(_of(_run(ready, fix=fix), "视图"))
+        assert "独立登录凭据" in text
+        assert str(login) in text
+        assert "仍与主配置共享" in text
+        assert "下次正常启动" in text
+        assert foreign_name in text
+        assert "指向其他位置" in text
+        assert "未能并入" not in text
+        assert old_link.is_symlink()
+        assert foreign_link.is_symlink()
+        assert not login.is_symlink()
+        assert login.stat().st_mode == login_mode
+    assert ordinary.is_symlink()
+    for _ in range(2):
+        view.sync()
+        assert not old_link.exists()
+        assert not old_link.is_symlink()
+        assert foreign_link.readlink() == foreign_target
+        assert not login.is_symlink()
+    assert foreign_target.exists()
+    assert main_claude.snapshot() == snapshot
+
+
 def test_other_view_dirs_listed(ready: Path) -> None:
     other = paths.views_root() / "0000000000000000"
     other.mkdir()

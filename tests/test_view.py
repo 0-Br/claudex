@@ -201,6 +201,50 @@ def test_links_for_main_entries(main_claude: MainClaude) -> None:
     assert stat.S_IMODE(target.stat().st_mode) == 0o700
 
 
+@pytest.mark.parametrize("main_has_login", [True, False])
+def test_independent_login_file_stays_in_view(
+    main_claude: MainClaude,
+    main_has_login: bool,
+) -> None:
+    view.sync()
+    name = ".credentials.json"
+    path = view.view_dir() / name
+    path.unlink()
+    path.write_text("synthetic-invalid-login", encoding="utf-8")
+    if not main_has_login:
+        (main_claude.dir / name).unlink()
+    original = main_claude.snapshot()
+    for _ in range(2):
+        report = view.sync()
+        assert name not in report.merged
+        assert all(item.name != name for item in report.stranded)
+        assert not path.is_symlink()
+        assert path.is_file()
+    assert main_claude.snapshot() == original
+
+
+@pytest.mark.parametrize(
+    "name", [".last-update-result.json", "mcp-needs-auth-cache.json"]
+)
+def test_runtime_file_is_never_shared_or_moved(
+    main_claude: MainClaude, name: str
+) -> None:
+    main = main_claude.dir / name
+    main.write_text("synthetic-main-runtime", encoding="utf-8")
+    path = view.view_dir() / name
+    view.sync()
+    assert not path.exists()
+    path.write_text("synthetic-view-runtime", encoding="utf-8")
+    snapshot = main_claude.snapshot()
+    for _ in range(2):
+        report = view.sync()
+        assert name not in report.merged
+        assert all(item.name != name for item in report.stranded)
+        assert not path.is_symlink()
+        assert path.is_file()
+    assert main_claude.snapshot() == snapshot
+
+
 def test_claude_json_link(main_claude: MainClaude) -> None:
     view.sync()
     link = view.view_dir() / ".claude.json"

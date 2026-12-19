@@ -1074,6 +1074,50 @@ def test_settings_display_names_from_catalog(
     assert labels["model-a"] == "Gateway A"
 
 
+def test_generated_upper_effort_preserves_other_fields_for_same_model(
+    cfg: Config,
+) -> None:
+    selection = _selection(cfg)
+    extra = {
+        "env": {"KEEP": "untouched"},
+        "modelSettings": {
+            "model-a": {
+                "effortLevel": "low",
+                "autoCompactWindow": 160000,
+                "maxEffortLevel": "medium",
+            },
+            "another": {"effortLevel": "low"},
+        },
+    }
+    original = json.dumps(extra, sort_keys=True)
+    settings = launch.build_settings(
+        cfg, selection, LINEUP, fast=False, renderer=None, extra=extra
+    )
+    block = settings["modelSettings"]
+    assert isinstance(block, dict)
+    assert block["model-a"] == {
+        "effortLevel": "low",
+        "autoCompactWindow": 160000,
+        "maxEffortLevel": "xhigh",
+    }
+    assert block["another"] == {"effortLevel": "low"}
+    assert _env(settings)["KEEP"] == "untouched"
+    assert json.dumps(extra, sort_keys=True) == original
+
+
+@pytest.mark.parametrize("saved", [None, "high"])
+def test_empty_effort_message_does_not_promise_subscription_omission(
+    saved: str | None,
+) -> None:
+    subscription = replace(LINEUP.models[0], efforts=())
+    generic = replace(LINEUP.models[2], efforts=())
+    subscription_text = launch._effort_text(saved, subscription)
+    assert "订阅来源" in subscription_text
+    assert "无法保证" in subscription_text
+    assert "不发送档位" in launch._effort_text(saved, generic)
+    assert "关闭推理" not in launch._effort_text(saved, generic)
+
+
 def test_settings_model_settings(cfg: Config) -> None:
     model_settings = _settings(cfg)["modelSettings"]
     assert isinstance(model_settings, dict)
@@ -1493,6 +1537,35 @@ def ready(
 def _run(run_claudex: RunClaudex, *args: str) -> tuple[int, str, str]:
     result = run_claudex(*args)
     return result.returncode, result.stdout, result.stderr
+
+
+def test_launch_keeps_independent_login_and_splits_old_runtime(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    main_claude: MainClaude,
+) -> None:
+    _warm(run_claudex, fake_claude)
+    directory = view.view_dir()
+    login = directory / view.CREDENTIALS_NAME
+    login.unlink()
+    login.write_text("synthetic-independent-login", encoding="utf-8")
+    login_file = login.stat()
+    shared = directory / ".last-update-result.json"
+    target = main_claude.dir / shared.name
+    target.write_text("synthetic-old-shared-state", encoding="utf-8")
+    shared.symlink_to(target)
+    snapshot = main_claude.snapshot()
+    for _ in range(2):
+        code, _out, err = _run(run_claudex)
+        assert code == 0, err
+        assert not shared.is_symlink()
+        assert not login.is_symlink()
+        assert login.stat() == login_file
+        assert "合并" not in err
+    assert len(fake_claude.runs()) == 3
+    assert main_claude.snapshot() == snapshot
+    del ready
 
 
 def test_launch_execs_claude(

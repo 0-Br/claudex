@@ -65,7 +65,6 @@ CHANGE_KIND_TEXT: dict[view.ChangeKind, str] = {
     "add_items": "列表新增元素",
     "remove_items": "列表删除元素",
 }
-LOGIN_FILES = (".credentials.json",)
 # 取不到输入上限、原因是这一次的数据源缺席时的说明（设计 0.5 1.1 第 9 条）
 ABSENT_TEXT = "未取得数据，未核对输入上限"
 PROJECT_KEYS = ("availableModels", "modelOverrides")
@@ -1087,16 +1086,33 @@ def _section_view(ctx: _Context) -> None:
                 "运行 claudex doctor --fix 重建",
             )
     else:
-        _add(ctx, section, "ok", "视图目录里的链接都指向您的 Claude 配置")
+        _add(ctx, section, "ok", "视图目录里需要共享的链接均正常")
     main = view.main_claude_dir()
+    if state.independent_login:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"视图使用独立登录凭据 {current / view.CREDENTIALS_NAME}；"
+            "分离不表示登录失效",
+            f"claudex 的登录目录是 {current}，普通会话的登录目录是 {main}。"
+            "请在需要登录的会话中完成登录。",
+        )
+    for name in state.shared_runtime:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"视图里的 {name} 仍与主配置共享，下次正常启动时将解除视图中的共享链接",
+        )
+    for name in state.foreign_runtime:
+        _add(ctx, section, "warn", f"视图里的 {name} 指向其他位置，未改动")
     for item in state.stranded:
         handling = (
             f"比较 {current / item.name} 与 {main / item.name}，"
             f"将需要保留的内容放入后者，再删除 {current / item.name}；"
             "下次启动时将重新建立链接"
         )
-        if item.name in LOGIN_FILES:
-            handling += "；这是登录凭据，以能够登录的一份为准"
         _add(
             ctx,
             section,

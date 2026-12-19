@@ -26,6 +26,7 @@ from typing import Literal, NoReturn, TypedDict, cast
 from claudex import effort, keys, lineup, paths, profiles, view
 from claudex.config import (
     GENERIC_TYPES,
+    SUBSCRIPTION_TYPES,
     TIERS,
     Config,
     Tier,
@@ -575,9 +576,10 @@ def build_settings(
 ) -> dict[str, object]:
     """生成启动设置（设计 §6.3）。
 
-    以 `claude.extra.json` 为基底，claudex 生成的键覆盖同名的键；`env` 与
-    `modelSettings` 按条目覆盖，基底里其余的条目保留。不写 `availableModels` 与
-    `modelOverrides`。`env.CLAUDEX_SESSION_FILE` 由 `write_session` 在写出时填入。
+    以 `claude.extra.json` 为基底，claudex 生成的键覆盖同名的键。`env` 按变量合并，
+    `modelSettings` 只覆盖各模型实际生成的键，保留同条目的其余字段。
+    不写 `availableModels` 与 `modelOverrides`。`env.CLAUDEX_SESSION_FILE` 由
+    `write_session` 在写出时填入。
     `renderer` 只进入记录文件，这里不用。`extra` 是启动开头读到的
     `claude.extra.json`；为 None 时在这里读取。
     """
@@ -622,7 +624,13 @@ def build_settings(
     for model in lineup.models:
         entry = _model_settings(model)
         if entry:
-            model_settings[model.gateway_id] = entry
+            previous = model_settings.get(model.gateway_id)
+            fields = (
+                cast("dict[str, object]", previous)
+                if isinstance(previous, dict)
+                else {}
+            )
+            model_settings[model.gateway_id] = {**fields, **entry}
     settings["modelSettings"] = model_settings
     settings["apiKeyHelper"] = shlex.quote(str(client_key_helper()))
     settings["statusLine"] = {"type": "command", "command": statusline_command()}
@@ -934,9 +942,12 @@ DEFAULT_EFFORT_TEXT = "默认"
 
 
 def _effort_text(saved: str | None, model: Model) -> str:
-    """启动那一行里推理强度的写法：默认、保存值，或者“保存值→实际值”。"""
+    """显示保存值与换算结果，分别说明通用与订阅来源的空档位。"""
+    if model.efforts == () and model.source_type in SUBSCRIPTION_TYPES:
+        limitation = "订阅来源无法保证省略档位"
+        return limitation if saved is None else f"{saved}（{limitation}）"
     if saved is None:
-        return DEFAULT_EFFORT_TEXT
+        return "不发送档位" if model.efforts == () else DEFAULT_EFFORT_TEXT
     if saved not in effort.LEVELS:
         return saved
     actual = effort.resolve(cast("effort.EffortLevel", saved), model.efforts)
@@ -949,9 +960,9 @@ def _announce(selection: Selection, main_model: Model, *, fast: bool) -> None:
     """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度，
     带 `--fast` 时另写已请求 Codex Fast。
 
-    推理强度取视图用户设置里按网关 id 保存的档位，没有时写“默认值”（设计 1.5）；
-    在视图同步之后读取，同步保留 claudex 一侧保存的档位。保存的档位按这个模型的
-    档位集合换算（`effort.resolve`）之后不同时写成“保存值→实际值”。
+    视图同步后读取按网关 id 保存的档位，没有保存时说明使用默认值。
+    档位集合为空时按来源说明是否发送档位。其他模型的保存值经 `effort.resolve`
+    换算后不同时写成“保存值→实际值”。
     """
     level = _effort_text(view.saved_effort(main_model.gateway_id), main_model)
     effort_part = (
