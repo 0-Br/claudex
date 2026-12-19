@@ -17,7 +17,7 @@ from claudex.gateway import process
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError, UsageError
 from conftest import FakeGateway, free_port
-from fake_gateway import definition
+from fake_gateway import credential, definition
 
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
@@ -133,6 +133,63 @@ def test_probe_waits_for_route_before_sending_messages(
         if e.get("path") == "/v1/messages"
     ]
     assert delayed_messages == immediate_messages
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize("backup", ["other", "same", "cooling"])
+def test_probe_requires_usable_registration_for_target(
+    cfg: Config, fake_gateway: FakeGateway, provider: str, backup: str
+) -> None:
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8").replace(
+        'type = "codex"', f'type = "{provider}"'
+    )
+    path.write_text(text, encoding="utf-8")
+    target = credential(provider, "1", "a@example.invalid", requires_sign_in=True)
+    second = credential(
+        provider, "2", "b@example.invalid", quota_blocked=backup == "cooling"
+    )
+    fake_gateway.set_data(
+        {
+            "definitions": {provider: [definition("model-a"), definition("model-b")]},
+            "credentials": [second, target],
+            "registrations": {
+                str(target["name"]): ["model-a"],
+                str(second["name"]): ["model-b" if backup == "other" else "model-a"],
+            },
+        }
+    )
+    (result,) = probe.probe(config.load_config(path), ["sub/model-a"])
+    if backup == "other":
+        assert _messages_for(fake_gateway, "model-a") == 0
+        assert not result.reply
+        assert "凭据" in (result.error or "")
+    else:
+        assert result.reply
+        assert _messages_for(fake_gateway, "model-a") > 0
+    del cfg
+
+
+def test_sign_in_required_does_not_hide_a_registered_collision(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a")],
+                "antigravity": [definition("model-a")],
+            },
+            "credentials": [
+                credential("codex", "1", "a@example.invalid"),
+                credential(
+                    "antigravity", "2", "b@example.invalid", requires_sign_in=True
+                ),
+            ],
+        }
+    )
+    (result,) = probe.probe(cfg, ["sub/model-a"])
+    assert "冲突" in (result.error or "")
+    assert _messages_for(fake_gateway, "model-a") == 0
 
 
 def test_probe_does_not_send_to_registered_collision_from_unconfigured_source(

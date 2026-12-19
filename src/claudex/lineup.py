@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
-from claudex import effort, paths
+from claudex import effort, paths, quota
 from claudex.config import (
     GENERIC_TYPES,
     SUBSCRIPTION_TYPES,
@@ -193,9 +193,10 @@ class SourceProof:
     owners: frozenset[str]
     unknown: str | None = None
     pending: bool = False
+    no_usable_credential: bool = False
 
     def problem(self, source: str) -> str | None:
-        """返回相对于指定来源的冲突或证据缺口。"""
+        """先核对来源，再核对提供该模型的订阅凭据。"""
         if len(self.owners) > 1:
             return f"模型来源冲突：{'、'.join(sorted(self.owners))} 同时登记"
         if self.unknown is not None:
@@ -205,6 +206,10 @@ class SourceProof:
                 "模型来源冲突：运行中的登记不属于指定来源"
                 if self.owners
                 else "无法核实模型来源：没有找到对应登记"
+            )
+        if self.no_usable_credential:
+            return (
+                f"来源 {source} 登记了此模型，但没有可用的凭据；请检查该来源的登录状态"
             )
         return None
 
@@ -997,9 +1002,12 @@ def build_lineup(
 
 def registered_providers(
     client: GatewayClient, files: Iterable[Mapping[str, object]]
-) -> dict[str, frozenset[str]]:
-    """以网关实际注册为准，按模型 ID 汇总不同的订阅提供方。"""
-    providers: dict[str, set[str]] = {}
+) -> dict[str, dict[str, bool]]:
+    """按模型 ID 和提供方汇总注册，值表示是否至少有一份可用凭据。
+
+    需要重新登录的凭据若仍有注册，仍参与同名冲突和在线路由变更的判断。
+    """
+    providers: dict[str, dict[str, bool]] = {}
     for entry in files:
         if entry.get("disabled") is True or entry.get("status") == "disabled":
             continue
@@ -1013,16 +1021,18 @@ def registered_providers(
             or not name
         ):
             raise GatewayError("无法核实网关的凭据注册：凭据清单缺少提供方或注册标识")
+        usable = quota.credential_usable(entry)
         for model_id in client.registered_model_ids(name):
-            providers.setdefault(model_id, set()).add(provider)
-    return {model_id: frozenset(owners) for model_id, owners in providers.items()}
+            owners = providers.setdefault(model_id, {})
+            owners[provider] = usable or owners.get(provider, False)
+    return providers
 
 
 def _proof_for_model(
     model_id: str,
     routes: frozenset[str],
     table: GatewayRoutes,
-    subscriptions: Mapping[str, frozenset[str]] | None,
+    subscriptions: Mapping[str, Mapping[str, bool]] | None,
     subscription_names: Mapping[str, str],
     *,
     cold_loaded: bool,
@@ -1034,9 +1044,10 @@ def _proof_for_model(
         return SourceProof(frozenset(), "多个配置条目匹配同一模型 ID，存在来源冲突")
     if subscriptions is None:
         return SourceProof(frozenset(names), "未能读取逐凭据注册")
+    registered = subscriptions.get(model_id, {})
     names.update(
         subscription_names.get(provider, f"订阅通道 {provider}")
-        for provider in subscriptions.get(model_id, ())
+        for provider in registered
     )
     if table.force_prefix:
         shadowing = [
@@ -1054,14 +1065,17 @@ def _proof_for_model(
             return SourceProof(
                 frozenset(names), "未确认同来源的裸路由已经消失", pending
             )
-    return SourceProof(frozenset(names))
+    return SourceProof(
+        frozenset(names),
+        no_usable_credential=bool(registered) and not any(registered.values()),
+    )
 
 
 def _verify_sources(
     config: Config,
     found: Lineup,
     table: GatewayRoutes,
-    subscriptions: Mapping[str, frozenset[str]] | None,
+    subscriptions: Mapping[str, Mapping[str, bool]] | None,
     credentials: CredentialSnapshot | None,
 ) -> Lineup:
     """在外层按网关 ID 证明归属，显示过滤不参与证据的取得。"""
@@ -1105,7 +1119,7 @@ def _registration_snapshot(
     previous: CredentialSnapshot | None,
     *,
     failed: bool,
-) -> tuple[CredentialSnapshot, dict[str, frozenset[str]] | None, bool]:
+) -> tuple[CredentialSnapshot, dict[str, dict[str, bool]] | None, bool]:
     """失败的注册端点本次不重试；成功的空清单仍允许下一轮复查。"""
     if previous is not None and previous.error is not None:
         return previous, None, True

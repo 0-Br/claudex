@@ -56,7 +56,7 @@
 | 三 | 来源隔离、公开正文与工具 | 二 | 配置、清单、归属、渲染、网关进程与各同步入口、测试 | 串行 |
 | 四 | 费用、额度与 Fast | 三 | 状态栏、额度、启动及测试 | 串行 |
 | 五 | 配置视图与模型设置 | 三、四 | 视图、诊断、启动及测试 | 串行 |
-| 六 | 版本整合及文档 | 一至五 | 使用说明、架构与调查读数 | 最后执行 |
+| 六 | 订阅模型凭据核对、版本整合及文档 | 一至五 | 清单与各入口回归、使用说明、架构与调查读数 | 最后执行 |
 
 第一批提供其余批次的确定性输入；第二批建立实时清单，第三批依据同一份清单判断冲突，第四批才可以按正确的模型归属计量。第五批与前两批共用启动入口。最后以统一的行为核对实际实现与文档。各批遇到会误导使用者的对外行为变化时同步修改 `README.md` 与 `docs/architecture.md`，不推迟纠错。合并后的决定、状态和发布记录单独维护。
 
@@ -119,6 +119,10 @@
   验证：`uv run --locked python -m pytest tests/test_launch.py tests/test_view.py`。核对同模型 `effortLevel`、`autoCompactWindow` 与生成的上限并存，其他模型与普通配置不变。
 
 ## 批次六：整合与升级验收
+
+- [ ] **T6.0 订阅模型的可用凭据**：修改 `src/claudex/lineup.py`、`tests/test_launch.py`、`tests/test_doctor.py`、`tests/test_probe.py`。按设计“订阅模型的凭据可用性”核对已登记的目标。复用原有注册查询与 `src/claudex/quota.py:credential_usable`。启动、诊断、清单和探测共用 `Lineup.source_problem`，网关配置同步仍核对全部可能的注册来源。
+  Interfaces：`src/claudex/lineup.py:registered_providers` 返回 `dict[str, dict[str, bool]]`，由模型 ID 和提供方映射到该提供方是否至少有一份可用凭据登记了该模型。`SourceProof` 增加带默认值的内部可用性判据，不改变外部 JSON 键。
+  验证：`uv run --locked python -m pytest tests/test_launch.py tests/test_doctor.py tests/test_probe.py tests/test_cli.py tests/test_gateway_render.py`。分别模拟 Codex 与 Antigravity 需要重新登录、冷却、同一模型另有健康凭据及只有其他模型有健康凭据。核对假客户端启动次数、模型清单、菜单与保存记录、诊断中的目标及假网关收到的消息数。另一个来源需要重新登录时仍须识别同名冲突。
 
 - [ ] **T6.1 文档与验收**：修改 `README.md`、`docs/architecture.md`、`docs/surveys/cliproxyapi.md`、`docs/surveys/claude-code-launch-settings.md`、`docs/surveys/model-sources.md`。按来源记录隔离实验的输入、观测位置和局限，不把 API key 模拟路径当作 OAuth 实测。区分安装与切换运行版本，区分服务档意图、真实速度、参考价与账户扣量。记录升级时可复用的最小验证步骤。
   验证：`grep -nP '第一次取到|24 小时|指纹|force-model-prefix|show-codex-commentary|登录凭据|Fast' README.md docs/architecture.md src/claudex/*.py src/claudex/gateway/*.py`，人工核对新旧表述、历史文档边界与命令行帮助。完成全量回归、格式和类型检查。

@@ -363,6 +363,31 @@ def test_credential_unusable_is_fail(
     assert not any(f.level == "ok" for f in findings)
 
 
+def test_profile_requires_usable_credential_for_the_target_model(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    invalid = credential("codex", "1", "a@example.invalid", requires_sign_in=True)
+    other = credential("codex", "2", "b@example.invalid")
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+            "credentials": [invalid, other],
+            "registrations": {
+                str(invalid["name"]): ["model-a"],
+                str(other["name"]): ["model-b"],
+            },
+        }
+    )
+    findings = _run(ready)
+    assert any(
+        f.level == "fail" and "sub/model-a" in f.message and "凭据" in f.message
+        for f in _of(findings, "profile")
+    )
+    assert any(
+        f.level == "ok" and "来源 sub" in f.message for f in _of(findings, "key 与登录")
+    )
+
+
 def test_credential_cooling_is_warn(ready: Path, fake_gateway: FakeGateway) -> None:
     """冷却中只记提醒，不使诊断以失败结束。"""
     _with_credentials(

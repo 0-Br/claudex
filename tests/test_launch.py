@@ -36,7 +36,7 @@ from conftest import (
     Roots,
     free_port,
 )
-from fake_gateway import definition
+from fake_gateway import credential, definition
 from fake_services import OPENROUTER_CATALOG, FakeServices
 
 type WriteConfig = Callable[[str], Path]
@@ -1827,6 +1827,53 @@ def test_menu_omits_prefixed_id_shared_by_unconfigured_subscription(
     picker = settings["modelPicker"]
     assert "oa/model-new" not in str(picker)
     assert "oa/model-h" in str(picker)
+
+
+def test_sign_in_required_blocks_only_the_registered_target(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8").replace(
+        'opus = "sub/model-b"', 'opus = "sub/model-a"'
+    )
+    path.write_text(text, encoding="utf-8")
+    _warm(run_claudex, fake_claude)
+    _save_in_session("model-b")
+    unavailable = credential("codex", "1", "a@example.invalid", requires_sign_in=True)
+    healthy = credential("codex", "2", "b@example.invalid")
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+            "credentials": [unavailable, healthy],
+            "registrations": {
+                str(unavailable["name"]): ["model-b"],
+                str(healthy["name"]): ["model-a"],
+            },
+        }
+    )
+    code, out, err = _run(run_claudex, "models", "sub", "--json")
+    assert code == 0, err
+    assert [item["ref"] for item in json.loads(out)["models"]] == ["sub/model-a"]
+    code, _, err = _run(run_claudex, "--all", "sub/model-b")
+    assert code == 1
+    assert "凭据" in err
+    assert len(fake_claude.runs()) == 1
+    code, _, err = _run(run_claudex)
+    assert code == 0, err
+    assert profiles.read() == {}
+    assert _main_of(fake_claude, 1) == "model-a"
+    settings = fake_claude.runs()[1]["settings"]
+    assert isinstance(settings, dict)
+    assert "model-b" not in str(settings["modelPicker"])
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    code, _, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 2) == "model-a"
+    assert profiles.read()["main"].model == "sub/model-b"
 
 
 def test_saved_model_from_colliding_registration_is_not_recorded(

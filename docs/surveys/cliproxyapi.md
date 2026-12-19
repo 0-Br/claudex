@@ -17,7 +17,7 @@
 - §13“日志、失败快照与冷却”：日志与失败快照怎样轮转、含什么，冷却由哪些键控制。
 - §14“Antigravity 通道”：这个通道有哪些拒绝的形态，模型 id、冷却与工具 schema 有哪些限制。
 - §15“故障的判读”：握手失败、冷却故障簇与流内断流各怎样辨认，为什么网关一侧修不了。
-- §16“上游的版本与变化”：v7 到 v8 改了哪些与 claudex 有关的行为。
+- §16“上游的版本与变化”：v7 到 v8 的行为差异，以及升级时怎样分别核对五种来源。
 - §17“易变的读数”：计数、时长、发布时间与 issue、PR 的状态。
 
 Claude Code 一侧怎样对待网关的模型 id、启动设置与状态栏的输入，以及 Claude Code 怎样重试，不在本档案里，见调研档案“Claude Code 在专用启动设置与视图目录下的行为”；各来源的型号、档位的实测与计价，见调研档案“模型来源：接口、型号与计价”。先读 §1“要点”；排查报错时直接读 §15“故障的判读”。
@@ -306,6 +306,8 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 一次读数里，条目的键另有 `type`、`account_type`、`adopted`、`created_at`、`failed`、`success`、`inference_verified`、`last_refresh`、`renewal_verified`、`runtime_only` 等（实测，2026-12-05，8.1.8；来源 11），claudex 只读取上表的状态类字段。v7 的条目另有 `email`、`project_id`（Antigravity）、`id_token` 的四个 claim（Codex）、20 个 10 分钟桶的 `recent_requests`、`label`、`source`、`path` 等（实测，2026-09-24，7.3.16；来源 19）。判读时有三点要注意：`status` 为 `pending`（等外部动作，例如多因素认证）、`refreshing` 或 `unknown` 时，清单不另给不可用的标志；网关以 home 模式运行时 `cooldowns` 为 null，凭据一级的冷却这时只表现为 `status=error`、`unavailable=true`，与持续的认证失败无从区分；一个通道有没有模型，要拿模型定义与 `/v1/models` 对照才知道，凭据清单本身不给出（源码，tag `v8.1.8`，2026-12-06；来源 12）。
 
 凭据清单只列出文件型与只在运行时存在的凭据：v8.1.8 的 `isAuthFileListable` 对没有 `path` 的凭据只在它是运行时凭据时才列出，而配置里的 API key 凭据没有 `path`；同一个函数也不列出只在运行时存在而被停用的凭据（源码，2026-12-07，v8.1.8 `auth_files.go` 第 267 至 284 行；来源 16）。所以通用来源（OpenAI 兼容与 Claude 两组）的凭据与它们的冷却，经凭据清单不可观测。
+
+8.1.31 的管理接口单独返回 `requires_sign_in`，值为真时还给出 `next_action: sign_in`。模型注册代码另行检查 `Disabled`。仅凭模型出现在清单里，不能推断其凭据的登录状态（源码，2026-12-20，8.1.31；来源 37）。在假网关保留模型注册的情况下，一份需要重新登录的凭据与另一份健康凭据可以登记不同模型。按来源汇总只能确认来源有可用凭据，不能代替按模型核对。这个对照没有验证真实凭据失效之后注册会保留多久（实测，2026-12-20；来源 36）。
 
 ### 7.4 `requests/api-call`
 
@@ -674,6 +676,22 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 - v7.3.16：Antigravity 的 Claude 工具 ID 清洗与冲突消解；Gemini 对含 `$ref` 的 function response 字符串化；相邻 text 块合并为一条 assistant 消息。
 - v7.3.17：`fix(claude): align 2.1.280 fingerprint and thinking visibility`、`fix(translator): sanitize tool names for Claude and inject fallback schema for parameterless tools`、`fix(api): immediately close connections on stop and guard state access`；对应的补丁没有逐条阅读。
 
+### 16.1 升级时的分来源核对
+
+安装链接指向的版本和正在运行的版本可能不同。`claudex gateway status` 分别报告两者。同步配置也可能触发热加载，因此比较版本时使用独立进程、临时配置和随机回环端口。以下结果来自 CLIProxyAPI 8.1.8 与 8.1.31 的隔离对照，以及 8.1.31 的协议实验，不代表真实账户的服务能力（实测，2026-12-19；来源 27、29、31 至 35）。
+
+| 来源 | 已核实的行为 | 未验证的部分 |
+| --- | --- | --- |
+| Codex | 两版都支持公开说明开关，8.1.31 的交互视图与历史回放见 §11.4“Codex 的公开说明与历史回放”。模拟 Responses 上游收到的服务档见 §6“`requests.payload` 的规则”。 | 模拟 API key 路径不能证明 OAuth 调度、提速或订阅扣量。 |
+| OpenAI 兼容 | 本地 Chat Completions 服务收到原始模型名，分块返回的工具参数能还原，未因专用头增加优先档。 | 具体供应商的工具执行、图像理解和文档解析能力。 |
+| OpenRouter | 模拟兼容端点收到保留斜杠和变体后缀的上游模型名。缓存读与普通输入分别回传。 | 实际托管商选择、费率与能力。 |
+| Anthropic 兼容 | 模拟 Messages 服务保持正文和工具调用次序，输入与输出可以分别出现在起始事件与末尾增量。 | 真实上游对图片、文件与档位的支持。 |
+| Antigravity | 离线夹具覆盖文本与图像模型筛选、登录状态、同名冲突与探测拒绝（来源 36）。 | 未在该版本上用真实 OAuth 或模拟其他来源替代该通道的协议验收。 |
+
+复核入口时，在临时目录中准备独立的配置、数据、状态、缓存、网关版本和链接目录，以及模拟的 Claude 配置目录和 `.claude.json`。为每个来源设置同一个主模型与四个级别，提供合成模型定义或目录，在假网关和假客户端上分别检查启动参数、`models --json`、`doctor --json` 与 `probe`。将唯一登记目标的凭据改为需要登录，再分别增加能提供同一模型和只能提供其他模型的凭据。判据是客户端是否实际启动、目标是否列为可用、诊断是否指出对应位置，以及假网关实际收到的模型请求数。单个目标的探测失败会记在结果里，不能仅凭整条命令的退出码判断是否发送了请求（实测，2026-12-20；来源 36）。
+
+协议核对另用 `-local-model` 启动临时网关，禁用控制面板，用不可达的外部代理隔离网络，只允许回环通信。对相同的模型名分别发送原始 id 和带前缀 id，比较模拟上游实际收到的路径。在带工具声明、图片与文件标记的请求上，让模拟上游拆开发送含中文和非基本多文种平面字符的工具参数，核对下游拼接出的 JSON、正文出现次数以及终止事件。图片和文件标记到达只表示载荷传递成功。流式断开与取消的客户端对照见调研档案“Claude Code 在专用启动设置与视图目录下的行为”§10.4“主对话的响应与用量”。
+
 ## 17. 易变的读数
 
 核对：2026-12-01
@@ -754,3 +772,5 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 33. 官方文档与实测：同来源 28 的读取命令，路径为 `config.example.yaml`，核对第 12 至 21 行。临时实例中将 `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 同时写为 `embed` 时遇到目录解析错误，省略这些键并使用 `-local-model` 则成功启动；没有分别测试各键，2026-12-19，8.1.31。
 34. 实测：临时 CLIProxyAPI 8.1.31，回环模拟 Chat Completions、Messages 和 Responses 上游。用同一条带工具声明、图片与文件标记的流式请求，对照 OpenAI 兼容、带变体名的模拟 OpenRouter、Anthropic 兼容和模拟 Codex API key 路径。分别记录上游收到的服务档和下游起始与结束事件的用量，2026-12-19。
 35. 实测：临时 CLIProxyAPI 8.1.8 与 8.1.31，模拟 Codex 上游提供固定的输入、缓存命中与输出计数，分别对照流式开头、末尾与非流式的用量，2026-12-19。
+36. 实测：使用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，对每种来源分别核对入口。订阅凭据的目标注册与冲突对照见 `tests/test_probe.py`、`tests/test_launch.py` 和 `tests/test_doctor.py`，命令为 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py`，2026-12-20。
+37. 源码：同来源 28 的读取命令，路径为 `internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/service_models.go` 与 `sdk/cliproxy/auth/credential_renewal.go`，核对 `requires_sign_in`、`next_action` 和凭据停用条件，2026-12-20，8.1.31。
