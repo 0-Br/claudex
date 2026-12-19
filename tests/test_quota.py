@@ -366,6 +366,20 @@ def test_openrouter_balance(env: Config, fake_services: FakeServices) -> None:
     assert request.headers["authorization"] == "Bearer fake-or-key"
 
 
+def test_openrouter_truncated_response_keeps_balance_without_retry(
+    env: Config, fake_services: FakeServices
+) -> None:
+    original = quota.refresh(env).items["or"]
+    fake_services.openrouter.reply_truncated("GET", "/api/v1/credits", b'{"data": {')
+    updated = quota.refresh(env).items["or"]
+    assert updated.failure == "upstream_error"
+    assert updated.balance == original.balance
+    assert updated.read_at == original.read_at
+    assert updated.failed_at is not None
+    request_paths = [r.path for r in fake_services.openrouter.requests]
+    assert request_paths == ["/api/v1/credits", "/api/v1/credits"]
+
+
 def test_cache_and_output_have_no_secrets(
     env: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:

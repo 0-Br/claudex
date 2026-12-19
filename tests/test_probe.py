@@ -22,6 +22,8 @@ from fake_gateway import definition
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
+pytestmark = pytest.mark.usefixtures("instant_lineup_clock")
+
 ALL = ("low", "medium", "high", "xhigh", "max")
 
 CONFIG = """
@@ -104,6 +106,33 @@ def test_subscription_model_all_checks(cfg: Config, fake_gateway: FakeGateway) -
         '[models."sub/model-a"]',
         'efforts = ["low", "medium", "high"]',
     )
+
+
+def test_probe_waits_for_route_before_sending_messages(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    empty = {"object": "list", "data": []}
+    fake_gateway.set_data(
+        {
+            "startup": {"/v1/models": [empty, empty]},
+            "definitions": {"codex": [definition("model-a", context_length=300000)]},
+        }
+    )
+    (result,) = probe.probe(cfg, ["sub/model-a"])
+    assert result.reply is True
+    logged = fake_gateway.requests()
+    requests = [e.get("path") for e in logged]
+    assert requests[: requests.index("/v1/messages")].count("/v1/models") == 3
+    assert requests.count("/v1/messages") == 8
+    immediate = probe.probe(cfg, ["sub/model-a"])
+    assert immediate == [result]
+    delayed_messages = [e for e in logged if e.get("path") == "/v1/messages"]
+    immediate_messages = [
+        e
+        for e in fake_gateway.requests()[len(logged) :]
+        if e.get("path") == "/v1/messages"
+    ]
+    assert delayed_messages == immediate_messages
 
 
 def test_generic_with_known_efforts_tests_only_supported(
@@ -217,7 +246,6 @@ def test_unhealthy_gateway_aborts_batch(
     """请求失败之后网关不健康：整批中止，不再探测下一个模型。"""
     process.ensure_running(cfg, lineup.static_metadata(cfg))
     _slow_model_k(fake_gateway, monkeypatch)
-    monkeypatch.setattr(probe.process, "ensure_running", lambda *_a, **_k: None)
     monkeypatch.setattr(GatewayClient, "healthy", lambda _self: False)
     with pytest.raises(GatewayError):
         probe.probe(cfg, ["oa/model-k", "sub/model-a"])

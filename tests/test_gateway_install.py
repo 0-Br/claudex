@@ -105,6 +105,28 @@ def test_latest_release_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
         install.latest_release()
 
 
+def test_latest_release_truncated_response_fails_without_retry(
+    releases: FakeServices,
+) -> None:
+    releases.releases.reply_truncated("GET", API_PATH, b'{"tag_name":')
+    with pytest.raises(GatewayError, match=r"下载 .* 失败"):
+        install.latest_release()
+    assert [r.path for r in releases.releases.requests] == [API_PATH]
+
+
+def test_install_truncated_asset_fails_before_writing(releases: FakeServices) -> None:
+    asset = f"/download/v2.0.0/{_asset('2.0.0')}"
+    releases.releases.reply_truncated("GET", asset, b"short asset")
+    with pytest.raises(GatewayError, match=r"下载 .* 失败"):
+        install.install("2.0.0")
+    assert [r.path for r in releases.releases.requests] == [
+        "/download/v2.0.0/checksums.txt",
+        asset,
+    ]
+    assert not paths.gateway_versions_dir().exists()
+    assert not paths.gateway_link().exists()
+
+
 def test_install_latest(releases: FakeServices) -> None:
     installed = install.install(None)
     assert installed.version == "2.0.0"

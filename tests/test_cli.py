@@ -34,6 +34,8 @@ from fake_services import OPENROUTER_CATALOG, FakeServices
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
+pytestmark = pytest.mark.usefixtures("instant_lineup_clock")
+
 CONFIG = """
 default_profile = "main"
 
@@ -331,6 +333,33 @@ def test_help(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
         assert option in out
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["init"],
+        ["doctor", "--fix"],
+        ["quota", "--refresh"],
+        ["gateway", "start"],
+        ["gateway", "stop", "--yes"],
+        ["gateway", "restart", "--yes"],
+        ["gateway", "status"],
+        ["help"],
+        ["-h"],
+        ["version"],
+        ["-V"],
+    ],
+)
+def test_commands_without_positionals_reject_extra_argument(
+    args: list[str], roots: Roots, fake_gateway: FakeGateway
+) -> None:
+    assert cli.main([*args, "unexpected"]) == 2
+    assert not roots.config.exists()
+    assert not roots.data.exists()
+    assert not roots.cache.exists()
+    _state_untouched(roots)
+    assert fake_gateway.requests() == []
+
+
 def test_tables() -> None:
     assert set(cli.COMMANDS) == {
         "init",
@@ -616,6 +645,24 @@ def test_models_with_running_gateway(
     assert CLIENT_KEY not in out
 
 
+def test_models_waits_for_selected_profile_without_starting_gateway(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    models = {"data": [{"id": "oa/model-h"}]}
+    gateway_ready.set_data(
+        {
+            "startup": {"/v1/models": [models, models]},
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+        }
+    )
+    capsys.readouterr()
+    assert cli.main(["models", "sub", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [m["ref"] for m in payload["models"]] == ["sub/model-a", "sub/model-b"]
+    assert len(_start_pids(gateway_ready)) == 1
+
+
 def test_models_remembered_and_score(
     gateway_ready: FakeGateway,
     fake_services: FakeServices,
@@ -813,6 +860,36 @@ def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> Non
     assert "status|install [版本]：" in gateway, gateway
 
 
+def test_models_filters_missing_and_origins_but_preserves_profile(
+    gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_file = paths.config_file()
+    text = config_file.read_text(encoding="utf-8")
+    config_file.write_text(
+        text.replace(
+            'type = "codex"', 'type = "codex"\nmodels = ["model-a", "model-b"]'
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["gateway", "start"]) == 0
+    gateway_ready.set_data(
+        {
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+            "hidden": ["oa/model-h", "model-a", "model-b"],
+        }
+    )
+    capsys.readouterr()
+    assert cli.main(["models", "sub", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert set(payload["origins"]) == {"sub"}
+    assert set(payload["missing"]) == {"sub/model-a", "sub/model-b"}
+    assert payload["profile"] == "main"
+    assert cli.main(["models", "sub"]) == 0
+    text = capsys.readouterr().out
+    assert "[!] oa/model-h" not in text
+    assert "haiku 级别：oa/model-h" in text
+
+
 def test_models_json(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -944,6 +1021,22 @@ def test_models_upstream(
     assert capsys.readouterr().out == "model-h\nmodel-k\n"
     request = fake_services.openrouter.requests[0]
     assert request.headers["authorization"] == f"Bearer {keys['oa']}"
+
+
+def test_models_upstream_truncated_body_fails_without_retry(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_services: FakeServices,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(write_config, base_url=f"{fake_services.openrouter.url}/v1")
+    write_keys("oa")
+    fake_services.openrouter.reply_truncated("GET", "/v1/models", b'{"data": [')
+    assert cli.main(["models", "oa", "--upstream"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "请求上游" in captured.err
+    assert [r.path for r in fake_services.openrouter.requests] == ["/v1/models"]
 
 
 def test_models_upstream_needs_generic_source(

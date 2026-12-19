@@ -217,6 +217,24 @@ def test_claude_is_the_fake(fake_claude: FakeClaude, tmp_path: Path) -> None:
     assert fake_claude.path.is_relative_to(tmp_path)
 
 
+def test_fake_claude_records_auth_presence_without_environment_values(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "irrelevant-environment-placeholder"
+    token = "test-auth-token-placeholder"
+    monkeypatch.setenv("UNRELATED_TEST_VALUE", marker)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", token)
+    result = subprocess.run(
+        [str(fake_claude.path)], capture_output=True, timeout=10, check=False
+    )
+    assert result.returncode == 0
+    raw = fake_claude.record_file.read_text(encoding="utf-8")
+    if marker in raw or token in raw:
+        pytest.fail("假客户端记录了不应落盘的合成环境变量值", pytrace=False)
+    (record,) = fake_claude.runs()
+    assert record["cleared_env_present"] == ["ANTHROPIC_AUTH_TOKEN"]
+
+
 def test_roots_are_temporary(roots: Roots, tmp_path: Path) -> None:
     assert Path.home() == roots.home
     for root in (

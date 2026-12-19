@@ -4,25 +4,28 @@
 §5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
 目录；显示名最后退到上游的 id。参考单价与智能指数取自模型对应的同一个目录条目
 （设计 1.6）。上下文换算成输入上限，小于 `MIN_INPUT` 或者取不到的模型不可用，
-另列在 `Lineup.unusable` 里（0.5 设计 1.1）。网关定义与目录各有一份缓存，
-24 小时之内直接使用；需要在线取得而取不到时使用缓存，不论缓存有多旧；没有缓存时
-相应的元数据为空。
+另列在 `Lineup.unusable` 里（0.5 设计 1.1）。订阅定义优先查询本机网关，离线或
+请求失败时使用对应通道的缓存；OpenRouter 目录在 24 小时内优先使用缓存，显式
+刷新除外。在线取不到目录时仍使用旧缓存。
 代码里不带任何静态的模型表。
 """
 
 import fnmatch
+import http.client
 import json
 import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
 from claudex import effort, paths
-from claudex.config import GENERIC_TYPES, SUBSCRIPTION_TYPES, Config, Source
+from claudex.config import GENERIC_TYPES, SUBSCRIPTION_TYPES, Config, Source, parse_ref
 from claudex.effort import EffortLevel
 from claudex.gateway.client import GatewayClient
 from claudex.output import GatewayError
@@ -44,10 +47,15 @@ RESERVE_BEHAVES = 128_000
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 CACHE_SECONDS = 24 * 3600
 FETCH_TIMEOUT = 10.0
+LINEUP_POLL = 0.2
 CACHE_FILE_MODE = 0o600
 TEXT_ONLY = ["text"]
 # 目录缓存里每个条目的分数字段；没有这个字段的缓存是旧格式
 CACHE_SCORE_KEY = "intelligence"
+type _CatalogData = tuple[dict[str, _CatalogEntry], Origin]
+_CATALOG_SCOPE: ContextVar[dict[tuple[bool, bool], _CatalogData] | None] = ContextVar(
+    "catalog_scope", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -172,13 +180,18 @@ class Lineup:
     `openrouter` 类来源指目录，其余来源没有外部数据，恒为 `none`。`missing` 是配置
     里明确列出、而网关的 `/v1/models` 里没有的模型引用。`unusable` 的键是模型
     引用，收输入上限不足或者取不到的模型；它们不在 `models` 里，也不计入
-    `missing`。
+    `missing`。`routable` 取自本轮 `/v1/models`，离线时为 None；`defined` 以订阅
+    通道为键，只收本轮成功读取的定义 id，包含非文本条目。
     """
 
     models: tuple[Model, ...]
     origins: Mapping[str, Origin]
     missing: tuple[str, ...]
     unusable: Mapping[str, Unusable] = field(default_factory=dict[str, Unusable])
+    routable: frozenset[str] | None = None
+    defined: Mapping[str, frozenset[str]] = field(
+        default_factory=dict[str, frozenset[str]]
+    )
 
     def get(self, ref: str) -> Model | None:
         """按模型引用查找可用的模型；不可用的模型经 `unusable` 取。"""
@@ -187,6 +200,14 @@ class Lineup:
     def by_gateway_id(self, gateway_id: str) -> Model | None:
         """按网关里的 id 查找。"""
         return next((m for m in self.models if m.gateway_id == gateway_id), None)
+
+
+@dataclass(frozen=True)
+class WaitDecision:
+    """本轮是否应继续等待，以及不应写入缓存的未齐全通道。"""
+
+    pending: bool
+    incomplete_channels: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -418,13 +439,27 @@ def _fetch_catalog() -> dict[str, _CatalogEntry]:
         raise GatewayError(
             f"无法取得 OpenRouter 目录 {url}：状态码 {error.code}"
         ) from None
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (
+        urllib.error.URLError,
+        OSError,
+        ValueError,
+        http.client.IncompleteRead,
+    ) as error:
         raise GatewayError(f"无法取得 OpenRouter 目录 {url}：{error}") from None
 
 
-def _catalog(
-    refresh: bool, *, readonly: bool = False
-) -> tuple[dict[str, _CatalogEntry], Origin]:
+def _catalog(refresh: bool, *, readonly: bool = False) -> _CatalogData:
+    """同一命令以同一种读取方式复用一次目录结果，包括无结果。"""
+    scope = _CATALOG_SCOPE.get()
+    if scope is None:
+        return _load_catalog(refresh, readonly=readonly)
+    key = (refresh, readonly)
+    if key not in scope:
+        scope[key] = _load_catalog(refresh, readonly=readonly)
+    return scope[key]
+
+
+def _load_catalog(refresh: bool, *, readonly: bool) -> _CatalogData:
     """OpenRouter 目录：新鲜的缓存、在线取得、旧的缓存、没有数据，依次退。
 
     `readonly` 为真时不在线取，也不写缓存，缓存不论新旧都用。没有分数字段的旧格式
@@ -542,62 +577,88 @@ def cached_definition_ids() -> dict[str, frozenset[str]]:
     return result
 
 
+def _cached_channels() -> dict[str, object]:
+    """读取订阅定义的缓存容器，保留本次未查询的通道。"""
+    stored = _read_json(paths.definitions_cache_file()) or {}
+    channels = stored.get("channels")
+    return cast("dict[str, object]", channels) if isinstance(channels, dict) else {}
+
+
+def _cached_items(entry: object) -> list[_Definition] | None:
+    """读出单通道的已缓存定义；区分有效空列表和没有有效缓存。"""
+    models = (
+        cast("dict[str, object]", entry).get("models")
+        if isinstance(entry, dict)
+        else None
+    )
+    if not isinstance(models, list):
+        return None
+    return [
+        item
+        for raw in cast("list[object]", models)
+        if isinstance(raw, dict)
+        and (item := _definition_from_cache(cast("dict[str, object]", raw))) is not None
+    ]
+
+
 def _definitions(
     channels: list[str],
     client: GatewayClient | None,
-    refresh: bool,
-    *,
-    readonly: bool = False,
+    cached: Mapping[str, object],
+    failed: set[str],
 ) -> dict[str, tuple[list[_Definition], Origin]]:
-    """各订阅通道的模型定义与它出自哪一层；`readonly` 为真时不写缓存。"""
-    path = paths.definitions_cache_file()
-    stored = _read_json(path) or {}
-    cached_channels = stored.get("channels")
-    cached = (
-        cast("dict[str, object]", cached_channels)
-        if isinstance(cached_channels, dict)
-        else {}
-    )
+    """按通道查询在线定义；请求失败时在本次查询余下轮次只使用缓存。"""
     result: dict[str, tuple[list[_Definition], Origin]] = {}
-    updated = dict(cached)
     for channel in channels:
-        entry = cached.get(channel)
-        cache_entry = (
-            cast("dict[str, object]", entry) if isinstance(entry, dict) else None
-        )
-        cache_items: list[_Definition] = []
-        if cache_entry is not None:
-            for raw in cast("list[object]", cache_entry.get("models") or []):
-                if isinstance(raw, dict):
-                    parsed = _definition_from_cache(cast("dict[str, object]", raw))
-                    if parsed is not None:
-                        cache_items.append(parsed)
-        if cache_entry is not None and (
-            client is None or _fresh(cache_entry.get("fetched_at"), refresh)
-        ):
-            result[channel] = (cache_items, "cache")
-            continue
-        live: list[_Definition] | None = None
-        if client is not None:
+        raws = None
+        if client is not None and channel not in failed:
             try:
                 raws = client.model_definitions(channel)
             except GatewayError:
-                live = None
-            else:
-                live = [d for d in map(_parse_definition, raws) if d is not None]
-        if live is not None:
+                failed.add(channel)
+        if raws is not None:
+            live = [d for d in map(_parse_definition, raws) if d is not None]
             result[channel] = (live, "live")
-            updated[channel] = {
-                "fetched_at": time.time(),
-                "models": [_definition_to_json(item) for item in live],
-            }
-        elif cache_entry is not None:
-            result[channel] = (cache_items, "cache")
-        else:
-            result[channel] = ([], "none")
-    if updated != cached and not readonly:
-        _write_json(path, {"channels": updated})
+            continue
+        items = _cached_items(cached.get(channel))
+        result[channel] = ([], "none") if items is None else (items, "cache")
     return result
+
+
+def _save_definitions(
+    cached: Mapping[str, object],
+    definitions: Mapping[str, tuple[list[_Definition], Origin]],
+    found: Lineup,
+    decision: WaitDecision,
+    *,
+    starting: bool,
+) -> None:
+    """只保存完整的在线通道，早期的成功应答可以用于清单而不改写缓存。"""
+    updated = dict(cached)
+    for channel, (items, origin) in definitions.items():
+        if origin != "live":
+            continue
+        if starting:
+            old = _cached_items(cached.get(channel)) or []
+            still_routed = {item.model_id for item in old} & (
+                found.routable or frozenset()
+            )
+            if (
+                not items
+                or channel in decision.incomplete_channels
+                or still_routed - found.defined[channel]
+            ):
+                continue
+        models = [_definition_to_json(item) for item in items]
+        entry = cached.get(channel)
+        if (
+            isinstance(entry, dict)
+            and cast("dict[str, object]", entry).get("models") == models
+        ):
+            continue
+        updated[channel] = {"fetched_at": time.time(), "models": models}
+    if updated != cached:
+        _write_json(paths.definitions_cache_file(), {"channels": updated})
 
 
 # -----------------------------------------------------------------------------
@@ -632,6 +693,16 @@ def _static(
         efforts=efforts,
         input=override.input if override else None,
     )
+
+
+@contextmanager
+def catalog_scope() -> Generator[None]:
+    """在一个命令的配置生成和清单查询之间共享同一次目录读取。"""
+    token = _CATALOG_SCOPE.set({})
+    try:
+        yield
+    finally:
+        _CATALOG_SCOPE.reset(token)
 
 
 def static_metadata(
@@ -838,9 +909,9 @@ def build_lineup(
     config : Config
         校验之后的配置。
     client : GatewayClient | None
-        网关的客户端；为 None 时只用缓存，也不与 `/v1/models` 求交。
+        网关的客户端；为 None 时订阅定义只用缓存，不与 `/v1/models` 求交。
     refresh : bool
-        为真时不论缓存是否新鲜都在线取一次。
+        为真时忽略 OpenRouter 目录的有效期，除只读模式外在线取一次。
     readonly : bool
         为真时不写任何缓存：OpenRouter 目录只用缓存（不论新旧），不在线取；模型
         定义照常向网关查询，查到的不写入缓存。供不带 `--fix` 的诊断使用。
@@ -855,16 +926,93 @@ def build_lineup(
     GatewayError
         `client` 不为 None 而 `/v1/models` 取不到。模型定义与目录取不到不是错误。
     """
-    routable = set(client.models()) if client is not None else None
-    channels = [s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES]
-    definitions = (
-        _definitions(channels, client, refresh, readonly=readonly) if channels else {}
+    return wait_for_lineup(
+        config,
+        client,
+        deadline=None,
+        assess=lambda _: WaitDecision(False, frozenset()),
+        refresh=refresh,
+        readonly=readonly,
     )
+
+
+def assess_registration(
+    config: Config, found: Lineup, refs: Iterable[str], *, routing_only: bool = False
+) -> WaitDecision:
+    """判断指定模型的路由与定义是否齐全；探测只等待路由，不判断输入上限。"""
+    pending = False
+    incomplete: set[str] = set()
+    if found.routable is None:
+        return WaitDecision(False, frozenset())
+    for ref in refs:
+        name, upstream = parse_ref(ref)
+        source = config.sources[name]
+        routed = gateway_id_for(source, upstream) in found.routable
+        live_ids = found.defined.get(source.type)
+        missing_definition = live_ids is not None and upstream not in live_ids
+        if missing_definition:
+            incomplete.add(source.type)
+        if routing_only:
+            pending |= not routed
+            continue
+        item = found.unusable.get(ref)
+        if item is not None and (
+            item.reason == "insufficient" or not missing_definition
+        ):
+            continue
+        pending |= missing_definition or not routed
+    return WaitDecision(pending, frozenset(incomplete))
+
+
+def wait_for_lineup(
+    config: Config,
+    client: GatewayClient | None,
+    *,
+    deadline: float | None,
+    assess: Callable[[Lineup], WaitDecision],
+    refresh: bool = False,
+    readonly: bool = False,
+) -> Lineup:
+    """复查本机路由与定义，直至本轮满足 `assess` 或到达单调时钟截止点。
+
+    每轮只判定一次，OpenRouter 目录在整次查询中只取得一次。给定启动截止点时，
+    即使首轮即可返回或截止时仍未齐全，也不以不完整的应答覆盖缓存。
+    """
+    channels = [s.type for s in config.sources.values() if s.type in SUBSCRIPTION_TYPES]
     catalog, catalog_origin = (
         _catalog(refresh, readonly=readonly)
         if _needs_catalog(config)
         else ({}, cast("Origin", "none"))
     )
+    failed_channels: set[str] = set()
+    while True:
+        routable = frozenset(client.models()) if client is not None else None
+        cached = _cached_channels() if channels else {}
+        definitions = _definitions(channels, client, cached, failed_channels)
+        found = _assemble_lineup(config, definitions, catalog, catalog_origin, routable)
+        decision = assess(found)
+        if not readonly:
+            _save_definitions(
+                cached, definitions, found, decision, starting=deadline is not None
+            )
+        if not decision.pending or deadline is None or client is None:
+            return found
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return found
+        time.sleep(min(LINEUP_POLL, remaining))
+        if time.monotonic() >= deadline:
+            return found
+
+
+def _assemble_lineup(
+    config: Config,
+    definitions: Mapping[str, tuple[list[_Definition], Origin]],
+    catalog: Mapping[str, _CatalogEntry],
+    catalog_origin: Origin,
+    routable: frozenset[str] | None,
+) -> Lineup:
+    """在同一轮路由和定义上应用来源筛选与模型元数据。"""
     models: list[Model] = []
     missing: list[str] = []
     unusable: dict[str, Unusable] = {}
@@ -891,7 +1039,7 @@ def build_lineup(
             routed = routable is None or model.gateway_id in routable
             if source.type in SUBSCRIPTION_TYPES:
                 absent = model.upstream_id not in by_id and (
-                    client is None or origin == "none"
+                    routable is None or origin == "none"
                 )
             else:
                 absent = source.type == "openrouter" and origin == "none"
@@ -903,7 +1051,9 @@ def build_lineup(
                 routed or item.reason == "insufficient" or source.type in GENERIC_TYPES
             )
             if item is not None:
-                if settled and (routed or source.models is not None):
+                if settled and (
+                    routed or source.models is not None or item.reason == "insufficient"
+                ):
                     unusable[model.ref] = item
                 elif source.models is not None:
                     missing.append(model.ref)
@@ -911,4 +1061,9 @@ def build_lineup(
                 models.append(model)
             elif source.models is not None:
                 missing.append(model.ref)
-    return Lineup(tuple(models), origins, tuple(missing), unusable)
+    defined = {
+        channel: frozenset(item.model_id for item in items)
+        for channel, (items, origin) in definitions.items()
+        if origin == "live"
+    }
+    return Lineup(tuple(models), origins, tuple(missing), unusable, routable, defined)

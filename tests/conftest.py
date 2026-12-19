@@ -24,10 +24,12 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -280,6 +282,22 @@ def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setattr(module, name, BLOCKED_URL)
     quota_module = importlib.import_module("claudex.quota")
     monkeypatch.setattr(quota_module, "ANTIGRAVITY_QUOTA_URLS", (BLOCKED_URL,))
+
+
+@pytest.fixture
+def instant_lineup_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """经过等待时只推进清单的单调时钟，不改变 HTTP、进程或缓存时钟。"""
+    offset = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal offset
+        offset += seconds
+
+    module = importlib.import_module("claudex.lineup")
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset, sleep=advance, time=time.time
+    )
+    monkeypatch.setattr(module, "time", clock)
 
 
 @pytest.fixture

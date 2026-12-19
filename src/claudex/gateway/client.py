@@ -18,6 +18,10 @@ ANTHROPIC_VERSION = "2023-06-01"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+class _NotListeningError(GatewayError):
+    """连接被拒绝；只有这个错误可能表示尚未开始监听。"""
+
+
 class GatewayClient:
     """本机网关的客户端。
 
@@ -88,7 +92,12 @@ class GatewayClient:
 
     def _failed(self, method: str, path: str, reason: object) -> GatewayError:
         """请求没有完成（连不上、超时、应答读到一半中断）时的报错。"""
-        return GatewayError(
+        kind = (
+            _NotListeningError
+            if isinstance(reason, ConnectionRefusedError)
+            else GatewayError
+        )
+        return kind(
             f"请求本机网关 {method} {self._url(path)} 失败：{reason}",
             "运行 claudex gateway status 查看网关是否在运行",
         )
@@ -203,10 +212,13 @@ class GatewayClient:
         return status, text
 
     def models_status(self) -> int | None:
-        """带客户端 key 的 `GET /v1/models` 的状态码；没有程序监听这个端口时为 None。"""
+        """返回 `GET /v1/models` 的状态码；连接被拒绝时为 None。
+
+        其他传输错误抛出 `GatewayError`，不视为尚未监听。
+        """
         try:
             status, _raw = self._send("GET", "/v1/models", management=False)
-        except GatewayError:
+        except _NotListeningError:
             return None
         return status
 
@@ -227,4 +239,7 @@ class GatewayClient:
 
     def healthy(self) -> bool:
         """健康检查：带客户端 key 的 `GET /v1/models` 返回 200。"""
-        return self.models_status() == 200  # noqa: PLR2004  HTTP 的成功状态码
+        try:
+            return self.models_status() == 200  # noqa: PLR2004  HTTP 的成功状态码
+        except GatewayError:
+            return False

@@ -151,6 +151,17 @@ def test_models_status(port: int) -> None:
     assert GatewayClient(port, "c" * 64, MANAGEMENT_KEY).models_status() == 401
 
 
+def test_models_status_does_not_treat_short_body_as_not_listening(
+    fake_services: FakeServices,
+) -> None:
+    service = fake_services.openrouter
+    service.reply_truncated("GET", "/v1/models", b'{"data": [')
+    port = int(service.url.rsplit(":", 1)[1])
+    with pytest.raises(GatewayError):
+        GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY).models_status()
+    assert [r.path for r in service.requests] == ["/v1/models"]
+
+
 def test_ignores_proxy_environment(port: int, monkeypatch: pytest.MonkeyPatch) -> None:
     unused = free_port()
     for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):

@@ -88,7 +88,9 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 
 重新加载遇到语法有误的配置时，记一条 `failed to reload config`，继续使用旧的配置；但重启时，新的进程会因为解析失败而以 1 退出，不能正常启动（源码，2026-11-28，v8.1.8 `cmd/server/main.go`、`internal/watcher/config_reload.go`；来源 14）。v7 上的一次自动化的重启曾因新旧两次启动都解析失败而停在关闭的状态（实测，2026-09-05，CLIProxyAPI v7，具体版本未记下；来源 19）。
 
-冷启动时，HTTP 服务在 OAuth 凭据的模型登记之前就开始监听：v7.3.20 的 `sdk/cliproxy/service_lifecycle.go` 依次加载凭据、注册配置里的 API key 凭据、在 goroutine 里启动 HTTP 服务并等待 100 毫秒，之后才创建并启动文件监视器；OAuth 凭据的模型由监视器的首次扫描送入一个队列，再由另一个 goroutine 登记进模型注册表（源码，2026-11-08，v7.3.20；来源 13）。所以监听开始的时刻不保证订阅模型已经登记，`/v1/models` 返回 200 也不说明模型已经齐全。这一次序在 v8.1.8 上是否相同，未核实（按 7.3.20 读）；配置型 API key 凭据的模型是否在监听之前登记完毕、登记到一半时 `/v1/models` 返回多少个 id，同样未核实，缺少一次冷启动的实测。
+冷启动时，`/v1/models` 返回 200，甚至凭据清单已列出订阅凭据，都不表示模型已经登记完毕。在两个隔离实例中，第一次成功查询都只列出通用来源的两个 ID，同时已能查到一份虚构的 Codex 凭据；稍后才出现该凭据的订阅模型。这里验证的是登记次序，未使用真实账户，不能据此判断登录状态。配置型来源的登记是否在监听前全部完成，未核实，首次成功的查询看不到开始监听之前的状态（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
+
+强制前缀的热加载可以通过注册变化核对。两版网关在开启 `routing.force-model-prefix` 后都移除了测试模型的裸 ID，关闭后又恢复；带前缀的 ID 始终存在。因此，仅观察带前缀的 ID 不能判断切换是否完成。在同一个兼容来源中另加一条与订阅模型同名的别名后，开启与关闭时该裸 ID 都只出现一次，带前缀的 ID 也都存在。关闭时，裸 ID 的 `owned_by` 在两版上都没有变化。因此，不能从这一项推断只有一个来源；同一来源的另一条独有别名则能反映前缀规则的切换（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
 
 ### 3.4 进程、日志与更新
 
@@ -255,6 +257,8 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 
 管理密钥等同于全部凭据的使用权，因为 `requests/api-call` 可以使用任意一份凭据向任意 URL 发出请求（§7.4“`requests/api-call`”）。鉴权失败 5 次之后，这个来源的 IP 被封 30 分钟；非本机的请求在没有允许远程时被拒绝（源码，2026-11-28，v8.1.8 `internal/api/handlers/management/handler.go`；来源 14）。v0 与 v8 两组路由在 v8.1.8 上的对应见 §7.6“其余端点与带凭据的字段”。
 
+`GET /v8/management/config` 及其子路径由 `ConfigV8` 处理。应答取自磁盘上配置文件的快照，`ETag` 也取自该快照，不是运行进程采用这份配置的证明（源码，2026-12-19，v8.1.31；来源 28）。
+
 ### 7.2 模型定义
 
 `GET /v8/management/routing/model-definitions/<通道>` 返回 `{"channel": …, "models": […]}`，条目的键有 `id`、`display_name`、`context_length`、`thinking`、`supportedInputModalities`、`supportedOutputModalities`、`type` 等（实测，2026-12-01，8.1.8；来源 6）。文档将这个端点称为静态的目录（官方文档，2026-11-29，原文未摘录；来源 1）。v0 的同一个处理函数在 `/v0/management/model-definitions/:channel`，未知的通道返回 400；这个端点与 `auth-files/models` 直接写出响应，不经过模型列表的插件拦截器（源码，2026-09-24 与 2026-11-28，v7.3.15 与 v8.1.8；来源 13、14）。
@@ -262,7 +266,9 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 - 文本与图像条目的区别：`codex` 通道的文本条目，`supportedOutputModalities` 是 `["text"]`；图像一类的条目，`context_length`、输入输出模态与 `thinking` 都是空的。`antigravity` 通道里一个能出图的条目，输出模态是 `["text", "image"]`，`context_length` 为空；其余条目是 `["text"]`（实测，2026-12-01，8.1.8；来源 6）。
 - `thinking` 的键：`codex` 通道的条目里只有 `levels`；`antigravity` 通道的条目里有 `levels`、`min`、`max`、`dynamic_allowed`、`zero_allowed` 中的若干个，其中有一个文本条目没有 `thinking`（实测，2026-12-01，8.1.8；来源 6）。v8.1.8 的 `ThinkingSupport` 另有 `disable_type`（源码，2026-11-28，v8.1.8；来源 14）。
 
-`GET /credentials/models?name=<文件名或标识>` 列出一份凭据可用的模型（官方文档，2026-11-29，原文未摘录；来源 1）。
+`GET /v8/management/credentials/models?name=<文件名或标识>` 返回 `models` 数组，条目包含 `id`，还可能有 `display_name`、`type`、`owned_by`。处理函数按文件名或 ID 在凭据管理器中查找，再用得到的 ID 查询运行中的模型注册表；找不到凭据时仍以传入的名字查询注册表。因此，HTTP 200 与空数组不能证明凭据存在或登录有效，静态模型定义也不能证明凭据已登记该模型（源码，2026-12-19，v8.1.31；来源 28）。
+
+隔离实例的凭据清单里，模拟文件的 `name` 与文件名相同。将带空格和加号的名字按查询参数编码后，逐凭据接口列出的 ID 全部出现在聚合清单里，不包含同一实例中另行配置的通用来源模型。该实验只核对文件型凭据，不能用这个接口枚举配置中的 API key 来源（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
 
 ### 7.3 凭据清单与额度信号
 
@@ -722,3 +728,5 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 24. 官方文档：`https://api-docs.deepseek.com/api/get-user-balance`；2026-11-08。
 25. 实测：并行智算云 `GET https://llmapi.paratera.com/v1/models` 与六条 LiteLLM 管理路由、推理请求的响应头 `x-litellm-key-spend`，2026-09-24；`x-ratelimit-*` 响应头，2026-09-01；只取状态码、报错原文与响应头的取值，不读账户的标识；原始记录不随仓库保存。
 26. 源码：本仓库 tag `v0.5.1` 的 `src/claudex/quota.py` 第 40 至 45 行（`ANTIGRAVITY_QUOTA_URLS`），2026-12-07。
+27. 实测：分别以 `cli-proxy-api -config <临时目录>/gateway.yaml -local-model` 启动 CLIProxyAPI 8.1.8、8.1.31 的临时实例。配置一个带前缀的兼容来源、一条独有别名和一份只供本地登记的虚构 Codex 凭据，另作一组对照，加入一条与订阅模型同名的别名。依次读取 `GET /v1/models`、`GET /v8/management/credentials` 与 `GET /v8/management/credentials/models?name=<编码后的文件名>`。以改名替换方式开启、关闭强制前缀，分别观察带前缀和不带前缀的模型名。未请求模型或验证真实账户，2026-12-19。
+28. 源码：`gh api --method GET 'repos/router-for-me/CLIProxyAPI/contents/<路径>?ref=v8.1.31' -H 'Accept: application/vnd.github.raw'`，路径为 `internal/api/server_management_v8.go`、`internal/api/handlers/management/auth_files.go` 的 `GetAuthFileModels` 与同目录 `config_v8.go` 的 `ConfigV8`，2026-12-19。

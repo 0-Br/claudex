@@ -234,12 +234,38 @@ def probe(config: Config, refs: Sequence[str]) -> list[ProbeResult]:
             raise UsageError(error.message, error.fix) from None
         if source_name not in config.sources:
             raise UsageError(f"引用 {ref!r} 指向配置里没有的来源 {source_name!r}")
-    process.ensure_running(config, lineup.static_metadata(config))
-    client_key, management_key = keys.read_client_key(), keys.read_management_key()
-    # 管理接口与健康检查照旧用客户端缺省的超时，发给模型的请求另用一个客户端
-    health = GatewayClient(config.port, client_key, management_key)
+    with lineup.catalog_scope():
+        running = process.ensure_running(config, lineup.static_metadata(config))
+        deadline = process.lineup_deadline(
+            running.pid,
+            started=running.started,
+            rewritten=running.rewritten,
+        )
+        client_key, management_key = keys.read_client_key(), keys.read_management_key()
+        # 管理接口与健康检查用缺省超时，发给模型的请求另用一个客户端。
+        health = GatewayClient(config.port, client_key, management_key)
+        found = lineup.wait_for_lineup(
+            config,
+            health,
+            deadline=deadline,
+            assess=lambda current: lineup.assess_registration(
+                config,
+                current,
+                refs,
+                routing_only=True,
+            ),
+        )
     client = GatewayClient(
         config.port, client_key, management_key, timeout=PROBE_TIMEOUT
     )
-    found = lineup.build_lineup(config, health)
-    return [_probe_one(client, health, config, ref, found) for ref in refs]
+    results: list[ProbeResult] = []
+    for ref in refs:
+        name, upstream = parse_ref(ref)
+        gateway_id = lineup.gateway_id_for(config.sources[name], upstream)
+        if found.routable is None or gateway_id not in found.routable:
+            results.append(
+                ProbeResult(ref, gateway_id, False, error="网关未登记目标路由")
+            )
+        else:
+            results.append(_probe_one(client, health, config, ref, found))
+    return results

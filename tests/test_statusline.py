@@ -630,6 +630,8 @@ def test_no_refresh_when_cache_fresh(
 ) -> None:
     _write_session(_record(), monkeypatch)
     monkeypatch.setattr(quota, "load_cache", lambda: QuotaSnapshot({}, NOW))
+    # 缓存写出后恰好 60 秒仍然有效，不能让之前的用例耗时改变这个条件。
+    monkeypatch.setattr(statusline.time, "time", lambda: NOW + 60)
     _run(_payload(), monkeypatch, capsys)
     assert session.spawned == []
     del session

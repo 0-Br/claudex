@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import yaml
@@ -23,6 +23,7 @@ from claudex import cli, config, doctor, launch, paths, profiles, view
 from claudex import lineup as lineup_module
 from claudex.config import Config, Tier
 from claudex.effort import EffortLevel
+from claudex.gateway import render
 from claudex.gateway.client import GatewayClient
 from claudex.lineup import Lineup, Model, Price
 from claudex.output import LaunchError, UsageError
@@ -632,16 +633,11 @@ def test_absorb_one_profile_two_sources_same_id(
 def test_use_remembered_subscription_not_in_cache(
     cfg: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """记住的订阅模型只经 menu 的来源带来，而定义缓存里没有它：
-
-    提示说出真实的原因。
-    """
+    """缓存尚未登记菜单来源的模型时，保留候选给实时清单核对。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
     profiles.remember("main", "sub/model-q", "sub/model-a")
-    assert _use(cfg).remembered is None
-    err = capsys.readouterr().err
-    assert "sub/model-q" in err
-    assert "不在网关模型定义的缓存中" in err
+    assert _use(cfg).remembered == "sub/model-q"
+    assert capsys.readouterr().err == ""
 
 
 def _use(
@@ -936,24 +932,13 @@ def test_picker_omits_unusable(cfg: Config) -> None:
     assert "oa/model-h" in [row["model"] for row in rows["options"]]
 
 
-def test_lineup_for_unusable_aborts_without_waiting(
-    cfg: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """这一次用到的模型不可用：立即中止，不为它等待网关；报错带读数、出处与办法。"""
-
-    def no_poll(*_args: object, **_kwargs: object) -> Lineup:
-        raise AssertionError("不应为不可用的模型轮询清单")
-
-    monkeypatch.setattr(lineup_module, "build_lineup", no_poll)
+def test_lineup_for_unusable_aborts_without_waiting(cfg: Config) -> None:
+    """本次必需位置已知不可用时不等待；报错包含输入上限与应对办法。"""
     selection = _selection(cfg)
+    found = replace(_with_unusable("sub/model-b"), routable=frozenset())
+    assert not launch._assess_launch(cfg, selection, found).pending
     with pytest.raises(LaunchError) as caught:
-        launch._lineup_for(
-            cfg,
-            cast("Any", None),
-            selection,
-            _with_unusable("sub/model-b"),
-            wait=True,
-        )
+        launch._check_lineup(selection, found)
     error = caught.value
     assert "profile main 的 opus 键" in error.message
     assert "sub/model-b" in error.message
@@ -964,13 +949,47 @@ def test_lineup_for_unusable_aborts_without_waiting(
     assert "--opus" in (error.fix or "")
 
 
+@pytest.mark.parametrize(
+    ("fallback", "tier_pending", "expected"),
+    [
+        ("missing-key", False, False),
+        ("insufficient", False, False),
+        ("missing-key", True, True),
+        ("insufficient", True, True),
+        ("missing-route", False, True),
+    ],
+)
+def test_launch_waits_for_required_tiers_or_recoverable_fallback(
+    cfg: Config,
+    write_keys: WriteKeys,
+    fallback: str,
+    tier_pending: bool,
+    expected: bool,
+) -> None:
+    if fallback != "missing-key":
+        write_keys("oa")
+    selection = replace(_selection(cfg), main="oa/model-h", remembered="sub/model-q")
+    found = _with_unusable("oa/model-h") if fallback == "insufficient" else LINEUP
+    absent = {"oa/model-h"} if fallback == "missing-route" else set()
+    if tier_pending:
+        absent.add("sub/model-b")
+    models = tuple(model for model in found.models if model.ref not in absent)
+    found = replace(
+        found,
+        models=models,
+        routable=frozenset(model.gateway_id for model in models),
+        defined={"codex": frozenset({"model-a", "model-b"})},
+    )
+    assert launch._assess_launch(cfg, selection, found).pending is expected
+
+
 def test_lineup_for_unknown_input_limit_message(cfg: Config) -> None:
     item = lineup_module.Unusable(
         replace(LINEUP.models[0], context=None), "unknown", None, "none"
     )
     found = replace(LINEUP, models=LINEUP.models[1:], unusable={"sub/model-a": item})
     with pytest.raises(LaunchError) as caught:
-        launch._lineup_for(cfg, cast("Any", None), _selection(cfg), found, wait=False)
+        launch._check_lineup(_selection(cfg), found)
     assert "sub/model-a" in caught.value.message
     assert "无法取得" in caught.value.message
 
@@ -1288,6 +1307,20 @@ def test_resolve_renderer(
         settings_file.write_bytes(original)
 
 
+@pytest.mark.parametrize("mode", [None, 0o600, 0o700])
+def test_configured_claude_path_must_be_executable_file(
+    mode: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = tmp_path / "invalid-claude"
+    if mode == 0o700:
+        candidate.mkdir(mode=mode)
+    elif mode is not None:
+        candidate.touch(mode=mode)
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(candidate))
+    with pytest.raises(LaunchError, match="CLAUDEX_CLAUDE_BIN"):
+        launch.claude_binary()
+
+
 def test_claude_binary_is_fake(fake_claude: FakeClaude) -> None:
     assert launch.claude_binary() == fake_claude.path
 
@@ -1401,22 +1434,15 @@ def test_launch_execs_claude(
     env = run["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
-    for name in (
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-    ):
-        assert name not in env
+    assert run["cleared_env_present"] == []
     # 使用者自己设的压缩窗口照传（设计 1.1 第 11 条）
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "123"
-    assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1"
+    assert run["custom_headers_preserved"] is True
     for name in paths.ROOT_ENVS:
         assert env[name] == os.environ[name]
     settings = run["settings"]
     assert isinstance(settings, dict)
     assert settings["model"] == "model-a"
-    assert env.get("CLAUDEX_SESSION_FILE") != "/nonexistent"
     assert settings["env"]["CLAUDEX_SESSION_FILE"].startswith(str(paths.sessions_dir()))
     assert (view.view_dir() / "CLAUDE.md").is_symlink()
     del ready
@@ -1457,11 +1483,24 @@ def _warm(run_claudex: RunClaudex, fake_claude: FakeClaude) -> None:
     assert len(fake_claude.runs()) == 1
 
 
+@pytest.fixture
+def failed_launch(monkeypatch: pytest.MonkeyPatch, instant_lineup_clock: None) -> None:
+    """错误路径在进程内验证；意外进入 exec 时报告测试失败。"""
+    del instant_lineup_clock
+
+    def unexpected_exec(*_args: object) -> None:
+        pytest.fail("预期启动失败，却进入了 exec")
+
+    monkeypatch.setattr(launch.os, "execve", unexpected_exec)
+
+
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_tier_missing_from_lineup(
     ready: object,
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
@@ -1469,8 +1508,8 @@ def test_launch_tier_missing_from_lineup(
     config_file.write_text(
         text.replace('opus = "sub/model-b"', 'opus = "sub/model-bb"'), "utf-8"
     )
-    code, _out, err = _run(run_claudex)
-    assert code == 1
+    assert cli.main([]) == 1
+    err = capsys.readouterr().err
     assert "opus" in err
     assert "sub/model-bb" in err
     assert "sub/model-b" in err.replace("sub/model-bb", "")
@@ -1484,22 +1523,21 @@ def test_launch_unusable_slot_aborts_without_waiting(
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    fake_gateway: FakeGateway,
 ) -> None:
-    """haiku 用的直连模型没有写 context：启动中止，报错带出处与办法，不等待网关。
-
-    去掉 context 使网关配置被改写，这时启动本会等待用到的模型出现在清单里；不可用的
-    模型不在等待之列，所以远早于等待的时限结束。
-    """
+    """haiku 的直连模型没有 context：启动中止，不为这个位置轮询。"""
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     config_file.write_text(
         text.replace('[models."oa/model-h"]\ncontext = 1000000\n', ""), "utf-8"
     )
-    started = time.monotonic()
+    before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 1
-    assert time.monotonic() - started < launch.LINEUP_WAIT
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v1/models"
+    ) == 2
     assert "profile main 的 haiku 键" in err
     assert "oa/model-h" in err
     assert "无法取得" in err
@@ -1530,12 +1568,16 @@ def test_launch_waits_for_model_after_rewrite(
     del ready
 
 
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_model_option_missing_from_lineup(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _warm(run_claudex, fake_claude)
-    code, _out, err = _run(run_claudex, "--model", "sub/model-zz")
-    assert code == 1
+    assert cli.main(["--model", "sub/model-zz"]) == 1
+    err = capsys.readouterr().err
     assert "sub/model-zz" in err
     assert "--model" in err
     assert len(fake_claude.runs()) == 1
@@ -1578,6 +1620,36 @@ def test_launch_saved_main_used_next_time(
     del ready
 
 
+def test_cold_launch_waits_for_required_slots_and_recovers_saved_candidate(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    cfg = config.load_config(paths.config_file())
+    render.sync(cfg, lineup_module.static_metadata(cfg))
+    profiles.remember("main", "sub/model-c", "sub/model-a")
+    early = {"data": [{"id": "oa/model-h"}]}
+    fake_gateway.set_data(
+        {
+            "startup": {"/v1/models": [early, early]},
+            "definitions": {
+                "codex": [
+                    definition("model-a"),
+                    definition("model-b"),
+                    definition("model-c"),
+                ]
+            },
+        }
+    )
+    assert not paths.definitions_cache_file().exists()
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 0) == "model-c"
+    assert "取自上次保存" in err
+
+
 def test_launch_saved_tier_name_not_remembered(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
@@ -1596,12 +1668,9 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    fake_gateway: FakeGateway,
 ) -> None:
-    """记住的主模型不在清单里：从 main 开始并提示，记录保留，不为它等待网关。
-
-    改一处来源的 models 使网关配置被改写：这时启动会等待这一次用到的模型出现，
-    记住的主模型不在等待之列，所以启动远早于等待的时限结束。
-    """
+    """配置已改写时，也不为唯一缺失的可选主模型额外轮询。"""
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
@@ -1611,10 +1680,12 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     # model-zz 在定义的缓存里（于是 menu 的 sub 含有它），但不在网关的 /v1/models 里
     _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
     profiles.remember("main", "sub/model-zz", "sub/model-a")
-    started = time.monotonic()
+    before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 0, err
-    assert time.monotonic() - started < launch.LINEUP_WAIT
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v1/models"
+    ) == 2
     assert "sub/model-zz" in err
     assert _main_of(fake_claude, 1) == "model-a"
     assert profiles.read()["main"].model == "sub/model-zz"
@@ -1770,8 +1841,13 @@ def test_launch_remembered_used_while_main_lacks_key(
     del ready
 
 
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_dropped_candidate_and_main_lacks_key_aborts(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """候选因为不在清单里被丢下、main 所在来源缺 key：中止。"""
     _warm(run_claudex, fake_claude)
@@ -1781,9 +1857,8 @@ def test_launch_dropped_candidate_and_main_lacks_key_aborts(
     )
     _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
     profiles.remember("spare-main", "sub/model-zz", "spare/model-s")
-    code, _out, err = _run(run_claudex, "--profile", "spare-main")
-    assert code == 1
-    assert "claudex key set spare" in err
+    assert cli.main(["--profile", "spare-main"]) == 1
+    assert "claudex key set spare" in capsys.readouterr().err
     assert len(fake_claude.runs()) == 1
     del ready
 
@@ -1941,6 +2016,7 @@ def test_client_key_helper_checked(
     del ready
 
 
+@pytest.mark.usefixtures("instant_lineup_clock")
 @pytest.mark.parametrize("broken", ["mode", "format"])
 def test_unused_source_with_bad_key_skipped(
     ready: object,

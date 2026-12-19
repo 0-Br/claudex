@@ -9,6 +9,7 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -223,16 +224,188 @@ def test_definitions_no_cache_is_none(write_config: WriteConfig) -> None:
     assert result.models == ()
 
 
-def test_definitions_fresh_cache_not_refetched(write_config: WriteConfig) -> None:
+def test_definitions_fresh_cache_is_replaced_by_live_result(
+    write_config: WriteConfig,
+) -> None:
     cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
-    client = StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS})
-    lineup.build_lineup(cfg, client)
-    lineup.build_lineup(cfg, client)
-    assert client.definition_calls == 1
+    lineup.build_lineup(cfg, StubClient(ALL_CODEX_IDS, {"codex": CODEX_DEFINITIONS}))
+    client = StubClient(
+        ["model-a"], {"codex": [definition("model-a", display_name="Live")]}
+    )
     second = lineup.build_lineup(cfg, client)
-    assert second.origins["sub"] == "cache"
-    lineup.build_lineup(cfg, client, refresh=True)
+    assert client.definition_calls == 1
+    assert second.origins["sub"] == "live"
+    (model,) = second.models
+    assert model.name == "Live"
+    assert lineup.cached_definition_ids() == {"codex": frozenset({"model-a"})}
+
+
+def test_first_round_protects_only_incomplete_channel(
+    write_config: WriteConfig,
+) -> None:
+    cfg = _config(
+        write_config,
+        '[sources.sub]\ntype = "codex"\n[sources.ag]\ntype = "antigravity"\n',
+    )
+    routes = ["model-a", "model-b", "model-g"]
+    lineup.build_lineup(
+        cfg,
+        StubClient(
+            routes,
+            {
+                "codex": [definition("model-a"), definition("model-b")],
+                "antigravity": [definition("model-g", display_name="Old")],
+            },
+        ),
+    )
+    seen: list[lineup.Lineup] = []
+
+    def assess(found: lineup.Lineup) -> lineup.WaitDecision:
+        seen.append(found)
+        return lineup.WaitDecision(False, frozenset({"codex"}))
+
+    found = lineup.wait_for_lineup(
+        cfg,
+        StubClient(
+            routes,
+            {
+                "codex": [],
+                "antigravity": [definition("model-g", display_name="New")],
+            },
+        ),
+        deadline=time.monotonic() + 1,
+        assess=assess,
+    )
+    assert seen == [found]
+    assert found.defined == {
+        "codex": frozenset(),
+        "antigravity": frozenset({"model-g"}),
+    }
+    assert found.origins["sub"] == "live"
+    assert found.get("sub/model-a") is None
+    cached = lineup.build_lineup(cfg, None)
+    assert cached.get("sub/model-a") is not None
+    antigravity = cached.get("ag/model-g")
+    assert antigravity is not None
+    assert antigravity.name == "New"
+
+
+def test_wait_timeout_preserves_definition_still_routed(
+    write_config: WriteConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    catalog: FakeServices,
+) -> None:
+    cfg = _config(write_config, OR_SOURCE)
+    routes = [*OR_IDS, "model-a", "model-b"]
+    lineup.build_lineup(
+        cfg,
+        StubClient(routes, {"codex": [definition("model-a"), definition("model-b")]}),
+    )
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(
+        lineup,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep, time=time.time),
+    )
+    client = StubClient(routes, {"codex": [definition("model-a")]})
+    rounds: list[lineup.Lineup] = []
+
+    def assess(found: lineup.Lineup) -> lineup.WaitDecision:
+        rounds.append(found)
+        return lineup.WaitDecision(True, frozenset())
+
+    found = lineup.wait_for_lineup(
+        cfg, client, deadline=0.3, assess=assess, refresh=True
+    )
+    assert client.definition_calls == len(rounds) == 2
+    assert rounds[-1] is found
+    assert found.get("sub/model-b") is None
+    assert lineup.cached_definition_ids()["codex"] == frozenset({"model-a", "model-b"})
+    assert _catalog_requests(catalog) == 2
+
+
+@pytest.mark.usefixtures("instant_lineup_clock")
+@pytest.mark.parametrize("other_missing", [False, True])
+def test_wait_does_not_retry_a_failed_management_endpoint(
+    write_config: WriteConfig,
+    other_missing: bool,
+) -> None:
+    cfg = _config(
+        write_config,
+        '[sources.sub]\ntype = "codex"\n[sources.ag]\ntype = "antigravity"\n',
+    )
+    requests: list[str] = []
+
+    class Client(StubClient):
+        """一个管理端点返回失败，另一个成功并可逐步登记。"""
+
+        def model_definitions(self, channel: str) -> list[dict[str, object]]:
+            requests.append(channel)
+            if channel == "codex":
+                raise GatewayError("模拟的 HTTP 401")
+            if other_missing and requests.count(channel) == 1:
+                return []
+            return [definition("model-g")]
+
+    wanted = ("sub/model-a", "ag/model-g")
+    found = lineup.wait_for_lineup(
+        cfg,
+        Client(["model-a", "model-g"], {}),
+        deadline=time.monotonic() + 0.45,
+        assess=lambda current: lineup.assess_registration(cfg, current, wanted),
+    )
+    assert requests == ["codex", *(["antigravity"] * (2 if other_missing else 1))]
+    assert found.origins["sub"] == "none"
+    assert found.get("ag/model-g") is not None
+
+
+@pytest.mark.usefixtures("instant_lineup_clock")
+def test_wait_writes_identical_channel_cache_only_once(
+    write_config: WriteConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    routes = iter([[], ["model-a"]])
+    writes: list[Path] = []
+    actual_write = lineup._write_json
+
+    class Client(StubClient):
+        """定义已齐全，目标路由在第二轮出现。"""
+
+        def models(self) -> list[str]:
+            return next(routes)
+
+    def record(path: Path, content: Mapping[str, object]) -> None:
+        writes.append(path)
+        actual_write(path, content)
+
+    monkeypatch.setattr(lineup, "_write_json", record)
+    client = Client([], {"codex": [definition("model-a")]})
+    found = lineup.wait_for_lineup(
+        cfg,
+        client,
+        deadline=time.monotonic() + 1,
+        assess=lambda current: lineup.assess_registration(
+            cfg, current, ("sub/model-a",)
+        ),
+    )
+    assert found.get("sub/model-a") is not None
     assert client.definition_calls == 2
+    assert writes == [paths.definitions_cache_file()]
+
+
+def test_stable_empty_definitions_replace_cache(write_config: WriteConfig) -> None:
+    cfg = _config(write_config, '[sources.sub]\ntype = "codex"\n')
+    lineup.build_lineup(
+        cfg, StubClient(["model-a"], {"codex": [definition("model-a")]})
+    )
+    found = lineup.build_lineup(cfg, StubClient([], {"codex": []}))
+    assert found.defined == {"codex": frozenset()}
+    assert lineup.cached_definition_ids() == {"codex": frozenset()}
 
 
 def test_definitions_stale_cache_refetched(write_config: WriteConfig) -> None:
@@ -357,6 +530,19 @@ def test_catalog_fresh_cache_not_refetched(
     assert _catalog_requests(catalog) == 1
     assert second.origins["or"] == "cache"
     _or_lineup(write_config, refresh=True)
+    assert _catalog_requests(catalog) == 2
+
+
+def test_catalog_truncated_body_falls_back_without_retry(
+    write_config: WriteConfig, catalog: FakeServices
+) -> None:
+    original = _or_lineup(write_config)
+    cached = paths.openrouter_cache_file().read_bytes()
+    catalog.openrouter.reply_truncated("GET", "/api/v1/models", b'{"data": [')
+    fallback = _or_lineup(write_config, refresh=True)
+    assert fallback.origins == {**original.origins, "or": "cache"}
+    assert fallback.models == original.models
+    assert paths.openrouter_cache_file().read_bytes() == cached
     assert _catalog_requests(catalog) == 2
 
 

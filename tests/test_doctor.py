@@ -26,6 +26,8 @@ from conftest import (
 )
 from fake_gateway import DATA_NAME, LOG_NAME, cooldown, credential, definition
 
+pytestmark = pytest.mark.usefixtures("instant_lineup_clock")
+
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
@@ -115,6 +117,78 @@ def test_healthy(ready: Path) -> None:
     findings = _run(ready)
     assert {f.section for f in findings} == SECTIONS
     assert [f for f in findings if f.level == "fail"] == []
+
+
+def test_doctor_fix_preserves_live_record_when_configured_port_changes(
+    ready: Path,
+) -> None:
+    path = paths.gateway_pid_file()
+    before = path.read_bytes()
+    current = load_config(ready)
+    text = ready.read_text(encoding="utf-8")
+    ready.write_text(
+        text.replace(f"port = {current.port}", f"port = {free_port()}"),
+        encoding="utf-8",
+    )
+    findings = _run(ready, fix=True)
+    assert path.read_bytes() == before
+    assert "fail" in _levels(findings, "网关")
+
+
+def test_doctor_checks_last_round_credentials_and_lineup(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    routes = {"data": [{"id": "oa/model-h"}]}
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "startup": {
+                "/v1/models": [routes, routes],
+                "/v8/management/credentials": [{"files": []}],
+            },
+        }
+    )
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    assert not [f for f in findings if f.level == "fail"]
+    assert "来源 sub 有可用的凭据" in _text(_of(findings, "key 与登录"))
+    assert "没有凭据" not in _text(_of(findings, "key 与登录"))
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v8/management/credentials"
+    ) == 2
+
+
+def test_doctor_waits_for_required_credential_alone(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    credential_path = "/v8/management/credentials"
+    fake_gateway.set_data({**_defs(), "startup": {credential_path: [{"files": []}]}})
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    text = _text(_of(findings, "key 与登录"))
+    assert "来源 sub 有可用的凭据" in text
+    assert "没有凭据" not in text
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        credential_path
+    ) == 2
+    assert not paths.definitions_cache_file().exists()
+
+
+def test_doctor_does_not_retry_rejected_credentials_while_route_converges(
+    ready: Path,
+    fake_gateway: FakeGateway,
+) -> None:
+    paths.management_key_file().write_text("d" * 64 + "\n", encoding="utf-8")
+    routes = {"data": [{"id": "model-a"}]}
+    fake_gateway.set_data({**_defs(), "startup": {"/v1/models": [routes, routes]}})
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    seen = [entry.get("path") for entry in fake_gateway.requests()[before:]]
+    assert seen.count("/v1/models") == 3
+    assert seen.count("/v8/management/credentials") == 1
+    assert seen.count("/v8/management/routing/model-definitions/codex") == 1
+    assert "401" in _text(_of(findings, "key 与登录"))
+    assert not any("oa/model-h" in f.message and f.level == "fail" for f in findings)
 
 
 # --------------------------------------------------------------------------
@@ -766,6 +840,7 @@ def test_listed_subscription_model_without_cache_is_info(
 
 def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> None:
     """网关没有运行、定义缓存存在而其中没有这个 id：记说明。"""
+    _run(ready, fix=True)  # 原 profile 齐全时写出定义缓存，其中只有 model-a。
     text = ready.read_text(encoding="utf-8")
     text = text.replace(
         '[sources.sub]\ntype = "codex"\n',
@@ -773,7 +848,6 @@ def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> No
     )
     text = text.replace('opus = "sub/model-a"', 'opus = "sub/model-q"')
     ready.write_text(text, encoding="utf-8")
-    _run(ready, fix=True)  # 带 --fix 写出定义缓存，其中只有 model-a
     assert paths.definitions_cache_file().exists()
     process.stop(load_config(ready))
     findings = _run(ready)
@@ -927,6 +1001,28 @@ def test_claude_missing(
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
     assert "fail" in _levels(_run(ready), "Claude Code")
+
+
+def test_claude_configured_path_not_executable(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    not_executable = tmp_path / "not-executable"
+    not_executable.touch()
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(not_executable))
+    findings = _of(_run(ready), "Claude Code")
+    assert any(f.level == "fail" and str(not_executable) in f.message for f in findings)
+
+
+def test_claude_version_query_failure_is_reported_separately(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = tmp_path / "client-without-version"
+    client.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    client.chmod(0o700)
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(client))
+    findings = _of(_run(ready), "Claude Code")
+    assert any(f.level == "warn" and "版本" in f.message for f in findings)
+    assert all(f.level != "fail" for f in findings)
 
 
 def test_renderer_not_runnable(ready: Path) -> None:

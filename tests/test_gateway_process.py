@@ -10,7 +10,9 @@ import signal
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -236,6 +238,19 @@ def test_ready_timeout_kills_new_process(
     assert not paths.gateway_pid_file().exists()
 
 
+def test_ready_does_not_retry_after_http_error(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    fake_gateway.set_data({"unhealthy": True})
+    with pytest.raises(GatewayError, match="503"):
+        process.ensure_running(cfg, {}, ready_timeout=0.5)
+    requests = [e for e in fake_gateway.requests() if e.get("path") == "/v1/models"]
+    assert len(requests) == 1
+    (pid,) = _start_pids(fake_gateway)
+    assert not _alive(pid)
+    assert not paths.gateway_pid_file().exists()
+
+
 def test_lock_timeout(cfg: Config) -> None:
     paths.ensure_private_dir(paths.state_dir())
     with paths.gateway_lock_file().open("w") as holder:
@@ -416,6 +431,36 @@ def test_status_running(cfg: Config, fake_gateway: FakeGateway) -> None:
     assert current.installed_version == fake_gateway.version
     assert current.running_version == fake_gateway.version
     assert current.healthy is True
+
+
+def test_query_status_reuses_deadline_only_for_matching_port(
+    cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = process.ensure_running(cfg, {})
+    pid = running.pid
+    assert pid is not None
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    started = int(stat.rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+    monkeypatch.setattr(
+        process,
+        "time",
+        SimpleNamespace(
+            CLOCK_BOOTTIME=process.time.CLOCK_BOOTTIME,
+            monotonic=lambda: 100.0,
+            clock_gettime=lambda _: started + 4.0,
+        ),
+    )
+    status, deadline = process.query_status(cfg)
+    assert status.pid == pid
+    assert status.healthy is True
+    assert deadline == pytest.approx(106.0)
+    assert process.lineup_deadline(pid, started=True, rewritten=True) == deadline
+    assert process.lineup_deadline(pid, rewritten=True) == pytest.approx(110.0)
+    other, no_deadline = process.query_status(replace(cfg, port=free_port()))
+    assert other.pid == pid
+    assert other.healthy is False
+    assert no_deadline is None
+    assert len(_start_pids(fake_gateway)) == 1
 
 
 def test_status_stopped(cfg: Config, fake_gateway: FakeGateway) -> None:

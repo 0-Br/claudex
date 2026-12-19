@@ -18,6 +18,7 @@ Codex 来源的用量窗口与 credits、Antigravity 来源按桶的额度，经
 
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import time
@@ -450,7 +451,7 @@ def _read_openrouter(source: Source, read: SourceQuota) -> SourceQuota:
             "credential_cooldown" if error.code == HTTP_TOO_MANY else "upstream_error"
         )
         raise _SourceError(kind) from None
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.IncompleteRead):
         raise _SourceError("upstream_error") from None
     except json.JSONDecodeError:
         raise _SourceError("response_invalid") from None

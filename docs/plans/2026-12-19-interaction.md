@@ -25,6 +25,8 @@
 | --- | --- | --- | --- |
 | `docs/specs/2026-12-19-interaction-design.md`、`docs/plans/2026-12-19-interaction.md` | 新建 | 行为与实施约定。 | 维护者 |
 | `tests/fake_gateway.py`、`tests/conftest.py`、`tests/test_fakes.py` | 修改 | 按请求次序提供局部就绪的响应并核对顺序。 | 启动、诊断、清单与探测测试 |
+| `tests/fake_claude.py`、`tests/fake_services.py` | 修改 | 只记录测试需要的环境变量，提供中途断开的 HTTP 应答。 | 启动与网络错误测试 |
+| `src/claudex/gateway/install.py`、`tests/test_gateway_install.py` | 修改 | 版本与下载查询对中断的应答报告请求失败。 | 网关命令与安装测试 |
 | `src/claudex/gateway/client.py`、`src/claudex/gateway/process.py` | 修改 | 区分尚未监听与服务端错误，计算剩余时间。 | 四个入口 |
 | `src/claudex/lineup.py` | 修改 | 实时订阅定义、逐通道缓存、来源冲突与复查。 | 四个入口 |
 | `src/claudex/cli.py`、`src/claudex/doctor.py`、`src/claudex/probe.py` | 修改 | 查询、诊断、探测按照实际需要取数，诊断独立凭据。 | 命令行 |
@@ -50,7 +52,7 @@
 | 批次 | 内容 | 依赖 | 改动面 | 可并行性 |
 | --- | --- | --- | --- | --- |
 | 一 | 审查基线与验收夹具 | 无 | 设计与计划、假网关、夹具及其测试 | 先执行 |
-| 二 | 网关就绪和主模型 | 一 | 客户端、进程、清单、启动、查询、诊断、探测与测试 | 串行 |
+| 二 | 入口校验、网关就绪和主模型 | 一 | 假客户端与假服务、直连请求、进程、清单、启动、查询、诊断、探测与测试 | 串行 |
 | 三 | 来源隔离、公开正文与工具 | 二 | 配置、清单、归属、渲染、四个入口与测试 | 串行 |
 | 四 | 费用、额度与 Fast | 三 | 状态栏、额度、启动及测试 | 串行 |
 | 五 | 配置视图与模型设置 | 三、四 | 视图、诊断、启动及测试 | 串行 |
@@ -68,6 +70,11 @@
 
 ## 批次二：网关就绪和主模型
 
+- [ ] **T2.0 测试隔离与入口校验**：修改 `tests/fake_claude.py`、`tests/test_fakes.py`、`tests/test_launch.py`，只记录启动断言所需环境变量，保留对敏感变量是否清除的检验。修改 `src/claudex/cli.py`、`src/claudex/launch.py`、`src/claudex/doctor.py` 与对应测试，按设计“入口与错误处理”校验参数与客户端。`models` 的两种输出都按指定来源筛选，保留 profile 信息。
+  验证：`uv run --locked python -m pytest tests/test_fakes.py tests/test_launch.py tests/test_cli.py tests/test_doctor.py`。断言无关合成环境标记不落盘；无效参数退出码 2，未操作进程、发出请求或写入配置；无效客户端在启动和诊断中均报错，版本查询失败单独报告；混合来源的缺项和 `origins` 不越出筛选范围。
+- [ ] **T2.0a 直连 HTTP 请求中断**：修改 `tests/fake_services.py`、`src/claudex/lineup.py`、`src/claudex/quota.py`、`src/claudex/gateway/install.py`、`src/claudex/cli.py` 与对应测试，在原有错误处理处识别应答体中断。
+  验证：`uv run --locked python -m pytest tests/test_lineup.py tests/test_quota.py tests/test_gateway_install.py tests/test_cli.py`。假服务声明的长度大于实发长度，检查目录缓存回退、额度旧值、版本与下载错误、直连查询失败，确认不增加重试。
+
 - [ ] **T2.1 启动窗口与取数**：修改 `src/claudex/gateway/client.py`、`src/claudex/gateway/process.py`、`src/claudex/lineup.py` 及三个对应测试文件。用已核对身份与端口的进程读取 Linux `/proc/<pid>/stat` 第 22 字段，以 `SC_CLK_TCK` 和 `CLOCK_BOOTTIME` 推得进程年龄；复用剩余窗口，不能确定时不猜测。沿用 10 秒时限与 0.2 秒间隔，只对连接被拒绝的首次监听等待，不能把鉴权失败当作尚未监听。睡眠结束时再次检查是否到期。
   Interfaces：`src/claudex/gateway/process.py:lineup_deadline(pid: int | None, *, started: bool = False, rewritten: bool = False) -> float | None` 返回单调时钟截止点。`query_status(config: Config) -> tuple[Status, float | None]` 供不启动网关的查询使用。`src/claudex/lineup.py:wait_for_lineup(config: Config, client: GatewayClient | None, *, deadline: float | None, assess: Callable[[Lineup], WaitDecision], refresh: bool = False, readonly: bool = False) -> Lineup` 在每轮调用一次判定，包括首次与末次。`WaitDecision` 含 `pending: bool` 与 `incomplete_channels: frozenset[str]`；`Lineup` 增加带默认值的内部字段 `routable: frozenset[str] | None`、`defined: Mapping[str, frozenset[str]]`，后者只记录成功取得的各通道原始 ID。不输出新 JSON 字段。保留 `build_lineup` 的单次取数用法。
   验证：`uv run --locked python -m pytest tests/test_gateway_client.py tests/test_gateway_process.py tests/test_lineup.py`。覆盖身份、端口、时限、认证失败、配置改写、首轮齐全、就绪变化、定义更新与失败回退，替换旧的有效期内不查询订阅定义的断言。两通道同时成功但一个仍缺所需定义时，仅完整通道更新；空结果、仍有路由的旧定义缺失、冷启动超时与稳定空结果分别检查。首轮即返回也要按通道保护。外部目录不随轮询重复访问。
@@ -77,6 +84,9 @@
 
 ## 批次三：来源与公开正文
 
+- [ ] **T3.0 片段与来源校验**：修改 `src/claudex/config.py`、`src/claudex/gateway/render.py` 和对应测试。按设计“入口与错误处理”检查生成内容需要的映射，保留显式关闭选项；来源类型传入列表或表时报告配置错误。`src/claudex/probe.py`、`src/claudex/cli.py` 与对应测试区分工具声明被接受和实际调用成功，订阅空档位不承诺省略字段；第五批在 `src/claudex/launch.py` 与 `tests/test_launch.py` 同步启动提示。
+  验证：`uv run --locked python -m pytest tests/test_config.py tests/test_gateway_render.py tests/test_probe.py tests/test_cli.py tests/test_launch.py`。覆盖生成配置父键的空值、标量和合法空映射，检查错误路径与用法；核对订阅和通用来源提示，不额外发送探测请求。
+
 - [ ] **T3.1 模型标识及来源**：修改 `src/claudex/config.py`、`src/claudex/gateway/render.py`、`src/claudex/profiles.py`、`src/claudex/lineup.py`、`src/claudex/launch.py`、`src/claudex/probe.py`、`src/claudex/doctor.py`、`src/claudex/cli.py` 与相应测试。先用同来源 `vendor/model-a` 与 `vendor-model-a` 复现配置冲突，再验证不同来源同名、额外片段与菜单冲突。使用网关原生前缀隔离；显式关闭导致不能保证来源时报告原因，不能悄悄改写使用者的明确选择。未选目标的动态冲突只在诊断中列明。对网关不可观测的注册关系说明证据边界。
   Interfaces：`src/claudex/config.py:gateway_id_for(source: Source, upstream_id: str) -> str` 为唯一 ID 换算入口，更新原 `lineup.gateway_id_for` 的所有引用。生成别名和检查冲突复用同一个换算。另修改 `src/claudex/gateway/client.py`、`tests/test_gateway_client.py` 与 `tests/fake_gateway.py`，为 `GatewayClient` 增加 `registered_model_ids(name: str) -> frozenset[str]`，读取 `/v8/management/credentials/models` 的 `models[].id`，凭据标识作编码后的查询参数，不进入错误与日志。订阅归属结合逐凭据注册和来源类型，配置型来源不依赖凭据枚举。`Lineup` 内部按目标 ID 传递唯一、冲突、未核实的判定及原因，启动、探测、菜单和归属共用。启动早期不能确证归属的保存只作为候选，在取得证据前不写入 profile。不能按缓存和显示过滤结果给有歧义的保存定归属。不得把来源不明的 ID 直接交给 `_probe_one`。
   验证：`uv run --locked python -m pytest tests/test_config.py tests/test_profiles.py tests/test_gateway_render.py tests/test_gateway_client.py tests/test_lineup.py tests/test_launch.py tests/test_probe.py tests/test_cli.py tests/test_doctor.py tests/test_templates.py`。加入被排除或未配置的来源仍登记同名 ID、凭据接口失败及回车保存的负例。以隔离实例先确认 `credentials/models` 返回形状和能见范围。配置切换必须用相同的必需 ID 始终在场、但旧的裸别名稍后才消失的场景核验；能通过前缀独有的注册变化证实生效时以该变化为准，若不可观察，不能依赖磁盘 `/config` 或摘要。旧路由不能排除时在既有截止点后报告未核实，不向有歧义的目标发送请求。通过假上游实际接收路径验证，不拿生成文件代替结果。核对模板与副本逐字相同、两份片段可解析，并同步 README 第 5、12 节。
@@ -84,6 +94,10 @@
   验证：`uv run --locked python -m pytest tests/test_gateway_render.py`。检查默认、覆盖、旧配置首次同步、重复同步不改写与文件权限。隔离交互另核对说明、工具、作答前画面、最终回复、回放去重与推理摘要的区别。
 
 ## 批次四：费用、额度与 Fast
+
+- [ ] **T4.0 单价与额度的数据校验**：修改 `src/claudex/lineup.py`、`src/claudex/quota.py`、`src/claudex/statusline.py` 与对应测试。按设计“Fast 与计价”分别读取四项报价、识别异常额度和损坏的派生缓存。没有启动记录时移除客户端原生金额。
+  Interfaces：`src/claudex/lineup.py:Price` 的 `input` 与 `output` 同两项缓存报价一样允许 `None`。沿用会话记录的四个价格键。无有效报价时不提供价格。
+  验证：`uv run --locked python -m pytest tests/test_lineup.py tests/test_quota.py tests/test_statusline.py`。分别覆盖缺输入或输出报价、零价、负单价、非有限数、额度比例越界与两端、余额为负、缓存结构损坏、读取会话记录失败。
 
 - [ ] **T4.1 费用**：修改 `src/claudex/statusline.py`、`tests/test_statusline.py`，在 `src/claudex/launch.py` 与 `tests/test_launch.py` 核对费用缓存的清理规则。使用 `session_id` 和客户端提供的 `transcript_path`，仅读取当前主对话；按转录中经验证的响应边界计量，不能以 `prompt_id`、用量比较或全局唯一的消息 ID 代替。增量位置只推进到完整记录，单次刷新内与跨刷新时同一响应都只计一次。继续使用按 session 区分的私有费用缓存，保证并发更新不会覆盖彼此，旧状态可重建；转录不可用或无法可靠计算时不伪造费用。
   Interfaces：`src/claudex/statusline.py:settle(payload: dict[str, object], record: SessionRecord) -> tuple[float | None, bool]` 返回可核实的参考金额与是否仅覆盖部分用量。第二项改为表示部分统计，调用方同步更新；金额存在时一律为估算。原有增量状态只需另记覆盖是否完整，沿用一份累计；普通附加行、内置渲染与 `slots` 均须标明“部分”。只认当前 `sessionId` 的主转录中非旁支、非合成、非错误的 assistant 响应。优先以请求标识分组，没有时依据同一模型和 `message.id` 在一次调用内的连续内容块；跨用户输入或工具结果不可仅凭同名 ID 合并。分组跨刷新延续。完整 JSONL 行不等于响应完成：需有已验证的终止原因和对应的最终 `usage`，同组多块只结算一次；同组读数不一致时不累加各块。以实际完成响应所属模型与可核实的价格归属结算，不使用用户当前选中模型反推，不能以本次启动记录回填未能归属的旧响应。渲染器仍读取 `cost.total_cost_usd` 与估算前缀，非交互结果不作为交互状态栏输入。

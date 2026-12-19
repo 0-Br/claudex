@@ -2,8 +2,8 @@
 
 启动的次序照设计 §6.1：命令行与配置已经由调用方解析并校验，会话保存的主模型已经由
 `absorb_from_view` 记下，四个级别与主模型已经由 `resolve_selection` 与
-`use_remembered` 确定；这里依次取不依赖网关的元数据、准备网关、取清单、按第一次
-取到的清单核对记住的主模型、核对这次用到的模型在清单里，再同步视图目录、写出启动
+`use_remembered` 给出候选；这里依次取不依赖网关的元数据、准备网关、等待必需模型
+登记，按最终清单确定主模型并核对本次使用的模型，再同步视图目录、写出启动
 设置与记录文件、整理环境变量，最后 `exec claude --settings <文件> <其余参数>`。
 
 启动时的提示与报错只写级别、模型引用、条目的名字与设置的键路径，不写设置的取值。
@@ -56,9 +56,6 @@ CLEARED_ENV = (
 )
 CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 FAST_HEADER_LINE = f"{FAST_HEADER}: fast"
-# 刚改写过网关配置时，等待这次用到的模型出现在 /v1/models 里的时限
-LINEUP_WAIT = 10.0
-LINEUP_POLL = 0.2
 SESSION_MAX_AGE = 7 * 86400
 SESSION_FILE_MODE = 0o600
 SETTINGS_SUFFIX = ".settings.json"
@@ -240,15 +237,19 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
         return selection
     start = f"本次从 main（{profile.main}）开始；记录保留"
     channels = lineup.cached_definition_ids()
-    if not profiles.contains(config, profile, record.model, channels):
-        where = (
-            CACHE_MISS
-            if profiles.missing_from_cache(config, record.model, channels)
-            else "已不在该 profile 的五个位置与 menu 中"
+    source_name, _upstream = parse_ref(record.model)
+    membership_pending = source_name in profile.menu and profiles.missing_from_cache(
+        config, record.model, channels
+    )
+    if not membership_pending and not profiles.contains(
+        config, profile, record.model, channels
+    ):
+        note(
+            f"claudex：profile {name} 记住的主模型 {record.model} "
+            f"已不在该 profile 的五个位置与 menu 中，{start}"
         )
-        note(f"claudex：profile {name} 记住的主模型 {record.model} {where}，{start}")
         return selection
-    source = config.sources[parse_ref(record.model)[0]]
+    source = config.sources[source_name]
     if source.type in GENERIC_TYPES:
         try:
             usable = keys.read_source_key(source.name) is not None
@@ -738,11 +739,17 @@ def claude_binary() -> Path:
     异常
     ----------
     LaunchError
-        两处都找不到。
+        环境变量指向的文件不可执行，或者未指定且 PATH 上没有 claude。
     """
     configured = os.environ.get(CLAUDE_BIN_ENV)
     if configured:
-        return Path(configured)
+        path = Path(configured)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise LaunchError(
+                f"{CLAUDE_BIN_ENV} 指向的客户端 {path} 不存在或者不可执行",
+                f"将 {CLAUDE_BIN_ENV} 指向可执行的 claude，或者取消设置以使用 PATH",
+            )
+        return path
     found = shutil.which("claude")
     if found is None:
         raise LaunchError(
@@ -829,24 +836,42 @@ def _check_usable(selection: Selection, found: Lineup) -> None:
             )
 
 
-def _lineup_for(
-    config: Config,
-    client: GatewayClient,
-    selection: Selection,
-    found: Lineup,
-    *,
-    wait: bool,
-) -> Lineup:
-    """从已经取到的清单 `found` 开始，按需等待这一次用到的模型出现在清单里。
+def _assess_launch(
+    config: Config, selection: Selection, found: Lineup
+) -> lineup.WaitDecision:
+    """优先等待必需位置；候选未定时不因后备主模型不可用而提前中止。"""
+    tiers = tuple(selection.tiers.values())
+    candidate = selection.remembered
+    relevant = (*tiers, selection.main) if candidate is None else tiers
+    required = lineup.assess_registration(config, found, relevant)
+    pending = required.pending
+    channels = required.incomplete_channels
+    if candidate is not None:
+        primary = lineup.assess_registration(config, found, (selection.main,))
+        saved = lineup.assess_registration(config, found, (candidate,))
+        channels |= primary.incomplete_channels | saved.incomplete_channels
+        if not pending and found.get(candidate) is None and primary.pending:
+            # 只有可恢复的后备位置能触发等待，不为菜单候选单独延长等待。
+            source = config.sources[parse_ref(selection.main)[0]]
+            try:
+                pending = (
+                    source.type not in GENERIC_TYPES
+                    or keys.read_source_key(source.name) is not None
+                )
+            except KeyFileError:
+                pending = False
+    if any(
+        (item := found.unusable.get(ref)) is not None
+        and (item.reason == "insufficient" or item.model.source_type in GENERIC_TYPES)
+        for ref in relevant
+    ):
+        pending = False
+    return lineup.WaitDecision(pending, channels)
 
-    用到的模型不可用时立即中止，不为它等待；等待只针对不在清单里的模型。
-    """
+
+def _check_lineup(selection: Selection, found: Lineup) -> None:
+    """在最后一轮清单核对本次使用的全部模型。"""
     _check_usable(selection, found)
-    deadline = time.monotonic() + LINEUP_WAIT
-    while wait and _missing(selection, found) and time.monotonic() < deadline:
-        time.sleep(LINEUP_POLL)
-        found = lineup.build_lineup(config, client)
-        _check_usable(selection, found)
     missing = _missing(selection, found)
     if missing:
         label, option, ref = missing[0]
@@ -859,7 +884,6 @@ def _lineup_for(
             f"改正配置，或者临时替换：claudex {option} <模型引用>；"
             "运行 claudex models 查看清单",
         )
-    return found
 
 
 def _session_env(view_path: Path) -> dict[str, str]:
@@ -963,16 +987,26 @@ def launch(
     _check_data_dirs()
     # 有记住的主模型作为候选时，main 只是后备，等核对清单之后再查它的 key
     _check_keys(config, selection, include_main=selection.remembered is None)
-    metadata = lineup.static_metadata(config)
-    running = process.ensure_running(config, metadata, extra=gateway_extra)
-    client = GatewayClient(
-        config.port, keys.read_client_key(), keys.read_management_key()
-    )
-    first = lineup.build_lineup(config, client)
-    # 记住的主模型只按第一次取到的清单核对，不为它等待网关（设计 1.5）
-    selection = settle_remembered(selection, first)
+    with lineup.catalog_scope():
+        metadata = lineup.static_metadata(config)
+        running = process.ensure_running(config, metadata, extra=gateway_extra)
+        deadline = process.lineup_deadline(
+            running.pid,
+            started=running.started,
+            rewritten=running.rewritten,
+        )
+        client = GatewayClient(
+            config.port, keys.read_client_key(), keys.read_management_key()
+        )
+        found = lineup.wait_for_lineup(
+            config,
+            client,
+            deadline=deadline,
+            assess=lambda current: _assess_launch(config, selection, current),
+        )
+    selection = settle_remembered(selection, found)
     _check_keys(config, selection, include_main=True)
-    found = _lineup_for(config, client, selection, first, wait=running.rewritten)
+    _check_lineup(selection, found)
     main_model = _require(found, selection.main)
     if fast and main_model.source_type != "codex":
         note(

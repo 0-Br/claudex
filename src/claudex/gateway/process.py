@@ -30,6 +30,7 @@ import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 
 from claudex import keys, paths
@@ -306,17 +307,49 @@ def _spawn(binary: Path) -> int:
     return int(output)
 
 
-def _wait_ready(client: GatewayClient, pid: int | None, timeout: float) -> bool:
-    """在 `timeout` 秒之内轮询健康检查；刚启动的进程提前退出时不再等。"""
-    deadline = time.monotonic() + timeout
-    while True:
-        if client.healthy():
-            return True
-        if pid is not None and not _alive(pid):
-            return False
+def _started_at(pid: int) -> float | None:
+    """用内核的进程启动时间换算单调时钟的起点；无法确认时不推算。"""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        # comm 可能自带空格或括号，最后一个右括号之后从第 3 字段开始。
+        start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+        if start_ticks < 0 or ticks_per_second <= 0:
+            return None
+        age = time.clock_gettime(time.CLOCK_BOOTTIME) - start_ticks / ticks_per_second
+    except (OSError, ValueError, IndexError):
+        return None
+    return time.monotonic() - age if age >= 0 else None
+
+
+def _wait_models_status(
+    client: GatewayClient, pid: int | None, deadline: float | None
+) -> int | None:
+    """只在连接被拒绝且还有启动时间时重试；返回最后一次 HTTP 状态。"""
+    status_code = client.models_status()
+    while status_code is None and deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (pid is not None and not _alive(pid)):
+            break
+        time.sleep(min(POLL_SECONDS, remaining))
         if time.monotonic() >= deadline:
-            return False
-        time.sleep(POLL_SECONDS)
+            break
+        status_code = client.models_status()
+    return status_code
+
+
+def _require_ready(client: GatewayClient, pid: int, timeout: float) -> None:
+    """在同一启动窗口内检查监听；已收到 HTTP 应答的失败不作重试。"""
+    started_at = _started_at(pid)
+    deadline = None if started_at is None else started_at + timeout
+    code = _wait_models_status(client, pid, deadline)
+    if code is None:
+        raise _not_ready(timeout)
+    if code != HTTPStatus.OK:
+        raise GatewayError(
+            f"网关端口 {client.port} 的健康检查返回状态码 {code}",
+            "运行 claudex doctor 检查网关与 key",
+        )
 
 
 def _not_ready(timeout: float) -> GatewayError:
@@ -394,11 +427,10 @@ def ensure_running(
         rewritten = sync(config, metadata, extra=extra).rewritten
         client = _client(config)
         if record is not None:
-            if not _wait_ready(client, None, ready_timeout):
-                raise _not_ready(ready_timeout)
+            _require_ready(client, record.pid, ready_timeout)
             return Running(record.pid, config.port, False, rewritten)
         status_code = client.models_status()
-        if status_code == 200:  # noqa: PLR2004  HTTP 的成功状态码
+        if status_code == HTTPStatus.OK:
             return Running(None, config.port, False, rewritten)
         if status_code is not None:
             raise GatewayError(
@@ -410,12 +442,14 @@ def ensure_running(
         binary = _linked_binary(link)
         pid = _spawn(binary)
         _write_record(pid, config.port, binary)
-        if not _wait_ready(client, pid, ready_timeout):
+        try:
+            _require_ready(client, pid, ready_timeout)
+        except GatewayError:
             if not _terminate(pid, STOP_TIMEOUT):
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
             paths.gateway_pid_file().unlink(missing_ok=True)
-            raise _not_ready(ready_timeout)
+            raise
         return Running(pid, config.port, True, rewritten)
 
 
@@ -471,32 +505,68 @@ def stop(
         return True
 
 
-def status(config: Config) -> Status:
-    """网关的现状；只读，不启动，不改动任何文件。
+def lineup_deadline(
+    pid: int | None, *, started: bool = False, rewritten: bool = False
+) -> float | None:
+    """计算模型登记的单调时钟截止点。
 
-    已安装的版本取网关的链接现在所指的版本目录；运行中的版本取进程记录里启动时
-    的版本文件，因为安装新版本之后、重启之前运行的仍是旧版本。
+    `pid` 必须已核对身份与端口。新进程与首次监听共用启动窗口；只有改写已有网关
+    的配置才从本次操作计算热加载窗口。无进程年龄依据时不等首次登记。
     """
+    if rewritten and not started:
+        return time.monotonic() + READY_TIMEOUT
+    if pid is None:
+        return None
+    started_at = _started_at(pid)
+    if started_at is None:
+        return None
+    deadline = started_at + READY_TIMEOUT
+    # 本次新启动的进程即使耗尽了窗口，首轮清单仍需保护早期缓存。
+    return deadline if started or deadline > time.monotonic() else None
+
+
+def _status(config: Config, *, wait: bool) -> tuple[Status, float | None]:
+    """读取二进制、进程与健康状态，只有身份及端口相符才等待首次监听。"""
     link = paths.gateway_link()
     binary = link if link.exists() else None
     installed = link.readlink().parent.name if link.is_symlink() else None
     record = _read_record()
     pid = None
+    deadline = None
     running_version = None
     if record is not None and _is_gateway(record):
         pid = record.pid
         if record.binary != link:
             running_version = record.binary.parent.name
+        if wait and record.port == config.port:
+            deadline = lineup_deadline(pid)
     try:
-        healthy = _client(config).healthy()
-    except KeyFileError:
-        healthy = False
-    return Status(
-        running=pid is not None or healthy,
-        pid=pid,
-        port=config.port,
-        binary=binary,
-        installed_version=installed,
-        running_version=running_version,
-        healthy=healthy,
+        code = _wait_models_status(_client(config), pid, deadline)
+    except (KeyFileError, GatewayError):
+        code = None
+    healthy = code == HTTPStatus.OK
+    return (
+        Status(
+            running=pid is not None or healthy,
+            pid=pid,
+            port=config.port,
+            binary=binary,
+            installed_version=installed,
+            running_version=running_version,
+            healthy=healthy,
+        ),
+        deadline if healthy else None,
     )
+
+
+def status(config: Config) -> Status:
+    """只读地检查网关现状，不等待启动。
+
+    已安装的版本取网关的链接所指的目录；运行中的版本取进程记录里的版本文件。
+    """
+    return _status(config, wait=False)[0]
+
+
+def query_status(config: Config) -> tuple[Status, float | None]:
+    """只读查询网关，可等待首次监听并返回模型登记共享的截止点。"""
+    return _status(config, wait=True)
