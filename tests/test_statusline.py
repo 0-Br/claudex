@@ -9,6 +9,8 @@ import io
 import json
 import os
 import time
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
@@ -376,7 +378,7 @@ def test_slots_effort_marker(overrides: dict[str, object], marker: str) -> None:
 
 def test_slots_fast_and_cost_prefix() -> None:
     slots = statusline.to_slots(_extra(fast=True, cost_estimated=True))
-    assert slots["after_model"] == ["Fast"]
+    assert slots["after_model"] == ["Fast 已请求"]
     assert slots["cost_prefix"] == "≈"
 
 
@@ -630,6 +632,8 @@ def test_no_refresh_when_cache_fresh(
 ) -> None:
     _write_session(_record(), monkeypatch)
     monkeypatch.setattr(quota, "load_cache", lambda: QuotaSnapshot({}, NOW))
+    # 缓存写出后恰好 60 秒仍然有效，不能让之前的用例耗时改变这个条件。
+    monkeypatch.setattr(statusline.time, "time", lambda: NOW + 60)
     _run(_payload(), monkeypatch, capsys)
     assert session.spawned == []
     del session
@@ -650,38 +654,486 @@ def test_mtimes_refreshed(
     del session
 
 
+MODEL_REF = "or/vendor-model-c"
+BODY_USAGE = {
+    "input_tokens": 1000,
+    "output_tokens": 200,
+    "cache_creation_input_tokens": 100,
+    "cache_read_input_tokens": 400,
+}
+
+
+def _meter_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, object], Path]:
+    payload = _payload(MODEL_REF)
+    path = tmp_path / "session-1.jsonl"
+    payload["transcript_path"] = str(path)
+    monkeypatch.setenv("CLAUDEX_SESSION_STARTED_AT", "1700000000")
+    return payload, path
+
+
+def _request_row(
+    ref: str,
+    *,
+    model: str = MODEL_REF,
+    timestamp: str = "2024-01-02T00:00:00Z",
+    source: str = "repl_main_thread",
+) -> dict[str, object]:
+    return {
+        "type": "api-request",
+        "sessionId": "session-1",
+        "id": ref,
+        "querySource": source,
+        "timestamp": timestamp,
+        "params": {"model": model},
+    }
+
+
+def _response_row(
+    ref: str,
+    *,
+    model: str = MODEL_REF,
+    index: int = 0,
+    reason: str | None = "end_turn",
+    usage: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    return {
+        "type": "assistant",
+        "sessionId": "session-1",
+        "requestRef": ref,
+        "timestamp": "2024-01-02T00:00:01Z",
+        "apiBlockIndex": index,
+        "message": {
+            "id": "shared-message-id",
+            "model": model,
+            "stop_reason": reason,
+            "content": [{"type": "text", "text": "body-marker"}],
+            "usage": BODY_USAGE if usage is None else usage,
+        },
+    }
+
+
+def _append_rows(path: Path, *rows: dict[str, object]) -> None:
+    with path.open("a", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row) + "\n")
+
+
+def test_settle_counts_equal_requests_and_retracts_conflicting_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    _append_rows(path, _request_row("one"), _response_row("one"))
+    amount, partial = statusline.settle(payload, record)
+    assert amount == pytest.approx(0.00144)
+    assert partial
+    _append_rows(
+        path,
+        {
+            "type": "user",
+            "sessionId": "session-1",
+            "message": {"content": [{"type": "tool_result"}]},
+        },
+        _response_row("one", index=1),
+        _request_row("two"),
+        _response_row("two"),
+    )
+    assert statusline.settle(payload, record) == (pytest.approx(0.00288), True)
+    _append_rows(
+        path, _response_row("one", index=2, usage={**BODY_USAGE, "output_tokens": 999})
+    )
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+    (state,) = paths.sessions_dir().glob("cost-*.json")
+    assert "body-marker" not in state.read_text(encoding="utf-8")
+
+
+def test_settle_skips_pre_estimates_and_auxiliary_but_keeps_max_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path,
+        _request_row("cut"),
+        _response_row(
+            "cut",
+            usage={
+                "input_tokens": 60000,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+        ),
+        _request_row("helper", source="agent:helper"),
+        _response_row("helper"),
+        _request_row("cancelled"),
+        _response_row("cancelled", reason=None),
+        _request_row("error"),
+        {**_response_row("error"), "isApiErrorMessage": True},
+        _request_row("limit"),
+        _response_row("limit", reason="max_tokens"),
+    )
+    assert statusline.settle(payload, _record()) == (pytest.approx(0.00144), True)
+
+
+@pytest.mark.parametrize(
+    ("usage_rows", "expected"),
+    [
+        ([(1000, 500000, 100, 800), (2000, 510000, 200, 900)], 0.499),
+        ([(1000, 9000, 0, 100), (1000, 9000, 0, 100), (1000, 10000, 0, 120)], 0.048),
+    ],
+)
+def test_meter_totals_match_verified_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    usage_rows: list[tuple[int, int, int, int]],
+    expected: float,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    payload["model"] = {"id": "model-a"}
+    record = _record()
+    record["models"][MODEL_REF]["price"] = {
+        "input": 0.000008,
+        "cache_read": 0.0000004,
+        "cache_write": 0.00001,
+        "output": 0.00004,
+    }
+    for index, (input_tokens, read, write, output) in enumerate(usage_rows):
+        ref = f"req-{index}"
+        counts = {
+            "input_tokens": input_tokens,
+            "output_tokens": output,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write,
+        }
+        blocks = (4, 4, 2)[index]
+        _append_rows(
+            path,
+            _request_row(ref),
+            *(_response_row(ref, index=i, usage=counts) for i in range(blocks)),
+        )
+    assert statusline.settle(payload, record) == (pytest.approx(expected), False)
+
+
+def test_meter_does_not_reprice_prior_or_native_history_on_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    before = "2023-01-01T00:00:00Z"
+    legacy = statusline._state_file("session-1")
+    paths.ensure_private_dir(legacy.parent)
+    legacy.write_text(
+        json.dumps({"last": "old-snapshot", "total": 700.0, "estimated": True}),
+        encoding="utf-8",
+    )
+    _append_rows(
+        path,
+        _request_row("native", timestamp=before),
+        {**_response_row("native"), "timestamp": before},
+        _request_row("proved"),
+        _response_row("proved"),
+    )
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+    monkeypatch.setenv("CLAUDEX_SESSION_STARTED_AT", "1735689600")
+    changed = _record()
+    changed["models"][MODEL_REF]["price"] = {
+        "input": 0.00001,
+        "output": 0.00002,
+        "cache_read": 0.000001,
+        "cache_write": 0.0,
+    }
+    assert statusline.settle(payload, changed) == (pytest.approx(0.00144), True)
+    now = "2026-01-02T00:00:00Z"
+    _append_rows(
+        path,
+        _request_row("current", timestamp=now),
+        {**_response_row("current"), "timestamp": now},
+    )
+    assert statusline.settle(payload, changed) == (pytest.approx(0.01584), True)
+
+
+def test_meter_leaves_incomplete_tail_and_recognizes_replaced_transcript(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    _append_rows(path, _request_row("one"))
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(_response_row("one")))
+    assert statusline.settle(payload, record) == (None, False)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\n")
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+    replacement = tmp_path / "replacement.jsonl"
+    _append_rows(
+        replacement, _request_row("two", source="agent:helper"), _response_row("two")
+    )
+    replacement.replace(path)
+    assert statusline.settle(payload, record) == (None, False)
+
+
+@pytest.mark.parametrize("input_price", [0.0, None])
+def test_meter_distinguishes_zero_price_from_no_price(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    input_price: float | None,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    record["models"][MODEL_REF]["price"] = {"input": input_price}
+    counts = {
+        "input_tokens": 10000,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    row = _response_row("one", usage=counts)
+    message = cast("dict[str, object]", row["message"])
+    message["content"] = []
+    _append_rows(path, _request_row("one"), row)
+    assert statusline.settle(payload, record) == (input_price, input_price is None)
+
+
+def test_concurrent_statusline_refreshes_keep_one_total(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    _append_rows(path, _request_row("one"), _response_row("one"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(statusline.settle, payload, record) for _ in range(2)]
+        for job in jobs:
+            assert job.result(timeout=5) == (pytest.approx(0.00144), True)
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+
+
+def test_legacy_message_ids_are_scoped_to_the_call_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    older_shape = _response_row("unused")
+    del older_shape["requestRef"]
+    _append_rows(
+        path,
+        _request_row("one"),
+        older_shape,
+        older_shape,
+        {
+            "type": "user",
+            "sessionId": "session-1",
+            "message": {"content": [{"type": "tool_result"}]},
+        },
+        _request_row("two"),
+        older_shape,
+    )
+    assert statusline.settle(payload, _record()) == (pytest.approx(0.00288), True)
+
+
+@pytest.mark.parametrize("first_has_ref", [False, True])
+def test_settle_merges_mixed_reference_blocks_across_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_has_ref: bool,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    counts = {
+        "input_tokens": 10000,
+        "output_tokens": 1,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    record["models"][MODEL_REF]["price"] = {"input": 0.000008, "output": 0.0}
+    first = _response_row("one", index=0, usage=counts)
+    second = _response_row("one", index=1, usage=counts)
+    del (second if first_has_ref else first)["requestRef"]
+    _append_rows(path, _request_row("one"), first)
+    assert statusline.settle(payload, record) == (pytest.approx(0.08), False)
+    _append_rows(path, second)
+    assert statusline.settle(payload, record) == (pytest.approx(0.08), False)
+
+
+@pytest.mark.parametrize("missing", ["id", "model"])
+def test_unidentified_completed_history_marks_known_total_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    price = record["models"][MODEL_REF]["price"]
+    assert price is not None
+    price["cache_write"] = 0.0
+    old = _response_row("historical")
+    old["timestamp"] = "2023-01-01T00:00:00Z"
+    del old["requestRef"]
+    message = cast("dict[str, object]", old["message"])
+    del message[missing]
+    _append_rows(path, old, _request_row("one"), _response_row("one"))
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+
+
+@pytest.mark.parametrize("cache_price", [None, 0.0])
+def test_meter_bills_unpriced_cache_example_without_inventing_missing_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_price: float | None,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    record["models"][MODEL_REF]["price"] = {
+        "input": 0.000008,
+        "cache_read": cache_price,
+    }
+    counts = {
+        "input_tokens": 10000,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 490000,
+        "cache_creation_input_tokens": 0,
+    }
+    _append_rows(path, _request_row("one"), _response_row("one", usage=counts))
+    assert statusline.settle(payload, record) == (
+        pytest.approx(0.08),
+        cache_price is None,
+    )
+    assert statusline.settle(payload, record) == (
+        pytest.approx(0.08),
+        cache_price is None,
+    )
+    del counts["output_tokens"]
+    _append_rows(
+        path,
+        _request_row("missing-usage"),
+        _response_row("missing-usage", usage=counts),
+    )
+    assert statusline.settle(payload, record) == (pytest.approx(0.08), True)
+
+
+def test_cancellation_without_usage_does_not_mark_total_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _record()
+    price = record["models"][MODEL_REF]["price"]
+    assert price is not None
+    price["cache_write"] = 0.0
+    _append_rows(
+        path,
+        _request_row("done"),
+        _response_row("done"),
+        _request_row("cancelled"),
+        _response_row("cancelled", reason=None, usage={}),
+    )
+    assert statusline.settle(payload, record) == (pytest.approx(0.00144), False)
+
+
+def test_old_source_type_does_not_supply_current_quota() -> None:
+    window = _window("b", 0.5, 18000)
+    snapshot = QuotaSnapshot(
+        {
+            "sub": SourceQuota(
+                "sub", "antigravity", read_at=NOW, buckets=(Bucket(window, "b"),)
+            ),
+            "or": SourceQuota("or", "openrouter", read_at=NOW, balance=2.0),
+        },
+        NOW,
+    )
+    assert not statusline.extra(
+        _payload(), _record(), snapshot, cost_estimated=False
+    ).windows
+    assert (
+        statusline.extra(
+            _payload(MODEL_REF), _record(), snapshot, cost_estimated=False
+        ).balance
+        == 2.0
+    )
+
+
 def test_cost_settlement(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write_session(_record(renderer=_renderer(session)), monkeypatch)
-    payload = _payload("or/vendor-model-c")
-    _run(payload, monkeypatch, capsys)
+    payload, path = _meter_payload(session.renderer_input.parent, monkeypatch)
+    _append_rows(path, _request_row("one"), _response_row("one"))
+    out, _err = _run(payload, monkeypatch, capsys)
     first = json.loads(session.renderer_input.read_text(encoding="utf-8"))
-    # 1000×1e-6 + 200×2e-6 + 400×1e-7 + 100×1e-6（缓存写没有单价时按输入单价）
-    expected = 0.001 + 0.0004 + 0.00004 + 0.0001
+    expected = 0.001 + 0.0004 + 0.00004
     assert first["cost"]["total_cost_usd"] == pytest.approx(expected)
+    assert "费用为估算（部分）" in out
     _run(payload, monkeypatch, capsys)
     again = json.loads(session.renderer_input.read_text(encoding="utf-8"))
     assert again["cost"]["total_cost_usd"] == pytest.approx(expected)
-    later = copy.deepcopy(payload)
-    window = _get(later, "context_window")
-    assert isinstance(window, dict)
-    cast("dict[str, object]", window)["total_input_tokens"] = 3000
-    # 累计数变了而这次响应的用量没变（累计可能含 subagent 的用量，没有核实）：不再结算
-    _run(later, monkeypatch, capsys)
-    third = json.loads(session.renderer_input.read_text(encoding="utf-8"))
-    assert third["cost"]["total_cost_usd"] == pytest.approx(expected)
-    # 下一次主对话响应的用量不同：加上这一次的费用
-    following = copy.deepcopy(later)
-    usage = _get(following, "context_window", "current_usage")
-    assert isinstance(usage, dict)
-    cast("dict[str, object]", usage)["input_tokens"] = 2000
-    _run(following, monkeypatch, capsys)
-    fourth = json.loads(session.renderer_input.read_text(encoding="utf-8"))
-    second_response = 0.002 + 0.0004 + 0.00004 + 0.0001
-    assert fourth["cost"]["total_cost_usd"] == pytest.approx(expected + second_response)
+    _append_rows(path, _request_row("two"), _response_row("two"))
+    _run(payload, monkeypatch, capsys)
+    later = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+    assert later["cost"]["total_cost_usd"] == pytest.approx(2 * expected)
+
+
+@pytest.mark.parametrize("renderer", [False, True])
+def test_partial_settlement_visible_in_builtin_and_slots(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    renderer: bool,
+) -> None:
+    _write_session(
+        _record(extras="slots", renderer=_renderer(session) if renderer else None),
+        monkeypatch,
+    )
+    payload, path = _meter_payload(session.renderer_input.parent, monkeypatch)
+    _append_rows(path, _request_row("one"), _response_row("one"))
+    out, _err = _run(payload, monkeypatch, capsys)
+    if renderer:
+        rendered = json.loads(session.renderer_input.read_text(encoding="utf-8"))
+        assert rendered["slots"]["cost_prefix"] == "≈（部分）"
+        assert rendered["cost"]["total_cost_usd"] == pytest.approx(0.00144)
+    else:
+        assert "≈$0.00（部分）" in out
+        assert out.count("部分") == 1
+
+
+def test_failed_quota_marks_previous_success_in_both_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(statusline.time, "time", lambda: NOW)
+    recent = NOW - 3600
+    snapshot = QuotaSnapshot(
+        {
+            "sub": SourceQuota(
+                "sub",
+                "codex",
+                read_at=recent,
+                failed_at=NOW,
+                failure="upstream_error",
+                windows=(
+                    _window("5h", 0.5, 18000, NOW + 1),
+                    _window("7d", 0.9, 604800, NOW - 1),
+                ),
+            )
+        },
+        NOW,
+    )
+    info = statusline.extra(_payload(), _record(), snapshot, cost_estimated=False)
+    expected = (
+        f"额度旧值（读取于 {time.strftime('%m-%d %H:%M', time.localtime(recent))}）"
+    )
+    assert expected in statusline.format_extra(info)
+    after_limits = statusline.to_slots(info)["after_limits"]
+    assert isinstance(after_limits, list)
+    assert expected in after_limits
+    assert [window.label for window in info.windows] == ["5h"]
 
 
 def test_cost_absent_until_priced_response(
@@ -703,14 +1155,20 @@ def test_cost_always_estimated(
 ) -> None:
     """费用一律按目录条目的单价折算，openrouter 类来源同样标为估算（设计 1.6）。"""
     _write_session(_record(renderer=_renderer(session)), monkeypatch)
-    # 还没有一次计得出费用的响应：没有费用，也不标估算
-    unpriced, _err = _run(_payload("model-a"), monkeypatch, capsys)
+    payload, path = _meter_payload(session.renderer_input.parent, monkeypatch)
+    _append_rows(
+        path,
+        _request_row("no-price", model="model-a"),
+        _response_row("no-price", model="model-a"),
+    )
+    unpriced, _err = _run(payload, monkeypatch, capsys)
     assert "费用为估算" not in unpriced
-    priced, _err = _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
-    assert "费用为估算" in priced
-    # 此后整个会话都标为估算
-    later, _err = _run(_payload("model-a", level="high"), monkeypatch, capsys)
-    assert "费用为估算" in later
+    _append_rows(path, _request_row("priced"), _response_row("priced"))
+    priced, _err = _run(payload, monkeypatch, capsys)
+    assert "费用为估算（部分）" in priced
+    later = {**payload, "model": {"id": "model-a"}}
+    after, _err = _run(later, monkeypatch, capsys)
+    assert "费用为估算（部分）" in after
 
 
 def test_without_record_still_prints(
@@ -721,6 +1179,7 @@ def test_without_record_still_prints(
     monkeypatch.delenv("CLAUDEX_SESSION_FILE", raising=False)
     out, err = _run(_payload(), monkeypatch, capsys)
     assert "Original Name" in out
+    assert "$1.23" not in out
     assert err
     del session
 
@@ -731,7 +1190,8 @@ def test_settlement_state_mtime_refreshed(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write_session(_record(), monkeypatch)
-    payload = _payload("or/vendor-model-c")
+    payload, path = _meter_payload(session.renderer_input.parent, monkeypatch)
+    _append_rows(path, _request_row("one"), _response_row("one"))
     _run(payload, monkeypatch, capsys)
     (state,) = [p for p in paths.sessions_dir().iterdir() if p.name.startswith("cost-")]
     old = time.time() - 3 * 86400
@@ -748,7 +1208,9 @@ def test_settlement_state_location(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write_session(_record(), monkeypatch)
-    _run(_payload("or/vendor-model-c"), monkeypatch, capsys)
+    payload, path = _meter_payload(session.renderer_input.parent, monkeypatch)
+    _append_rows(path, _request_row("one"), _response_row("one"))
+    _run(payload, monkeypatch, capsys)
     states = [p for p in paths.sessions_dir().iterdir() if p.name.startswith("cost-")]
     assert len(states) == 1
     assert states[0].stat().st_mode & 0o777 == 0o600

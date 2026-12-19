@@ -5,7 +5,8 @@ OAuth 凭据目录与缓存库由 claudex 写入；每个有可用 key 的通用
 （缺少 key 或者 key 文件的权限、格式不正确的来源一律略去，内容与所选的 profile
 无关），模型
 条目的 `thinking.levels` 一律写全五档，推理档位的换算交给 `requests.payload` 的
-规则（规则的内容只出自 `effort.rewrites`）。`gateway.extra.yaml` 按设计 §4.3 并入。
+规则（规则的内容只出自 `effort.rewrites`）。默认启用强制模型前缀与 Codex 公开说明，
+片段 `gateway.extra.yaml` 可以显式覆盖。运行中的来源切换无法核实时不写配置。
 
 是否重写按输入判定：生成的文档与 claudex 的版本合成一个摘要，记在状态目录里；摘要
 没有变化并且配置文件存在时不写。生成的文档完全由输入决定，所以网关写回的哈希与
@@ -16,16 +17,28 @@ OAuth 凭据目录与缓存库由 claudex 写入；每个有可用 key 的通用
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import cast
 
 import yaml
 
 from claudex import __version__, keys, paths
-from claudex.config import Config, Source, load_gateway_extra
+from claudex.config import (
+    SUBSCRIPTION_TYPES,
+    Config,
+    GatewayRoute,
+    GatewayRoutes,
+    Source,
+    gateway_id_for,
+    gateway_routes,
+    load_gateway_extra,
+    parse_ref,
+    read_gateway_routes,
+)
 from claudex.effort import LEVELS, rewrites
-from claudex.lineup import StaticMeta, gateway_id_for
+from claudex.gateway.client import GatewayClient
+from claudex.lineup import StaticMeta, registered_providers
 from claudex.output import ConfigError, GatewayError, KeyFileError
 
 CONFIG_VERSION = 8
@@ -72,9 +85,10 @@ class SyncResult:
 
 
 def _model_entry(
-    upstream: str, meta: StaticMeta | None, *, with_input: bool
+    source: Source, upstream: str, meta: StaticMeta | None, *, with_input: bool
 ) -> dict[str, object]:
-    entry: dict[str, object] = {"name": upstream, "alias": upstream.replace("/", "-")}
+    alias = gateway_id_for(source, upstream).removeprefix(f"{source.name}/")
+    entry: dict[str, object] = {"name": upstream, "alias": alias}
     if meta is not None:
         if meta.name is not None:
             entry["display-name"] = meta.name
@@ -138,7 +152,9 @@ def _generated(
         for upstream in source.models or ():
             meta = metadata.get(f"{source.name}/{upstream}")
             models.append(
-                _model_entry(upstream, meta, with_input=group == "openai-compatibility")
+                _model_entry(
+                    source, upstream, meta, with_input=group == "openai-compatibility"
+                )
             )
             rule_overrides, rule_filters = _effort_rules(source, upstream, meta)
             overrides.extend(rule_overrides)
@@ -165,6 +181,8 @@ def _generated(
         "oauth": {"auth-dir": str(paths.auth_dir())},
         "api-keys": dict(groups),
         "requests": {"payload": {"override": overrides, "filter": filters}},
+        "routing": {"force-model-prefix": True},
+        "client": {"claude": {"show-codex-commentary": True}},
     }
     return document, tuple(skipped)
 
@@ -174,9 +192,10 @@ def _check_source_names(extra: Mapping[str, object], config: Config) -> None:
     api_keys = extra.get("api-keys")
     if not isinstance(api_keys, dict):
         return
-    for group in ("openai-compatibility", "claude"):
-        items = cast("dict[str, object]", api_keys).get(group)
-        for index, item in enumerate(cast("list[object]", items or [])):
+    for group, items in cast("dict[str, object]", api_keys).items():
+        if not isinstance(items, list):
+            continue
+        for index, item in enumerate(cast("list[object]", items)):
             if not isinstance(item, dict):
                 continue
             name = cast("dict[str, object]", item).get("name")
@@ -334,11 +353,124 @@ def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
     return digest_file.read_text(encoding="utf-8").strip() == expected
 
 
+def _unsafe_transition() -> GatewayError:
+    """在线来源切换没有足够证据时，给出不改变旧网关的处理办法。"""
+    return GatewayError(
+        "无法核实运行中网关的来源切换，未改写网关配置或摘要",
+        "择时运行 claudex gateway restart；重启会中断正在经网关通信的会话",
+    )
+
+
+def _declared_subscription_ids(config: Config) -> set[str]:
+    """列出显式声明的订阅 ID，只用于识别潜在冲突，不作为注册证据。"""
+    ids = {
+        model_id
+        for source in config.sources.values()
+        if source.type in SUBSCRIPTION_TYPES
+        for model_id in source.models or ()
+    }
+    refs = {
+        ref
+        for profile in config.profiles.values()
+        for ref in (
+            profile.main,
+            *profile.tiers.values(),
+            *(item for item in profile.menu if "/" in item),
+        )
+    }
+    refs.update(config.models)
+    for ref in refs:
+        source, model_id = parse_ref(ref)
+        if config.sources[source].type in SUBSCRIPTION_TYPES:
+            ids.add(model_id)
+    return ids
+
+
+def _check_live_transition(
+    client: GatewayClient,
+    current: GatewayRoutes,
+    desired: GatewayRoutes,
+    config: Config,
+) -> None:
+    """拒绝运行中无法区别新旧来源的路由变化。"""
+    ids = {
+        model_id
+        for table in (current, desired)
+        for route in table.entries
+        for model_id in route.possible_ids(force_prefix=table.force_prefix)
+    }
+    changes = {
+        model_id: (current.owners(model_id), desired.owners(model_id))
+        for model_id in ids
+        if current.owners(model_id) != desired.owners(model_id)
+    }
+    if not changes:
+        return
+    bare = {
+        model_id
+        for model_id, (old, new) in changes.items()
+        if any(model_id in (entry.alias, entry.upstream) for entry in old | new)
+    }
+    if not bare and not any(
+        (old and new) or len(new) > 1 for old, new in changes.values()
+    ):
+        return
+    try:
+        live = frozenset(client.models())
+        subscriptions = (
+            registered_providers(client, client.credentials()) if bare else {}
+        )
+    except GatewayError:
+        raise _unsafe_transition() from None
+    possible_subscriptions = (
+        subscriptions.keys() | _declared_subscription_ids(config) if bare else set()
+    )
+    for model_id, (old, new) in changes.items():
+        can_change_owner = (
+            bool(old and new)
+            or bool(new and model_id in live and not old)
+            or (model_id in bare and model_id in possible_subscriptions)
+        )
+        if not can_change_owner:
+            continue
+        if not _can_observe_prefix_change(
+            current, desired, old | new, live, possible_subscriptions
+        ):
+            raise _unsafe_transition()
+
+
+def _can_observe_prefix_change(
+    current: GatewayRoutes,
+    desired: GatewayRoutes,
+    affected: frozenset[GatewayRoute],
+    live: frozenset[str],
+    subscriptions: set[str],
+) -> bool:
+    """只有前缀切换且同来源的独有见证仍可复查时，允许在线改写。"""
+    if (
+        current.force_prefix == desired.force_prefix
+        or not affected <= current.entries & desired.entries
+    ):
+        return False
+    return all(
+        any(
+            f"{witness.prefix}/{witness.alias}" in live
+            and witness.alias not in subscriptions
+            and current.owners(witness.alias)
+            == (frozenset() if current.force_prefix else {witness})
+            for witness in desired.prefix_witnesses(entry)
+        )
+        for entry in affected
+    )
+
+
 def sync(
     config: Config,
     metadata: Mapping[str, StaticMeta],
     *,
     extra: Mapping[str, object] | None = None,
+    live_client: GatewayClient | None = None,
+    before_route_change: Callable[[], None] | None = None,
 ) -> SyncResult:
     """按输入判定是否重写网关配置，需要时写入。
 
@@ -350,6 +482,10 @@ def sync(
         `lineup.static_metadata` 的结果。
     extra : Mapping[str, object] | None
         同 `render`。
+    live_client : GatewayClient | None
+        进程层在网关尚在运行时传入客户端，写入前必须核实路由切换。
+    before_route_change : Callable[[], None] | None
+        在线路由变更通过核对之后、写入之前调用，用于撤销已有的启动证明。
 
     返回
     ----------
@@ -373,6 +509,15 @@ def sync(
     if unchanged:
         return SyncResult(False, result.skipped_sources)
     document = result.document
+    if live_client is not None:
+        current = read_gateway_routes()
+        if current is None:
+            raise _unsafe_transition()
+        desired = gateway_routes(document)
+        if current != desired:
+            _check_live_transition(live_client, current, desired, config)
+            if before_route_change is not None:
+                before_route_change()
     server_id = _existing_server_id()
     if server_id is not None:
         server = dict(cast("dict[str, object]", document["server"]))

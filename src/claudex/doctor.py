@@ -65,7 +65,6 @@ CHANGE_KIND_TEXT: dict[view.ChangeKind, str] = {
     "add_items": "列表新增元素",
     "remove_items": "列表删除元素",
 }
-LOGIN_FILES = (".credentials.json",)
 # 取不到输入上限、原因是这一次的数据源缺席时的说明（设计 0.5 1.1 第 9 条）
 ABSENT_TEXT = "未取得数据，未核对输入上限"
 PROJECT_KEYS = ("availableModels", "modelOverrides")
@@ -90,6 +89,9 @@ class _Context:
     config: Config | None = None
     status: process.Status | None = None
     client: GatewayClient | None = None
+    deadline: float | None = None
+    credentials: list[dict[str, object]] | None = None
+    credential_error: GatewayError | None = None
     found: lineup.Lineup | None = None
     findings: list[Finding] = field(default_factory=list)
 
@@ -247,7 +249,6 @@ def _section_keys(ctx: _Context) -> None:
         return
     defaults = _default_sources(config)
     used = _used_sources(config)
-    files = _credential_list(ctx, section)
     for source in config.sources.values():
         if source.type in GENERIC_TYPES:
             # key 不可用的来源都不写入网关配置；某个 profile 的五个位置用到这个来源
@@ -276,21 +277,38 @@ def _section_keys(ctx: _Context) -> None:
                 )
             else:
                 _add(ctx, section, "ok", f"来源 {source.name} 的 key 正常")
-        elif source.type in SUBSCRIPTION_TYPES:
-            _check_credential(ctx, section, config, source.name, source.type, files)
     _check_stray_keys(ctx, section, config)
-    _check_unowned_credentials(ctx, section, config, files)
 
 
-def _credential_list(ctx: _Context, section: str) -> list[dict[str, object]] | None:
-    """经网关的管理接口取凭据清单；网关没有运行或者取不到时为 None。"""
-    if ctx.client is None:
-        return None
-    try:
-        return ctx.client.credentials()
-    except GatewayError as error:
-        _add(ctx, section, "warn", f"无法取得网关的凭据清单：{error.message}")
-        return None
+def _section_credentials(ctx: _Context) -> None:
+    """凭据与模型数据来自同一轮，只在凭据所属的一节报告凭据问题。"""
+    section = "key 与登录"
+    config = ctx.config
+    if config is None:
+        return
+    if ctx.credential_error is not None:
+        _add(
+            ctx,
+            section,
+            "warn",
+            f"无法取得网关的凭据清单：{ctx.credential_error.message}",
+        )
+    for source in config.sources.values():
+        if source.type in SUBSCRIPTION_TYPES:
+            _check_credential(
+                ctx, section, config, source.name, source.type, ctx.credentials
+            )
+    _check_unowned_credentials(ctx, section, config, ctx.credentials)
+
+
+def _read_credentials(ctx: _Context) -> None:
+    """保存本轮凭据查询的三种结果：无客户端、请求失败或成功（可以为空）。"""
+    if ctx.client is not None and ctx.credential_error is None:
+        try:
+            ctx.credentials = ctx.client.credentials()
+        except GatewayError as error:
+            ctx.credentials = None
+            ctx.credential_error = error
 
 
 def _check_stray_keys(ctx: _Context, section: str, config: Config) -> None:
@@ -468,16 +486,11 @@ def _check_source_models(
 ) -> None:
     """凭据可用而网关的清单里没有这个订阅来源的任何模型（设计 0.5 1.4 第 5 条）：
     被某个 profile 的五个位置用到记问题，否则记提醒。"""
-    client = ctx.client
-    if client is None:
+    found = ctx.found
+    if found is None or found.routable is None or source_type not in found.defined:
+        _add(ctx, section, "warn", f"无法取得来源 {name} 的模型")
         return
-    try:
-        defined = {item.get("id") for item in client.model_definitions(source_type)}
-        routable = set(client.models())
-    except GatewayError as error:
-        _add(ctx, section, "warn", f"无法取得来源 {name} 的模型：{error.message}")
-        return
-    if defined & routable:
+    if found.defined[source_type] & found.routable:
         return
     level: Level = "fail" if name in _default_sources(config) else "warn"
     _add(
@@ -497,7 +510,7 @@ def _prepare_gateway(ctx: _Context) -> None:
     """取得网关的现状与客户端；网关不健康时客户端为 None。"""
     if ctx.config is None:
         return
-    ctx.status = process.status(ctx.config)
+    ctx.status, ctx.deadline = process.query_status(ctx.config)
     if ctx.status.healthy:
         try:
             ctx.client = GatewayClient(
@@ -531,12 +544,40 @@ def _check_untracked(ctx: _Context, port: int) -> None:
         )
 
 
+def _gateway_config(config: Config, *, fix: bool) -> tuple[Finding, bool]:
+    """核对配置，并在取网关状态前执行显式要求的同步。"""
+    section = "网关"
+    try:
+        metadata = lineup.static_metadata(config, refresh=fix, readonly=not fix)
+        if render.is_current(config, metadata):
+            return Finding(section, "ok", "生成的配置与输入一致"), False
+        if fix:
+            synced = process.sync_config(config, metadata)
+            return Finding(section, "ok", "已重新生成网关配置"), synced.rewritten
+    except ClaudexError as error:
+        return Finding(section, "fail", error.message, error.fix), False
+    return (
+        Finding(
+            section,
+            "warn",
+            "生成的配置与输入不一致",
+            "运行 claudex doctor --fix 重新生成，或者启动一次 claudex",
+        ),
+        False,
+    )
+
+
 def _section_gateway(ctx: _Context) -> None:
     section = "网关"
-    config, status = ctx.config, ctx.status
-    if config is None or status is None:
+    if ctx.config is None:
         _add(ctx, section, "info", "无法读取配置，已跳过网关检查")
         return
+    configuration, rewritten = _gateway_config(ctx.config, fix=ctx.fix)
+    _prepare_gateway(ctx)
+    status = ctx.status
+    assert status is not None
+    if rewritten and status.healthy and ctx.deadline is None:
+        ctx.deadline = process.lineup_deadline(status.pid, rewritten=True)
     if status.binary is None:
         _add(
             ctx,
@@ -606,25 +647,60 @@ def _section_gateway(ctx: _Context) -> None:
             "info",
             f"网关未运行（端口 {status.port}）；依赖网关的各项仅作说明",
         )
-    # 不带 --fix 时不在线取 OpenRouter 目录，也不改写缓存
-    metadata = lineup.static_metadata(config, refresh=ctx.fix, readonly=not ctx.fix)
-    if render.is_current(config, metadata):
-        _add(ctx, section, "ok", "生成的配置与输入一致")
-    elif ctx.fix:
-        render.sync(config, metadata)
-        _add(ctx, section, "ok", "已重新生成网关配置")
-    else:
-        _add(
-            ctx,
-            section,
-            "warn",
-            "生成的配置与输入不一致",
-            "运行 claudex doctor --fix 重新生成，或者启动一次 claudex",
-        )
+    ctx.findings.append(configuration)
 
 
 # -----------------------------------------------------------------------------
 # 模型与 profile
+
+
+def _assess_models(
+    ctx: _Context, config: Config, found: lineup.Lineup
+) -> lineup.WaitDecision:
+    """同时核对各 profile 的位置和本轮凭据可用的订阅通道。"""
+    if found.credentials is None:
+        _read_credentials(ctx)
+    else:
+        ctx.credentials = found.credentials.files
+        ctx.credential_error = found.credentials.error
+    refs = {
+        ref
+        for profile in config.profiles.values()
+        for ref in (profile.main, *profile.tiers.values())
+    }
+    decision = lineup.assess_registration(config, found, refs)
+    incomplete = set(decision.incomplete_channels)
+    pending = decision.pending
+    if found.routable is not None:
+        required_sources = _default_sources(config)
+        if ctx.credentials is not None:
+            providers = {
+                provider
+                for entry in ctx.credentials
+                if isinstance(provider := entry.get("provider"), str)
+            }
+            pending |= any(
+                source.name in required_sources
+                and source.type in SUBSCRIPTION_TYPES
+                and source.type not in providers
+                for source in config.sources.values()
+            )
+        usable = {
+            entry.get("provider")
+            for entry in ctx.credentials or []
+            if isinstance(entry.get("provider"), str) and quota.credential_usable(entry)
+        }
+        for source in config.sources.values():
+            if source.type not in SUBSCRIPTION_TYPES or source.type not in usable:
+                continue
+            defined = found.defined.get(source.type)
+            if defined is None:
+                continue
+            if not defined:
+                incomplete.add(source.type)
+            if not defined & found.routable:
+                pending = True
+    return lineup.WaitDecision(pending, frozenset(incomplete))
 
 
 def _section_models(ctx: _Context) -> None:
@@ -633,9 +709,21 @@ def _section_models(ctx: _Context) -> None:
     if config is None:
         _add(ctx, section, "info", "无法读取配置，已跳过模型检查")
         return
-    found = lineup.build_lineup(
-        config, ctx.client, refresh=ctx.fix, readonly=not ctx.fix
-    )
+    pid = ctx.status.pid if ctx.status is not None else None
+    try:
+        with lineup.cold_route_scope(lambda: process.cold_route_proof(config, pid)):
+            found = lineup.wait_for_lineup(
+                config,
+                ctx.client,
+                deadline=ctx.deadline,
+                refresh=ctx.fix,
+                readonly=not ctx.fix,
+                assess=lambda current: _assess_models(ctx, config, current),
+            )
+    except GatewayError:
+        # 即使清单失败，仍单独报告此刻取得的凭据。
+        _read_credentials(ctx)
+        raise
     ctx.found = found
     if ctx.client is None:
         _add(ctx, section, "info", "网关未运行，清单仅取自缓存，未与网关核对")
@@ -662,6 +750,22 @@ def _section_models(ctx: _Context) -> None:
                 f"[models] 里的引用 {ref} 不在清单里",
                 "核对引用，或者删除这一节",
             )
+    refs = {
+        ref
+        for profile in config.profiles.values()
+        for ref in (profile.main, *profile.tiers.values())
+    }
+    refs.update(config.models)
+    for source in config.sources.values():
+        upstream_ids = (
+            source.models
+            if source.models is not None
+            else found.defined.get(source.type, ())
+        )
+        refs.update(f"{source.name}/{upstream}" for upstream in upstream_ids)
+    for ref in sorted(refs):
+        if problem := found.source_problem(config, ref):
+            _add(ctx, section, "warn", f"{ref}：{problem}", "核对网关来源配置与注册")
     _report_unusable(ctx, config, found)
     for model in (*found.models, *(item.model for item in found.unusable.values())):
         if model.behaves_as is not None:
@@ -808,7 +912,15 @@ def _check_slots(
     )
     for label, flag, ref in slots:
         unusable = found.unusable.get(ref)
-        if found.get(ref) is not None:
+        if problem := found.source_problem(config, ref):
+            _add(
+                ctx,
+                section,
+                "fail",
+                f"profile {name} {label} {ref}：{problem}",
+                "核对网关的来源配置与注册",
+            )
+        elif found.get(ref) is not None:
             _add(ctx, section, "ok", f"profile {name} {label}：{ref}")
         elif unusable is not None and unusable.source_absent:
             _add(ctx, section, "info", f"profile {name} {label} {ref}：{ABSENT_TEXT}")
@@ -875,7 +987,6 @@ def _section_claude(ctx: _Context) -> None:
     except ClaudexError as error:
         _add(ctx, section, "fail", error.message, error.fix)
     else:
-        version = "未知"
         try:
             result = subprocess.run(
                 [str(claude), "--version"],
@@ -884,14 +995,23 @@ def _section_claude(ctx: _Context) -> None:
                 timeout=VERSION_TIMEOUT,
                 check=False,
             )
-            version = (
-                result.stdout.strip().splitlines()[0]
-                if result.stdout.strip()
-                else "未知"
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            version = "未知"
-        _add(ctx, section, "ok", f"claude：{claude}，版本 {version}")
+        except OSError:
+            _add(ctx, section, "warn", f"claude：{claude}，无法执行版本查询")
+        except subprocess.TimeoutExpired:
+            _add(ctx, section, "warn", f"claude：{claude}，版本查询超时")
+        else:
+            if result.returncode:
+                _add(
+                    ctx,
+                    section,
+                    "warn",
+                    f"claude：{claude}，版本查询以退出码 {result.returncode} 结束",
+                )
+            elif not result.stdout.strip():
+                _add(ctx, section, "warn", f"claude：{claude}，版本查询没有输出")
+            else:
+                version = result.stdout.strip().splitlines()[0]
+                _add(ctx, section, "ok", f"claude：{claude}，版本 {version}")
     if ctx.config is None:
         return
     if ctx.config.renderer is None:
@@ -966,16 +1086,33 @@ def _section_view(ctx: _Context) -> None:
                 "运行 claudex doctor --fix 重建",
             )
     else:
-        _add(ctx, section, "ok", "视图目录里的链接都指向您的 Claude 配置")
+        _add(ctx, section, "ok", "视图目录里需要共享的链接均正常")
     main = view.main_claude_dir()
+    if state.independent_login:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"视图使用独立登录凭据 {current / view.CREDENTIALS_NAME}；"
+            "分离不表示登录失效",
+            f"claudex 的登录目录是 {current}，普通会话的登录目录是 {main}。"
+            "请在需要登录的会话中完成登录。",
+        )
+    for name in state.shared_runtime:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"视图里的 {name} 仍与主配置共享，下次正常启动时将解除视图中的共享链接",
+        )
+    for name in state.foreign_runtime:
+        _add(ctx, section, "warn", f"视图里的 {name} 指向其他位置，未改动")
     for item in state.stranded:
         handling = (
             f"比较 {current / item.name} 与 {main / item.name}，"
             f"将需要保留的内容放入后者，再删除 {current / item.name}；"
             "下次启动时将重新建立链接"
         )
-        if item.name in LOGIN_FILES:
-            handling += "；这是登录凭据，以能够登录的一份为准"
         _add(
             ctx,
             section,
@@ -1071,20 +1208,20 @@ def run(config_path: Path, *, fix: bool) -> list[Finding]:
         为真时修复设计 §9 列出的几类确定的问题。
     """
     ctx = _Context(config_path, fix)
-    for name, check in _SECTIONS:
-        count = len(ctx.findings)
-        try:
-            if name == "key 与登录":
-                _prepare_gateway(ctx)
-            check(ctx)
-        except Exception as error:  # noqa: BLE001  一节出错不影响其余各节
-            _add(
-                ctx,
-                name,
-                "fail",
-                f"本节出错：{type(error).__name__}：{error}",
-                "请将这条输出报告给维护者",
-            )
-        if len(ctx.findings) == count:
-            _add(ctx, name, "info", "没有可报告的内容")
-    return ctx.findings
+    with lineup.catalog_scope():
+        for name, check in (*_SECTIONS, ("key 与登录", _section_credentials)):
+            try:
+                check(ctx)
+            except Exception as error:  # noqa: BLE001  一节出错不影响其余各节
+                _add(
+                    ctx,
+                    name,
+                    "fail",
+                    f"本节出错：{type(error).__name__}：{error}",
+                    "请将这条输出报告给维护者",
+                )
+    order = {name: index for index, (name, _) in enumerate(_SECTIONS)}
+    reported = {finding.section for finding in ctx.findings}
+    for name in order.keys() - reported:
+        _add(ctx, name, "info", "没有可报告的内容")
+    return sorted(ctx.findings, key=lambda finding: order[finding.section])

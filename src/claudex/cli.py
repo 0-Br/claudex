@@ -7,6 +7,7 @@ claudex 只在完全认得输入时才启动会话：第一个参数是命令名
 """
 
 import difflib
+import http.client
 import json
 import subprocess
 import sys
@@ -112,6 +113,14 @@ def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[
     return positional, flags
 
 
+def _only_flags(args: Sequence[str], allowed: Sequence[str] = ()) -> set[str]:
+    """解析不接受位置参数的命令。"""
+    positional, flags = _flags(args, allowed)
+    if positional:
+        raise UsageError(f"此命令不接受位置参数 {positional[0]!r}")
+    return flags
+
+
 def _config() -> Config:
     return load_config(paths.config_file())
 
@@ -192,8 +201,7 @@ def _launch(args: list[str]) -> int:
     selection = launch.resolve_selection(
         config, profile=profile, model=model, overrides=overrides, all_ref=all_ref
     )
-    # 会话里回车保存的主模型在确定这一次的主模型之前读出并归属，刚保存的选择在这一次
-    # 就生效（设计 1.5）
+    # 启动前只读取会话保存的候选，归属与记录须等到在线核实之后。
     saved = launch.absorb_from_view(config)
     selection = launch.use_remembered(config, selection)
     launch.launch(
@@ -212,7 +220,7 @@ def _launch(args: list[str]) -> int:
 
 
 def _init(args: list[str]) -> int:
-    _flags(args, ())
+    _only_flags(args)
     created: list[Path] = []
     for directory in (paths.config_dir(), paths.data_dir(), paths.auth_dir()):
         created.extend(_private_dir(directory))
@@ -292,14 +300,29 @@ def _models(args: list[str]) -> int:
                 "--upstream 需要一个来源名", "写成 claudex models <来源名> --upstream"
             )
         return _upstream_models(config, source_name, as_json="--json" in flags)
-    status = process.status(config)
+    status, deadline = process.query_status(config)
     client = None
     if status.healthy:
         client = GatewayClient(
             config.port, keys.read_client_key(), keys.read_management_key()
         )
-    found = lineup.build_lineup(config, client, refresh="--refresh" in flags)
     chosen = config.profiles[profile_name]
+    refs = tuple(
+        ref
+        for ref in (chosen.main, *chosen.tiers.values())
+        if source_name in (None, ref.split("/", 1)[0])
+    )
+    with lineup.cold_route_scope(lambda: process.cold_route_proof(config, status.pid)):
+        found = lineup.wait_for_lineup(
+            config,
+            client,
+            deadline=deadline,
+            refresh="--refresh" in flags,
+            assess=lambda current: lineup.assess_registration(config, current, refs),
+        )
+    for ref in dict.fromkeys(refs):
+        if problem := found.source_problem(config, ref):
+            note(f"claudex：{ref}：{problem}")
     try:
         record = profiles.read().get(profile_name)
     except profiles.RecordsError as error:
@@ -312,6 +335,14 @@ def _models(args: list[str]) -> int:
         for item in found.unusable.values()
         if source_name in (None, item.model.source)
     ]
+    missing = [
+        ref for ref in found.missing if source_name in (None, ref.split("/", 1)[0])
+    ]
+    origins: dict[str, lineup.Origin] = {
+        name: origin
+        for name, origin in found.origins.items()
+        if source_name in (None, name)
+    }
     if "--json" in flags:
         entries: list[tuple[lineup.Model, lineup.Unusable | None]] = [
             (m, None) for m in models
@@ -321,8 +352,8 @@ def _models(args: list[str]) -> int:
             "gateway": "running" if status.healthy else "not_running",
             "profile": profile_name,
             "remembered_main": remembered,
-            "origins": dict(found.origins),
-            "missing": list(found.missing),
+            "origins": origins,
+            "missing": missing,
             "models": [
                 {
                     "ref": m.ref,
@@ -353,10 +384,9 @@ def _models(args: list[str]) -> int:
         emit(f"  {tier} 级别：{chosen.tiers[tier]}")
     if chosen.menu:
         emit(f"  menu：{'、'.join(chosen.menu)}")
-    for source in config.sources.values():
-        if source_name not in (None, source.name):
-            continue
-        origin = lineup.origin_text(source.type, found.origins[source.name])
+    for name, source_origin in origins.items():
+        source = config.sources[name]
+        origin = lineup.origin_text(source.type, source_origin)
         data = f"：{origin}" if origin is not None else ""
         emit(f"来源 {source.name}（类型 {source.type}）{data}")
         # 模型一行以两个空格加模型引用起头，补全脚本按这个形状抽取模型引用
@@ -387,7 +417,7 @@ def _models(args: list[str]) -> int:
             if roles:
                 parts.append(roles)
             emit("  ".join(parts))
-    for ref in found.missing:
+    for ref in missing:
         emit(f"[!] {ref} 不在网关的清单里")
     return 0
 
@@ -417,7 +447,12 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     except urllib.error.HTTPError as error:
         error.close()
         raise GatewayError(f"上游 {url} 返回状态码 {error.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (
+        urllib.error.URLError,
+        OSError,
+        ValueError,
+        http.client.IncompleteRead,
+    ) as error:
         raise GatewayError(f"请求上游 {url} 失败：{error}") from None
     data = (
         cast("dict[str, object]", payload).get("data")
@@ -527,7 +562,7 @@ def _login(args: list[str]) -> int:
         raise GatewayError(
             f"网关的二进制 {link} 不存在", "运行 claudex gateway install"
         )
-    render.sync(config, lineup.static_metadata(config))
+    process.sync_config(config, lineup.static_metadata(config))
     command = [
         str(link),
         "-config",
@@ -556,14 +591,14 @@ def _gateway(args: list[str]) -> int:
         raise UsageError("用法：claudex gateway start|stop|restart|status|install")
     action, rest = args[0], args[1:]
     if action == "start":
-        _flags(rest, ())
+        _only_flags(rest)
         config = _config()
         running = process.ensure_running(config, lineup.static_metadata(config))
         state = "已启动" if running.started else "已在运行"
         emit(f"网关{state}，端口 {running.port}")
         return 0
     if action in ("stop", "restart"):
-        _positional, flags = _flags(rest, ("--yes",))
+        flags = _only_flags(rest, ("--yes",))
         config = _config()
         if not _confirm("此操作会中断正在经网关通信的会话。是否继续？", flags):
             note("claudex：已取消")
@@ -580,7 +615,7 @@ def _gateway(args: list[str]) -> int:
             emit(f"网关已启动，端口 {running.port}")
         return 0
     if action == "status":
-        _flags(rest, ())
+        _only_flags(rest)
         config = _config()
         status = process.status(config)
         emit(f"二进制：{status.binary or '未安装'}")
@@ -654,7 +689,7 @@ def _window_text(window: quota.QuotaWindow, read_at: int | None) -> str:
 
 
 def _quota(args: list[str]) -> int:
-    _positional, flags = _flags(args, ("--refresh", "--json"))
+    flags = _only_flags(args, ("--refresh", "--json"))
     config = _config()
     snapshot = quota.load_cache()
     stale = snapshot is None or time.time() - snapshot.written_at > quota.CACHE_MAX_AGE
@@ -692,7 +727,7 @@ def _quota(args: list[str]) -> int:
 
 
 def _doctor(args: list[str]) -> int:
-    _positional, flags = _flags(args, ("--fix", "--json"))
+    flags = _only_flags(args, ("--fix", "--json"))
     findings = doctor.run(paths.config_file(), fix="--fix" in flags)
     if "--json" in flags:
         emit(json.dumps([asdict(f) for f in findings], ensure_ascii=False, indent=2))
@@ -719,7 +754,7 @@ def _probe(args: list[str]) -> int:
         if result.error is not None:
             emit(f"  {result.error}")
             continue
-        emit(f"  工具调用：{_yes_no(result.tools)}")
+        emit(f"  工具声明：{_yes_no(result.tools)}")
         if result.efforts:
             texts = " ".join(
                 f"{level}：{_yes_no(ok)}" for level, ok in result.efforts.items()
@@ -748,13 +783,13 @@ def _completion(args: list[str]) -> int:
 
 
 def _version(args: list[str]) -> int:
-    _flags(args, ())
+    _only_flags(args)
     emit(f"claudex {__version__}")
     return 0
 
 
 def _help(args: list[str]) -> int:
-    del args
+    _only_flags(args)
     emit("用法：")
     emit("  claudex [启动选项] [-- <交给 claude 的参数>]")
     emit("  claudex <命令> [参数]")

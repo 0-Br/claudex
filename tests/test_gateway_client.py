@@ -90,6 +90,45 @@ def test_credentials(port: int) -> None:
     assert files[0]["provider"] == "codex"
 
 
+def test_registered_model_ids_encode_name_and_omit_query_from_log(
+    port: int,
+    fake_gateway: FakeGateway,
+) -> None:
+    name = "fake credential +?#.json"
+    fake_gateway.set_data({"registrations": {name: ["model-a", "model-b"]}})
+    client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
+    assert client.registered_model_ids(name) == {"model-a", "model-b"}
+    assert client.registered_model_ids("not-registered.json") == frozenset()
+    logged = fake_gateway.requests()[-2:]
+    assert [request["path"] for request in logged] == [
+        "/v8/management/credentials/models"
+    ] * 2
+    assert all(
+        name not in str(request) and "name=" not in str(request) for request in logged
+    )
+
+
+@pytest.mark.parametrize("status", [200, 401])
+def test_registry_failure_does_not_expose_name_query_or_body(
+    fake_services: FakeServices,
+    status: int,
+) -> None:
+    name = "fake credential +?#.json"
+    marker = "fake-response-marker"
+    service = fake_services.openrouter
+    service.reply(
+        "GET", "/v8/management/credentials/models", {"error": marker}, status=status
+    )
+    port = int(service.url.rsplit(":", 1)[1])
+    with pytest.raises(GatewayError) as caught:
+        GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY).registered_model_ids(name)
+    text = str(caught.value)
+    assert name not in text
+    assert "name=" not in text
+    assert marker not in text
+    _assert_no_keys(caught.value)
+
+
 def test_api_call(port: int) -> None:
     client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
     status, body = client.api_call(
@@ -149,6 +188,17 @@ def test_not_listening() -> None:
 def test_models_status(port: int) -> None:
     assert GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY).models_status() == 200
     assert GatewayClient(port, "c" * 64, MANAGEMENT_KEY).models_status() == 401
+
+
+def test_models_status_does_not_treat_short_body_as_not_listening(
+    fake_services: FakeServices,
+) -> None:
+    service = fake_services.openrouter
+    service.reply_truncated("GET", "/v1/models", b'{"data": [')
+    port = int(service.url.rsplit(":", 1)[1])
+    with pytest.raises(GatewayError):
+        GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY).models_status()
+    assert [r.path for r in service.requests] == ["/v1/models"]
 
 
 def test_ignores_proxy_environment(port: int, monkeypatch: pytest.MonkeyPatch) -> None:

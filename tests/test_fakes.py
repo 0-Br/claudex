@@ -131,8 +131,10 @@ DATA: dict[str, object] = {
 
 
 @pytest.fixture
-def running(fake_gateway: FakeGateway, roots: Roots) -> Iterator[tuple[int, Path]]:
-    """以一份 v8 配置启动假网关，返回端口与配置文件；用例结束时结束进程。"""
+def running(
+    fake_gateway: FakeGateway, roots: Roots, request: pytest.FixtureRequest
+) -> Iterator[tuple[int, Path]]:
+    """启动假网关，返回端口与配置文件；可经间接参数传入启动序列。"""
     port = free_port()
     config_file = paths.gateway_config_file()
     document = v8_config(
@@ -143,7 +145,8 @@ def running(fake_gateway: FakeGateway, roots: Roots) -> Iterator[tuple[int, Path
         generic={"or": ["vendor/model-c"]},
     )
     _write_yaml(config_file, document)
-    fake_gateway.set_data(DATA)
+    startup: object = getattr(request, "param", None)
+    fake_gateway.set_data(DATA if startup is None else {**DATA, "startup": startup})
     env = {**os.environ, "WRITABLE_PATH": str(roots.state)}
     process = subprocess.Popen(
         [str(fake_gateway.binary), "-config", str(config_file)],
@@ -212,6 +215,24 @@ def test_inherited_variables_cleared() -> None:
 def test_claude_is_the_fake(fake_claude: FakeClaude, tmp_path: Path) -> None:
     assert os.environ["CLAUDEX_CLAUDE_BIN"] == str(fake_claude.path)
     assert fake_claude.path.is_relative_to(tmp_path)
+
+
+def test_fake_claude_records_auth_presence_without_environment_values(
+    fake_claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "irrelevant-environment-placeholder"
+    token = "test-auth-token-placeholder"
+    monkeypatch.setenv("UNRELATED_TEST_VALUE", marker)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", token)
+    result = subprocess.run(
+        [str(fake_claude.path)], capture_output=True, timeout=10, check=False
+    )
+    assert result.returncode == 0
+    raw = fake_claude.record_file.read_text(encoding="utf-8")
+    if marker in raw or token in raw:
+        pytest.fail("假客户端记录了不应落盘的合成环境变量值", pytrace=False)
+    (record,) = fake_claude.runs()
+    assert record["cleared_env_present"] == ["ANTHROPIC_AUTH_TOKEN"]
 
 
 def test_roots_are_temporary(roots: Roots, tmp_path: Path) -> None:
@@ -346,6 +367,84 @@ def test_models_lists_routable(running: tuple[int, Path]) -> None:
     ids = {entry["id"] for entry in payload["data"]}
     assert {"or/vendor-model-c", "vendor-model-c", "model-a", "model-g"} <= ids
     assert "model-b" not in ids
+
+
+@pytest.mark.parametrize(
+    "running",
+    [
+        {
+            "/v1/models": [
+                {"object": "list", "data": []},
+                {"object": "list", "data": [{"id": "model-a", "object": "model"}]},
+            ],
+        },
+    ],
+    indirect=True,
+)
+def test_startup_models_advance_from_health_to_full_list(
+    running: tuple[int, Path], fake_gateway: FakeGateway
+) -> None:
+    port, _config = running
+    path = "/v1/models"
+    # 夹具的健康检查已经接收首份 HTTP 200，首次读取清单时应得到第二份应答。
+    assert _client(port, path) == (
+        200,
+        {"object": "list", "data": [{"id": "model-a", "object": "model"}]},
+    )
+    status, payload = _client(port, path)
+    assert status == 200
+    assert isinstance(payload, dict)
+    assert {entry["id"] for entry in payload["data"]} >= {"model-a", "model-g"}
+    request = {"method": "GET", "path": path, "auth": "client", "body": None}
+    assert fake_gateway.requests()[1:] == [request, request, request]
+
+
+def test_startup_requests_advance_independently_by_path(
+    running: tuple[int, Path], fake_gateway: FakeGateway
+) -> None:
+    port, _config = running
+    models_path = "/v1/models"
+    definitions_path = "/v8/management/routing/model-definitions/codex"
+    empty_models = {"object": "list", "data": []}
+    partial_models = {"object": "list", "data": [{"id": "model-a", "object": "model"}]}
+    empty_definitions = {"channel": "codex", "models": []}
+    normal_definitions = _management(port, definitions_path)
+    fake_gateway.set_data(
+        {
+            **DATA,
+            "startup": {
+                models_path: [empty_models, partial_models],
+                definitions_path: [empty_definitions],
+            },
+        }
+    )
+    assert _client(port, models_path) == (200, empty_models)
+    assert _management(port, definitions_path) == (200, empty_definitions)
+    assert _client(port, models_path) == (200, partial_models)
+    assert _management(port, definitions_path) == normal_definitions
+
+
+def test_startup_rejects_unauthorized_requests_without_advancing(
+    running: tuple[int, Path], fake_gateway: FakeGateway
+) -> None:
+    port, _config = running
+    models_path = "/v1/models"
+    definitions_path = "/v8/management/routing/model-definitions/codex"
+    empty_models = {"object": "list", "data": []}
+    empty_definitions = {"channel": "codex", "models": []}
+    fake_gateway.set_data(
+        {
+            **DATA,
+            "startup": {
+                models_path: [empty_models],
+                definitions_path: [empty_definitions],
+            },
+        }
+    )
+    assert _management(port, models_path)[0] == 401
+    assert _client(port, models_path) == (200, empty_models)
+    assert _client(port, definitions_path)[0] == 401
+    assert _management(port, definitions_path) == (200, empty_definitions)
 
 
 def test_model_definitions_shape(running: tuple[int, Path]) -> None:

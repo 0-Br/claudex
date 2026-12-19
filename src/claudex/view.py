@@ -1,9 +1,8 @@
 """使用者的 Claude 配置的定位，以及视图目录的同步（设计 §12）。
 
-claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向一个视图目录：其中除用户设置之外都是指向
-使用者配置（主配置目录）的链接，用户设置 `settings.json` 由 claudex 写出，内容是主
-设置的底稿叠加 claudex 一侧的改动。claudex 对使用者的配置只有一种写入：把视图目录
-里不是链接的条目并入主配置，并入不覆盖已有的内容；主设置任何时候都不写。
+claudex 的会话以 `CLAUDE_CONFIG_DIR` 指向视图目录。用户设置取主设置底稿叠加视图
+一侧的改动，其余普通条目以链接共享。独立登录文件和两侧各自维护的运行文件不并入
+主配置。并入普通条目不覆盖已有的内容；主设置任何时候都不写。
 
 同步在视图目录的一把文件锁之下进行：并入不是链接的条目，建立、改正与删去链接，
 算出设置的差异与冲突，先写 `settings.json`，再写 `settings.synced.json`。设置的三步
@@ -33,6 +32,7 @@ type StrandedReason = Literal[
     "file_exists", "dir_conflict", "cross_device", "link_failed"
 ]
 type Document = dict[str, object]
+type _FileKind = Literal["private", "shared", "foreign", "missing"]
 
 MAIN_DIR_ENV = "CLAUDEX_MAIN_CLAUDE_DIR"
 MAIN_JSON_ENV = "CLAUDEX_MAIN_CLAUDE_JSON"
@@ -45,6 +45,9 @@ CLAUDE_JSON_NAME = ".claude.json"
 SETTINGS_FILE_MODE = 0o600
 # 视图目录里由 claudex 自己写的两个文件
 OWN_FILES: tuple[str, ...] = (SETTINGS_NAME, SYNCED_NAME)
+CREDENTIALS_NAME = ".credentials.json"
+_RUNTIME_FILES = (".last-update-result.json", "mcp-needs-auth-cache.json")
+_SPECIAL_FILES = (CREDENTIALS_NAME, *_RUNTIME_FILES)
 # 主设置的底稿去掉的键（另有 env 里以 ANTHROPIC_ 开头的变量）
 DROPPED_KEYS: tuple[str, ...] = (
     "model",
@@ -111,12 +114,16 @@ class ViewState:
 
     `broken` 是缺失或指错的链接的名字，其中包括可以并入、下一次启动会换成链接的
     不是链接的条目；`stranded` 是并不进主配置的条目；`changes` 是 claudex 一侧的设置
-    相对上一次底稿的差异。
+    相对上一次底稿的差异。`independent_login` 只说明视图里的登录文件是独立条目；
+    `shared_runtime` 和 `foreign_runtime` 分别列出仍指向主配置及指向其他位置的运行文件。
     """
 
     broken: tuple[str, ...]
     stranded: tuple[Stranded, ...]
     changes: tuple[Change, ...]
+    independent_login: bool = False
+    shared_runtime: tuple[str, ...] = ()
+    foreign_runtime: tuple[str, ...] = ()
 
 
 # -----------------------------------------------------------------------------
@@ -479,13 +486,36 @@ def _merge_target(name: str, main: Path, companion: Path) -> Path:
 # 链接
 
 
-def _desired_links(main: Path, companion: Path) -> dict[str, Path]:
-    """视图目录里应有的链接：名字 → 指向的位置（都是解析之后的路径）。"""
+def _file_kind(path: Path, main: Path) -> _FileKind:
+    """只比较链接所指的目录与文件名，不读取特殊文件的内容。"""
+    if not path.is_symlink():
+        return "private" if os.path.lexists(path) else "missing"
+    try:
+        target = path.parent / path.readlink()
+        if target.name == path.name and target.parent.resolve(strict=True) == main:
+            return "shared"
+    except (OSError, RuntimeError):
+        # 无法确认的链接保留原状，尤其不能当成应解除的旧共享链接。
+        return "foreign"
+    return "foreign"
+
+
+def _special_kinds(view: Path, main: Path) -> dict[str, _FileKind]:
+    """同步、检查和修复共用的特殊文件分类。"""
+    return {name: _file_kind(view / name, main) for name in _SPECIAL_FILES}
+
+
+def _desired_links(
+    main: Path, companion: Path, special: dict[str, _FileKind]
+) -> dict[str, Path]:
+    """列出需要通用链接管理的条目；已共享或独立的登录文件不重建。"""
     companion_inside = companion.parent.resolve() == main
     desired: dict[str, Path] = {}
     for item in main.iterdir():
         name = item.name
-        if name in OWN_FILES:
+        if name in OWN_FILES or name in _RUNTIME_FILES:
+            continue
+        if name == CREDENTIALS_NAME and special[name] in ("private", "shared"):
             continue
         if name == CLAUDE_JSON_NAME and not companion_inside:
             continue
@@ -525,7 +555,11 @@ def _fix_links(
         linked.append(name)
     if remove_stale:
         for item in sorted(view.iterdir()):
-            if item.is_symlink() and item.name not in desired:
+            if (
+                item.is_symlink()
+                and item.name not in desired
+                and item.name not in _SPECIAL_FILES
+            ):
                 item.unlink()
                 removed.append(item.name)
     return linked, removed, failed
@@ -668,16 +702,22 @@ def sync(
         merged: list[str] = []
         stranded: list[Stranded] = []
         for entry in sorted(view.iterdir()):
-            if entry.is_symlink() or entry.name in OWN_FILES:
+            if entry.is_symlink() or entry.name in (*OWN_FILES, *_SPECIAL_FILES):
                 continue
             reason = _merge_entry(entry, _merge_target(entry.name, main, companion))
             if reason is None:
                 merged.append(entry.name)
             else:
                 stranded.append(Stranded(entry.name, reason))
+        special = _special_kinds(view, main)
         linked, removed, failed = _fix_links(
-            view, _desired_links(main, companion), remove_stale=True
+            view, _desired_links(main, companion, special), remove_stale=True
         )
+        for name in _RUNTIME_FILES:
+            path = view / name
+            if special[name] == "shared" and _file_kind(path, main) == "shared":
+                path.unlink(missing_ok=True)
+                removed.append(name)
         if before_rewrite is not None:
             before_rewrite(_saved_model_in(view))
         dropped, reset = _sync_settings(view, base)
@@ -695,7 +735,8 @@ def inspect() -> ViewState:
     """视图目录的现状；只读，不改动任何文件。"""
     main, companion = _check_locations()
     view = view_dir()
-    desired = _desired_links(main, companion)
+    special = _special_kinds(view, main)
+    desired = _desired_links(main, companion, special)
     broken: list[str] = []
     stranded: list[Stranded] = []
     for name, target in sorted(desired.items()):
@@ -703,7 +744,7 @@ def inspect() -> ViewState:
             broken.append(name)
     if view.is_dir():
         for entry in sorted(view.iterdir()):
-            if entry.is_symlink() or entry.name in OWN_FILES:
+            if entry.is_symlink() or entry.name in (*OWN_FILES, *_SPECIAL_FILES):
                 continue
             target = _merge_target(entry.name, main, companion)
             if entry.is_dir():
@@ -719,7 +760,18 @@ def inspect() -> ViewState:
             elif entry.name not in broken:
                 broken.append(entry.name)
     changes, _reset = _claudex_changes(view) if view.is_dir() else ((), False)
-    return ViewState(tuple(broken), tuple(stranded), changes)
+    return ViewState(
+        tuple(broken),
+        tuple(stranded),
+        changes,
+        independent_login=special[CREDENTIALS_NAME] == "private",
+        shared_runtime=tuple(
+            name for name in _RUNTIME_FILES if special[name] == "shared"
+        ),
+        foreign_runtime=tuple(
+            name for name in _RUNTIME_FILES if special[name] == "foreign"
+        ),
+    )
 
 
 def _saved_model_in(view: Path) -> str | None:
@@ -820,7 +872,8 @@ def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:
     view = view_dir()
     with _locked(view, lock_timeout):
         paths.ensure_private_dir(view)
+        special = _special_kinds(view, main)
         linked, _removed, _failed = _fix_links(
-            view, _desired_links(main, companion), remove_stale=False
+            view, _desired_links(main, companion, special), remove_stale=False
         )
     return tuple(linked)

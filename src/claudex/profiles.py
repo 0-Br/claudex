@@ -23,9 +23,9 @@ from claudex.config import (
     Profile,
     Source,
     excluded_by,
+    gateway_id_for,
     parse_ref,
 )
-from claudex.lineup import gateway_id_for
 from claudex.output import ConfigError, LaunchError
 
 FILE_MODE = 0o600

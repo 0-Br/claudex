@@ -33,7 +33,7 @@ claudex 的来源分为两类：订阅来源（Codex、Antigravity）经网关�
 4. Codex 的 Fast 是 Responses 请求顶层的 `service_tier: "priority"`，只对落到 Codex 后端的请求有效，响应里没有可见的确认信号。GPT-6.2 Sol 不在官方 2026-11-08 的 Fast 名单上，2026-12-05 的交替测速里却明显提速；Antigravity 的执行器没有服务档字段，没有对应 Fast 的档位（§5“Codex 的 Fast 与其他来源的服务档”）。
 5. claudex 的参考费用按 OpenRouter 目录条目的单价折算，目录缓存只保存输入、输出、缓存读、缓存写四项单价，不采集长上下文与时段的覆盖价；订阅来源按各家的额度口径扣量，`:floor` 一类路由落到的端点单价也可能不同，所以费用只是估算（§6.1“OpenRouter 的单价与 claudex 的参考费用”）。
 6. OpenRouter 的 `:floor` 在 2026-09-24 的实测里没有落到端点视图里最便宜的端点，成因未核实；顶层视图的代表价随 top provider 漂移（§7“OpenRouter 的路由与价格视图”）。
-7. 以 ChatGPT 登录的 Codex 不适用 OpenAI API 对超过 272K 输入的长上下文乘数；Fast 对订阅内含额度按 2.5 倍、对购买的 credits 按 2 倍扣量（§6.2“Codex：订阅扣量、credits 与 Fast”）。
+7. Codex 的 Fast 倍率取决于型号、计划和支付方式。订阅扣量与 API 标价是两种口径，不能用状态栏的参考费用推算剩余额度（§6.2“Codex：订阅扣量、credits 与 Fast”）。
 
 ## 2. 来源的两类与接口的形态
 
@@ -291,6 +291,8 @@ ChatGPT 后端对 `service_tier: priority` 一律不报错，但是据第三方�
 
 ### 5.2 支持的型号与官方的提速口径
 
+官方速度页将 Fast 概括为 1.5 倍速度、消耗更多用量，在 Codex 中点名 GPT-6.3 Astra 与 GPT-6.2 Sol，并指向定价表查看完整列表。该数字不代表经过网关的实测吞吐率，也不表示包括工具等待在内的会话耗时会按相同比例缩短（官方文档，2026-12-19；来源 33）。
+
 2026-11-08 的 speed 文档原文是“Fast mode speeds up supported models, including GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Astra, GPT-6 Sol, and GPT-6 Luna, where available. For GPT-5.6, the speed increase is 1.5x.”；在 Codex 里以 `/fast` 切换，配置写法是“`service_tier = "fast"` plus `[features].fast_mode = true` in `config.toml`”（官方文档，2026-11-08；来源 20）。早先的口径各有一句：2026-09-24 的原文是“For GPT-5.6, GPT-5.5, and GPT-5.4, Fast mode increases model speed by 1.5x.”；2026-10-05 列出的支持型号是 GPT-6.1 Sol、GPT-6 Astra、GPT-6 Sol 与 GPT-6 Luna，没有 GPT-6.1 Terra，并写明 GPT-6.1 Sol 的 Ultrafast“is coming later”（官方文档，2026-09-24 与 2026-10-05；来源 20）。<!-- punct-ok: 逐字引文里的半角直引号 -->
 
 Codex 客户端目录里十个型号的 `additional_speed_tiers` 都只有 `["fast"]`，`service_tiers` 只有一项，id 是 `priority`、名字是 Fast，没有 `ultrafast` 这一档（实测，2026-11-08，`client_version` 0.167.0；来源 6）。各型号 Fast 一项的描述是：
@@ -325,7 +327,7 @@ CLIProxyAPI v8.1.8 的 Antigravity 执行器（四份源文件）里没有服务
 
 OpenRouter 的 `GET /api/v1/models` 的 `pricing.*` 是每 token 美元数的字符串（官方文档，2026-11-09；来源 10）；目录的 `pricing.overrides` 可以包含长上下文价（`min_prompt_tokens`）与时段价（`utc_start`、`utc_end`、`utc_days`），例如 OpenAI 各款在输入超过 272000 token 时输入、缓存读、缓存写为两倍、输出为 1.5 倍（官方文档，2026-11-09；来源 10）。
 
-claudex 的目录缓存只保存 `pricing` 里的四项单价：`prompt`、`completion`、`input_cache_read` 与 `input_cache_write`；前两项缺一项时这个条目没有单价，缓存的两项可以缺。状态栏结算一次响应时，输入、输出、缓存读与缓存写的 token 各按对应的单价计入，缓存读或缓存写的单价缺失时按输入的单价计算。目录里的长上下文与时段的覆盖价不采集（源码，2026-12-07，claudex 0.5.1；来源 30）。
+`pricing` 中的 `prompt`、`completion`、`input_cache_read` 和 `input_cache_write` 分别对应普通输入、输出、缓存读和缓存写。claudex 分别读取有限且非负的报价，保留明确的零价。某项用量没有对应报价时，只估算其余可计的部分。目录里的长上下文与时段覆盖价不参与估算（源码，2026-12-19；来源 34）。
 
 所以 claudex 的参考费用是估算，与实际花费的差别来自下面几层：
 
@@ -344,11 +346,16 @@ credits 对美元的价格，个人计划的页面没有给出：Codex 定价页
 
 长上下文的乘数：OpenAI API 对超过 272000 输入 token 的请求，整个请求按 2 倍的输入价与缓存价、1.5 倍的输出价计费（§9.6“OpenAI API 的价格”）。以 ChatGPT 登录的 Codex 不适用这个乘数：企业美元费率卡写“When you use Codex signed in with ChatGPT, no long-context multiplier applies to any Codex model, including requests above 272K input tokens.”；个人计划的 Codex 定价页只点名 GPT-6.1 Sol，原文“GPT-6.1 Sol usage drawn from your subscription has no long-context surcharge in Codex or ChatGPT Work.”（官方文档，2026-11-09；来源 20、23）。2026-09-05 读到的企业费率卡只单列“GPT-6 Astra — Codex long-context exception”（官方文档，2026-09-05；来源 23）。由此，经订阅通道的长输入按基础价折算的等价花费不是下限（推断，依据是上面的原文）。
 
-Fast 的扣量分为两种。speed 文档原文“For supported models, Fast mode uses included subscription limits at 2.5x the Standard rate. Purchased credits and Enterprise pay-as-you-go usage are billed at 2x the Standard rate.”，Codex 定价页用一张表给出同样的两个倍率，并写“Credit prices alone don't determine included subscription usage”（官方文档，2026-11-09；来源 20）。所以内含额度用完之前 Fast 按 2.5 倍消耗内含额度，用完之后按 2 倍扣除购买的 credits（推断，依据是上面两段原文）。Ultrafast 对内含额度按 8 倍、对购买的 credits 按 6 倍扣量（官方文档，2026-11-09；来源 20）。
+以 ChatGPT 登录时，定价页按同一型号的 Standard 档列出 Fast 倍率。ChatGPT Business 有限时例外：截至 2026-12-31，Fast 按 Standard 费率计。使用 API key 时适用 API 定价，不套用此表（官方文档，2026-12-19；来源 33）。
 
-早先读到的扣量口径：2026-09-24 是“For GPT-6 Astra, GPT-6 Sol, and GPT-6 Luna, Fast mode consumes credits at 2.5x the Standard rate where available.”与“GPT-5.6 and GPT-5.5 consume credits at 2.5x the Standard rate; GPT-5.4 consumes credits at 2x the Standard rate.”，并写 Fast 更快消耗订阅内含额度，没有给出窗口百分比的换算；2026-10-05 已改为与现行相同的两个倍率（官方文档，2026-09-24 与 2026-10-05；来源 20）。2026-09-15 读到的企业 token 计价费率卡同样标 Fast 2.5 倍，但企业按 token 计价，不能外推到个人计划的窗口扣量（官方文档，2026-09-15；来源 23）。
+| Fast 型号 | 订阅内含额度 | 购买的 credits 或 Enterprise 按量付费 |
+| --- | --- | --- |
+| GPT-6.3 Astra、GPT-6.2 Astra、GPT-6.2 Sol | 2 倍 | 2 倍 |
+| GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra、GPT-6 Sol、GPT-6 Luna | 2.5 倍 | 2 倍 |
 
-Fast 对窗口百分比的实际扣量倍率没有实测；补证的做法是使用约 5 万 token 输入、固定输出长度的合成负载，经网关对同一 Codex 型号交替发送标准与 Fast 请求，每组累计至少 5 个百分点，读取用量接口里 `used_percent` 的增量之比，代价约为周额度的 10% 以上、约一小时。用量接口的形状见调研档案“CLIProxyAPI v8：claudex 用到的配置与接口”§8.1“Codex 的用量接口”。
+Ultrafast 使用另一张表。GPT-6.2 Astra 与 Sol 的内含额度按 6 倍计，符合条件的购买额度和企业按量付费截至 2027-02-28 按 3 倍计，自太平洋时间 2027-03-01 起按 6 倍计。GPT-6 Astra 与 GPT-6.1 Sol 的两列分别为 8 倍与 6 倍。表中列有费率不代表某个账户可以使用该档（官方文档，2026-12-19；来源 33）。
+
+经网关使用 Fast 时，订阅窗口百分比的实际扣量倍率未核实。测速只比较生成速率，不能代替同一型号、同等负载下的额度对照。用量接口的形状见调研档案“CLIProxyAPI v8：claudex 用到的配置与接口”§8.1“Codex 的用量接口”。
 
 ### 6.3 DeepSeek 与并行智算云
 
@@ -643,3 +650,5 @@ GPT-5.6 Sol 的模型页在 2026-12-07 同样给出 5／0.5／30，并写“Prom
 30. 源码：claudex 0.5.1 的 `src/claudex/lineup.py`（`_parse_price`、`_catalog_from_cache`、`RESERVE_DEFAULT`）与 `src/claudex/statusline.py`（`_response_cost`），以及 README 第 5.3、7 节，2026-12-07。
 31. 项目负责人确认：Codex 通道档位幅度的结论是“幅度小、方向一致”，2026-09-29。
 32. 实测：一份在 2026-10-13T09:11:47Z 抓取的 OpenRouter 公开目录的缓存，`jq` 读各 slug 的 `pricing`，2026-11-09；缓存不随仓库保存，读数以本档案为准。
+33. 官方文档：`https://learn.chatgpt.com/docs/agent-configuration/speed` 的 Fast 与 Ultrafast 说明，以及 `https://learn.chatgpt.com/docs/pricing` 的 Speed multipliers 和 Token rates 表，2026-12-19。
+34. 源码：`src/claudex/lineup.py` 的目录与缓存解析、`src/claudex/launch.py` 的模型价格记录和 `src/claudex/statusline.py` 的主对话计价，2026-12-19。

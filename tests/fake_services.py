@@ -31,11 +31,12 @@ class Request:
 
 @dataclass(frozen=True)
 class Reply:
-    """一条应答：状态码、请求体与内容类型。"""
+    """一条应答：状态码、应答体、内容类型和是否提前断开。"""
 
     status: int
     body: bytes
     content_type: str = "application/json"
+    truncated: bool = False
 
 
 @dataclass
@@ -61,6 +62,10 @@ class FakeService:
     ) -> None:
         """登记一条固定的原始字节应答，例如下载的归档。"""
         self.routes[(method, path)] = lambda _request: Reply(status, body, content_type)
+
+    def reply_truncated(self, method: str, path: str, body: bytes) -> None:
+        """声明应答比实发内容多一个字节，然后关闭连接。"""
+        self.routes[(method, path)] = lambda _request: Reply(200, body, truncated=True)
 
     def route(self, method: str, path: str, handler: Handler) -> None:
         """登记一个按请求现算应答的处理函数。"""
@@ -223,7 +228,9 @@ def _handler_class(service: FakeService) -> type[BaseHTTPRequestHandler]:
                 reply = handler(request)
             self.send_response(reply.status)
             self.send_header("Content-Type", reply.content_type)
-            self.send_header("Content-Length", str(len(reply.body)))
+            self.send_header("Content-Length", str(len(reply.body) + reply.truncated))
+            if reply.truncated:
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(reply.body)
 

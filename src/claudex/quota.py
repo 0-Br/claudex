@@ -16,9 +16,10 @@ Codex 来源的用量窗口与 credits、Antigravity 来源按桶的额度，经
 的窗口不交给状态栏。
 """
 
-import contextlib
 import fcntl
+import http.client
 import json
+import math
 import os
 import time
 import urllib.error
@@ -138,14 +139,21 @@ class _SourceError(Exception):
 
 
 def _number(value: object) -> float | None:
-    if isinstance(value, bool):
+    if not isinstance(value, int | float | str) or isinstance(value, bool):
         return None
-    if isinstance(value, int | float):
-        return float(value)
-    if isinstance(value, str):
-        with contextlib.suppress(ValueError):
-            return float(value)
-    return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _fraction(value: object, *, scale: int = 1) -> float:
+    """校验来源提供的比例或百分数，不将越界数据压到边界。"""
+    number = _number(value)
+    if number is None or not 0 <= number <= scale:
+        raise _SourceError("response_invalid")
+    return number / scale
 
 
 def _span_label(span: int | None, fallback: str) -> str:
@@ -159,29 +167,38 @@ def _span_label(span: int | None, fallback: str) -> str:
 
 
 def _parse_span(raw: object) -> int | None:
-    if isinstance(raw, bool):
+    """读取可选时长；显式数值必须可以解释为正的秒数。"""
+    if raw is None:
         return None
-    if isinstance(raw, int | float):
-        return int(raw) if raw > 0 else None
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip().lower()
-    if text in _NAMED_WINDOWS:
-        return _NAMED_WINDOWS[text]
-    if text[:-1].isdigit() and text[-1:] in _UNITS:
-        return int(text[:-1]) * _UNITS[text[-1]]
-    return int(text) if text.isdigit() else None
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in _NAMED_WINDOWS:
+            return _NAMED_WINDOWS[text]
+        if text[:-1].isdigit() and text[-1:] in _UNITS:
+            raw = int(text[:-1]) * _UNITS[text[-1]]
+    number = _number(raw)
+    if number is None or number < 1:
+        raise _SourceError("response_invalid")
+    return int(number)
 
 
 def _parse_time(raw: object) -> int | None:
-    if isinstance(raw, bool):
+    """读取可选时刻，并核对本机能够表示该时刻。"""
+    if raw is None:
         return None
-    if isinstance(raw, int | float):
-        return int(raw)
-    if isinstance(raw, str) and raw:
-        with contextlib.suppress(ValueError):
-            return int(datetime.fromisoformat(raw).timestamp())
-    return None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError("时刻不能是布尔值")
+        if isinstance(raw, int | float):
+            moment = int(raw)
+        elif isinstance(raw, str):
+            moment = int(datetime.fromisoformat(raw).timestamp())
+        else:
+            raise ValueError("时刻应为 Unix 秒数或 ISO 日期")
+        time.localtime(moment)
+    except (OSError, OverflowError, ValueError):
+        raise _SourceError("response_invalid") from None
+    return moment
 
 
 def _first(mapping: Mapping[str, object], *names: str) -> object:
@@ -211,14 +228,12 @@ def _codex_windows(body: Mapping[str, object]) -> tuple[QuotaWindow, ...]:
         if not isinstance(raw, dict):
             continue
         window = cast("dict[str, object]", raw)
-        used = _number(window.get("used_percent"))
-        if used is None:
-            raise _SourceError("response_invalid")
+        used = _fraction(window.get("used_percent"), scale=100)
         span = _parse_span(window.get("limit_window_seconds"))
         windows.append(
             QuotaWindow(
                 label=_span_label(span, fallback),
-                used_fraction=max(0.0, min(1.0, used / 100)),
+                used_fraction=used,
                 resets_at=_parse_time(window.get("reset_at")),
                 span_seconds=span,
             )
@@ -258,17 +273,28 @@ def _model_signals(
             ("Primary", PRIMARY_LABEL),
             ("Secondary", SECONDARY_LABEL),
         ):
-            used = _number(signal_map.get(f"X-Codex-{part}-Used-Percent"))
-            if used is None:
+            percent = f"X-Codex-{part}-Used-Percent"
+            if percent not in signal_map:
                 continue
-            minutes = _number(signal_map.get(f"X-Codex-{part}-Window-Minutes"))
-            span = int(minutes * 60) if minutes else None
-            after = _number(signal_map.get(f"X-Codex-{part}-Reset-After-Seconds"))
-            resets = int(observed + after) if observed is not None and after else None
+            used = _fraction(signal_map[percent], scale=100)
+            raw_minutes = signal_map.get(f"X-Codex-{part}-Window-Minutes")
+            minutes = _number(raw_minutes)
+            raw_after = signal_map.get(f"X-Codex-{part}-Reset-After-Seconds")
+            after = _number(raw_after)
+            if (raw_minutes is not None and minutes is None) or (
+                raw_after is not None and after is None
+            ):
+                raise _SourceError("response_invalid")
+            span = _parse_span(minutes * 60) if minutes is not None else None
+            resets = (
+                _parse_time(observed + after)
+                if observed is not None and after is not None
+                else None
+            )
             windows.append(
                 QuotaWindow(
                     _span_label(span, fallback),
-                    used / 100,
+                    used,
                     resets,
                     span,
                     recorded_at=observed,
@@ -296,9 +322,7 @@ def _ag_buckets(body: Mapping[str, object]) -> tuple[Bucket, ...]:
             if not isinstance(raw, dict):
                 continue
             bucket = cast("dict[str, object]", raw)
-            remaining = _number(bucket.get("remainingFraction"))
-            if remaining is None:
-                continue
+            remaining = _fraction(bucket.get("remainingFraction"))
             span = _parse_span(bucket.get("window"))
             bucket_name = _first(bucket, "displayName", "bucketId")
             group_label = str(group_name or bucket_name or BUCKET_LABEL)
@@ -312,7 +336,7 @@ def _ag_buckets(body: Mapping[str, object]) -> tuple[Bucket, ...]:
                 Bucket(
                     QuotaWindow(
                         label=label,
-                        used_fraction=max(0.0, min(1.0, 1 - remaining)),
+                        used_fraction=1 - remaining,
                         resets_at=_parse_time(bucket.get("resetTime")),
                         span_seconds=span,
                     ),
@@ -450,7 +474,7 @@ def _read_openrouter(source: Source, read: SourceQuota) -> SourceQuota:
             "credential_cooldown" if error.code == HTTP_TOO_MANY else "upstream_error"
         )
         raise _SourceError(kind) from None
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, http.client.IncompleteRead):
         raise _SourceError("upstream_error") from None
     except json.JSONDecodeError:
         raise _SourceError("response_invalid") from None
@@ -481,49 +505,72 @@ def _client(config: Config) -> GatewayClient | None:
 # 缓存
 
 
+def _cache_object(raw: object) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise ValueError("额度缓存应为对象")
+    return cast("dict[str, object]", raw)
+
+
+def _cache_list(raw: object) -> list[object]:
+    if not isinstance(raw, list):
+        raise ValueError("额度缓存应为列表")
+    return cast("list[object]", raw)
+
+
+def _cache_text(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("额度缓存应为字符串")
+    return raw
+
+
+def _cache_int(raw: object) -> int | None:
+    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
+        return raw
+    raise ValueError("额度缓存应为整数")
+
+
+def _cache_number(raw: object) -> float | None:
+    if raw is None:
+        return None
+    number = _number(raw)
+    if number is None or isinstance(raw, str):
+        raise ValueError("额度缓存应为有限数值")
+    return number
+
+
 def _window_from(raw: object) -> QuotaWindow:
-    item = cast("dict[str, object]", raw)
+    item = _cache_object(raw)
     return QuotaWindow(
-        label=str(item["label"]),
-        used_fraction=float(cast("float", item["used_fraction"])),
-        resets_at=cast("int | None", item.get("resets_at")),
-        span_seconds=cast("int | None", item.get("span_seconds")),
-        recorded_at=cast("int | None", item.get("recorded_at")),
+        label=_cache_text(item["label"]),
+        used_fraction=_fraction(item["used_fraction"]),
+        resets_at=_parse_time(_cache_int(item.get("resets_at"))),
+        span_seconds=_parse_span(_cache_int(item.get("span_seconds"))),
+        recorded_at=_parse_time(_cache_int(item.get("recorded_at"))),
     )
 
 
 def _item_from(raw: dict[str, object]) -> SourceQuota:
-    windows = tuple(
-        _window_from(w) for w in cast("list[object]", raw.get("windows") or [])
-    )
+    windows = tuple(_window_from(w) for w in _cache_list(raw.get("windows", [])))
     model_signals = tuple(
-        (
-            str(cast("list[object]", pair)[0]),
-            tuple(
-                _window_from(w)
-                for w in cast("list[object]", cast("list[object]", pair)[1])
-            ),
-        )
-        for pair in cast("list[object]", raw.get("model_signals") or [])
+        (_cache_text(pair[0]), tuple(_window_from(w) for w in _cache_list(pair[1])))
+        for pair in map(_cache_list, _cache_list(raw.get("model_signals", [])))
     )
     buckets = tuple(
-        Bucket(
-            _window_from(cast("dict[str, object]", b)["window"]),
-            str(cast("dict[str, object]", b)["group"]),
-        )
-        for b in cast("list[object]", raw.get("buckets") or [])
+        Bucket(_window_from(b["window"]), _cache_text(b["group"]))
+        for b in map(_cache_object, _cache_list(raw.get("buckets", [])))
     )
+    failure = raw.get("failure")
     return SourceQuota(
-        source=str(raw["source"]),
-        source_type=str(raw["source_type"]),
-        read_at=cast("int | None", raw.get("read_at")),
-        failure=cast("str | None", raw.get("failure")),
-        failed_at=cast("int | None", raw.get("failed_at")),
+        source=_cache_text(raw["source"]),
+        source_type=_cache_text(raw["source_type"]),
+        read_at=_parse_time(_cache_int(raw.get("read_at"))),
+        failure=None if failure is None else _cache_text(failure),
+        failed_at=_parse_time(_cache_int(raw.get("failed_at"))),
         windows=windows,
-        credits=cast("float | None", raw.get("credits")),
+        credits=_cache_number(raw.get("credits")),
         model_signals=model_signals,
         buckets=buckets,
-        balance=cast("float | None", raw.get("balance")),
+        balance=_cache_number(raw.get("balance")),
     )
 
 
@@ -533,13 +580,21 @@ def load_cache() -> QuotaSnapshot | None:
         loaded: object = json.loads(
             paths.quota_cache_file().read_text(encoding="utf-8")
         )
-        data = cast("dict[str, object]", loaded)
+        data = _cache_object(loaded)
+        written_at = _parse_time(_cache_int(data["written_at"]))
+        if written_at is None:
+            return None
         items = {
-            name: _item_from(cast("dict[str, object]", raw))
-            for name, raw in cast("dict[str, object]", data["sources"]).items()
+            name: _item_from(_cache_object(raw))
+            for name, raw in _cache_object(data["sources"]).items()
         }
-        return QuotaSnapshot(items, int(cast("int", data["written_at"])))
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        if any(
+            name != item.source or item.source_type not in QUOTA_TYPES
+            for name, item in items.items()
+        ):
+            return None
+        return QuotaSnapshot(items, written_at)
+    except (OSError, ValueError, KeyError, IndexError, _SourceError):
         return None
 
 

@@ -7,6 +7,7 @@ SHA-256；核对之后先检查归档里每一个成员的路径与类型（不�
 """
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -54,7 +55,7 @@ def _fetch(url: str, timeout: float, accept: str | None = None) -> bytes:
     except urllib.error.HTTPError as error:
         error.close()
         raise GatewayError(f"下载 {url} 返回状态码 {error.code}") from None
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.IncompleteRead) as error:
         raise GatewayError(f"下载 {url} 失败：{error}") from None
 
 

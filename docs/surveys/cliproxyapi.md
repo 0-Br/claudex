@@ -17,7 +17,7 @@
 - §13“日志、失败快照与冷却”：日志与失败快照怎样轮转、含什么，冷却由哪些键控制。
 - §14“Antigravity 通道”：这个通道有哪些拒绝的形态，模型 id、冷却与工具 schema 有哪些限制。
 - §15“故障的判读”：握手失败、冷却故障簇与流内断流各怎样辨认，为什么网关一侧修不了。
-- §16“上游的版本与变化”：v7 到 v8 改了哪些与 claudex 有关的行为。
+- §16“上游的版本与变化”：v7 到 v8 的行为差异，以及升级时怎样分别核对五种来源。
 - §17“易变的读数”：计数、时长、发布时间与 issue、PR 的状态。
 
 Claude Code 一侧怎样对待网关的模型 id、启动设置与状态栏的输入，以及 Claude Code 怎样重试，不在本档案里，见调研档案“Claude Code 在专用启动设置与视图目录下的行为”；各来源的型号、档位的实测与计价，见调研档案“模型来源：接口、型号与计价”。先读 §1“要点”；排查报错时直接读 §15“故障的判读”。
@@ -88,7 +88,11 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 
 重新加载遇到语法有误的配置时，记一条 `failed to reload config`，继续使用旧的配置；但重启时，新的进程会因为解析失败而以 1 退出，不能正常启动（源码，2026-11-28，v8.1.8 `cmd/server/main.go`、`internal/watcher/config_reload.go`；来源 14）。v7 上的一次自动化的重启曾因新旧两次启动都解析失败而停在关闭的状态（实测，2026-09-05，CLIProxyAPI v7，具体版本未记下；来源 19）。
 
-冷启动时，HTTP 服务在 OAuth 凭据的模型登记之前就开始监听：v7.3.20 的 `sdk/cliproxy/service_lifecycle.go` 依次加载凭据、注册配置里的 API key 凭据、在 goroutine 里启动 HTTP 服务并等待 100 毫秒，之后才创建并启动文件监视器；OAuth 凭据的模型由监视器的首次扫描送入一个队列，再由另一个 goroutine 登记进模型注册表（源码，2026-11-08，v7.3.20；来源 13）。所以监听开始的时刻不保证订阅模型已经登记，`/v1/models` 返回 200 也不说明模型已经齐全。这一次序在 v8.1.8 上是否相同，未核实（按 7.3.20 读）；配置型 API key 凭据的模型是否在监听之前登记完毕、登记到一半时 `/v1/models` 返回多少个 id，同样未核实，缺少一次冷启动的实测。
+冷启动时，`/v1/models` 返回 200，甚至凭据清单已列出订阅凭据，都不表示模型已经登记完毕。在两个隔离实例中，第一次成功查询都只列出通用来源的两个 ID，同时已能查到一份虚构的 Codex 凭据；稍后才出现该凭据的订阅模型。这里验证的是登记次序，未使用真实账户，不能据此判断登录状态。配置型来源的登记是否在监听前全部完成，未核实，首次成功的查询看不到开始监听之前的状态（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
+
+强制前缀的热加载可以通过注册变化核对。两版网关在开启 `routing.force-model-prefix` 后都移除了测试模型的裸 ID，关闭后又恢复；带前缀的 ID 始终存在。因此，仅观察带前缀的 ID 不能判断切换是否完成。在同一个兼容来源中另加一条与订阅模型同名的别名后，开启与关闭时该裸 ID 都只出现一次，带前缀的 ID 也都存在。关闭时，裸 ID 的 `owned_by` 在两版上都没有变化。因此，不能从这一项推断只有一个来源；同一来源的另一条独有别名则能反映前缀规则的切换（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
+
+只有一条同名裸路由、没有独有别名时，删除来源未必在清单中留下可辨认的变化。在只有模拟订阅的实例和另有一个无前缀兼容来源的实例中，订阅登记完成后的聚合 ID、订阅逐凭据 ID 和凭据提供方列表都相同。在后一实例中移除兼容来源后，以上三项、`owned_by` 和单模型详情在约 1.2 秒的观测期内均未变化。该实验不能证明热加载成功或失败，能证明这些读数不足以区分两种配置（实测，2026-12-19，8.1.8、8.1.31；来源 31）。
 
 ### 3.4 进程、日志与更新
 
@@ -107,7 +111,7 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 
 | 连接 | 何时 | 怎样关闭 |
 | --- | --- | --- |
-| 模型目录 `models.json`、`codex_client_models.json`、`devin_models.json`，目录源 `https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/`，备用 `https://models.router-for.me/` | 启动时抓取一次，之后每 3 小时一次 | `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 设为 `disabled` 或 `embed`，或者命令行 `-local-model` |
+| 模型目录 `models.json`、`codex_client_models.json`、`devin_models.json`，目录源 `https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/`，备用 `https://models.router-for.me/` | 启动时抓取一次，之后每 3 小时一次 | 不显式指定目录来源，启动时使用 `-local-model` 加载内嵌目录。8.1.31 的示例配置将显式来源写为 HTTP 地址或绝对路径，显式来源优先于该选项（官方文档与实测，2026-12-19；来源 33） |
 | 管理面板资源（GitHub 发布接口与一个回退页） | 启动时一次，之后定期 | `management.disable-control-panel` 或 `disable-auto-update-panel` 为真 |
 | Antigravity 客户端的版本清单 | 启动时一次，之后定期；不看有没有 Antigravity 凭据 | 没有找到关闭的键 |
 | xAI Grok CLI 的版本（`registry.npmjs.org`），v8 新增 | 启动时一次，之后每 3 小时 | 没有找到关闭的键 |
@@ -149,7 +153,7 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 - 带前缀的请求发往上游之前先剥掉前缀，再应用别名，例如客户端的 id `<前缀>/vendor/model-c:floor` 发往上游时是 `vendor/model-c:floor`（源码，2026-09-24，v7.3.15；来源 13）。
 - 在 `openai-compatibility` 里重复同一个 `alias` 会组成一个模型池：“The client still sees only one alias in the model list. Requests to that alias will round-robin across the upstream names below”（官方文档，示例配置，2026-11-29，对照 8.1.8；来源 2）。所以两个上游模型换算出同一个别名时，它们会合成一个池，而不是报错。
 - 模型注册表按模型 id 建一条记录，几个通道共用这条记录；两个订阅通道列出同一个上游 id 时，请求会在两个通道的凭据之间路由，调用方无法指定经由哪一条（源码，2026-09-27，v7.3.20 `internal/registry/model_registry.go`；来源 13）。未核实（按 7.3.20 读）。
-- `oauth.model-alias` 只作用于 OAuth 的通道：“NOTE: These aliases do not apply to any of the upstream groups under api-keys.”（官方文档，示例配置，2026-11-29；来源 2）。
+- `oauth.model-alias` 只作用于 OAuth 的通道：“NOTE: These aliases do not apply to any of the upstream groups under api-keys.”（官方文档，示例配置，2026-11-29；来源 2）。订阅别名也能写成带斜杠的完整 ID。在强制前缀开启时，通用来源的 `oa/model-a` 先出现在聚合清单里；订阅登记后，同一个 ID 也出现在该订阅凭据的模型清单里。因此，前缀本身不证明来源唯一（实测，2026-12-19，8.1.8、8.1.31；来源 32）。
 - 示例配置另有 `models.catalog`、`models.codex-catalog` 等可选的模型目录来源，“refreshed every 3 hours”（官方文档，2026-11-29；来源 2）。
 
 ## 5. 推理档位：`thinking.levels` 与网关的夹紧
@@ -239,6 +243,8 @@ override:
 - `filter` 删去档位成立：对不写 `thinking` 的模型，OpenAI 兼容一组按带前缀的 id 写一条删去 `reasoning_effort` 的规则之后，上游的请求体里不再有档位，请求带不带 `thinking` 字段都是如此；同一份配置里没有被点名的模型不受影响。Claude 一组删去 `output_config` 的规则同样成立。
 - 模型条目写全五档、另以 `filter` 只删去档位：OpenAI 兼容一组删 `reasoning_effort` 之后上游收不到档位。Claude 一组删 `output_config.effort` 时，带 `thinking` 字段的请求，上游收到的 `thinking` 仍是 `{"type": "adaptive"}`，`output_config` 成为空对象；不带 `thinking` 字段、只带档位的请求，上游同样收到空的 `output_config`；不带档位的请求没有 `output_config`。
 
+在 8.1.31 的模拟 Codex 接口上，分别只提供 `X-Claudex-Tier: fast` 与对应的规则、只提供请求体的 `speed: fast`、只提供 `service_tier: priority`，三次都收到了 `service_tier: priority`。三者都省略时没有服务档。携带专用头的模拟 OpenAI、OpenRouter 和 Anthropic 兼容请求都没有因此加上优先档，各模拟上游都没有收到专用头。这只验证了请求转换，不能证明订阅调度、速度或扣量（实测，2026-12-19，8.1.31；来源 34）。
+
 `headers` 规则在订阅的 Codex 来源上是否同样使上游收到 `service_tier`，未核实：订阅来源没有假上游可用，要在真实的订阅来源上以调试日志或上游的应答核对。v7 上按请求头匹配的规则在运行中的网关上有过三项旁证：同形态的 filter 规则删掉 `input` 之后上游返回 400；同一个匹配块注入 `max_output_tokens: 1`，Codex 上游以 400“Unsupported parameter”拒收，不带这个头的一次请求则正常；Claude Code 2.1.280 的 `claude -p` 发出的请求都带 `ANTHROPIC_CUSTOM_HEADERS` 里的头（实测，2026-09-14 至 2026-09-23，网关版本未记下；来源 19）。匹配请求头的函数是 `helps/payload_helpers.go` 的 `payloadHeadersMatch`（源码，2026-11-08，v7.3.20；来源 13）。
 
 Fast 的字段：Claude 格式请求的顶层 `speed: "fast"`，或者 `service_tier` 为 `fast` 或 `priority`，都由 Claude 到 Codex 的转换器映射成 Responses 顶层的 `service_tier: "priority"`，其他的值不转发（源码，2026-12-07，v8.1.8 `internal/translator/codex/claude/codex_claude_request.go` 第 635 至 640 行与第 689 至 700 行；来源 16）。v7.3.20 上 `ultrafast` 保持为 `ultrafast` 转发（源码，2026-11-08，v7.3.20 同一文件；来源 13）；v8.1.8 的归一化函数只认 `fast` 与 `priority`，`ultrafast` 不再转发。执行器发出请求之前删去的字段清单里不含 `service_tier`，所以它随请求出站（源码，2026-09-24，v7.3.16；来源 13）。所以经 payload 规则注入 `service_tier` 与经请求体的 `speed` 是两条可以并存的途径。Codex 一侧应用规则之后会重设 `model`，所以删掉 `model` 的规则不起作用（源码，2026-09-24，v7.3.16 `codex_executor_execute.go`，这个文件此后有改动，未核实（按 7.3.20 读）；来源 13）。
@@ -255,6 +261,8 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 
 管理密钥等同于全部凭据的使用权，因为 `requests/api-call` 可以使用任意一份凭据向任意 URL 发出请求（§7.4“`requests/api-call`”）。鉴权失败 5 次之后，这个来源的 IP 被封 30 分钟；非本机的请求在没有允许远程时被拒绝（源码，2026-11-28，v8.1.8 `internal/api/handlers/management/handler.go`；来源 14）。v0 与 v8 两组路由在 v8.1.8 上的对应见 §7.6“其余端点与带凭据的字段”。
 
+`GET /v8/management/config` 及其子路径由 `ConfigV8` 处理。应答取自磁盘上配置文件的快照，`ETag` 也取自该快照，不是运行进程采用这份配置的证明（源码，2026-12-19，v8.1.31；来源 28）。
+
 ### 7.2 模型定义
 
 `GET /v8/management/routing/model-definitions/<通道>` 返回 `{"channel": …, "models": […]}`，条目的键有 `id`、`display_name`、`context_length`、`thinking`、`supportedInputModalities`、`supportedOutputModalities`、`type` 等（实测，2026-12-01，8.1.8；来源 6）。文档将这个端点称为静态的目录（官方文档，2026-11-29，原文未摘录；来源 1）。v0 的同一个处理函数在 `/v0/management/model-definitions/:channel`，未知的通道返回 400；这个端点与 `auth-files/models` 直接写出响应，不经过模型列表的插件拦截器（源码，2026-09-24 与 2026-11-28，v7.3.15 与 v8.1.8；来源 13、14）。
@@ -262,7 +270,9 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 - 文本与图像条目的区别：`codex` 通道的文本条目，`supportedOutputModalities` 是 `["text"]`；图像一类的条目，`context_length`、输入输出模态与 `thinking` 都是空的。`antigravity` 通道里一个能出图的条目，输出模态是 `["text", "image"]`，`context_length` 为空；其余条目是 `["text"]`（实测，2026-12-01，8.1.8；来源 6）。
 - `thinking` 的键：`codex` 通道的条目里只有 `levels`；`antigravity` 通道的条目里有 `levels`、`min`、`max`、`dynamic_allowed`、`zero_allowed` 中的若干个，其中有一个文本条目没有 `thinking`（实测，2026-12-01，8.1.8；来源 6）。v8.1.8 的 `ThinkingSupport` 另有 `disable_type`（源码，2026-11-28，v8.1.8；来源 14）。
 
-`GET /credentials/models?name=<文件名或标识>` 列出一份凭据可用的模型（官方文档，2026-11-29，原文未摘录；来源 1）。
+`GET /v8/management/credentials/models?name=<文件名或标识>` 返回 `models` 数组，条目包含 `id`，还可能有 `display_name`、`type`、`owned_by`。处理函数按文件名或 ID 在凭据管理器中查找，再用得到的 ID 查询运行中的模型注册表；找不到凭据时仍以传入的名字查询注册表。因此，HTTP 200 与空数组不能证明凭据存在或登录有效，静态模型定义也不能证明凭据已登记该模型（源码，2026-12-19，v8.1.31；来源 28）。
+
+隔离实例的凭据清单里，模拟文件的 `name` 与文件名相同。将带空格和加号的名字按查询参数编码后，逐凭据接口列出的 ID 全部出现在聚合清单里，不包含同一实例中另行配置的通用来源模型。该实验只核对文件型凭据，不能用这个接口枚举配置中的 API key 来源（实测，2026-12-19，8.1.8、8.1.31；来源 27）。
 
 ### 7.3 凭据清单与额度信号
 
@@ -296,6 +306,8 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 一次读数里，条目的键另有 `type`、`account_type`、`adopted`、`created_at`、`failed`、`success`、`inference_verified`、`last_refresh`、`renewal_verified`、`runtime_only` 等（实测，2026-12-05，8.1.8；来源 11），claudex 只读取上表的状态类字段。v7 的条目另有 `email`、`project_id`（Antigravity）、`id_token` 的四个 claim（Codex）、20 个 10 分钟桶的 `recent_requests`、`label`、`source`、`path` 等（实测，2026-09-24，7.3.16；来源 19）。判读时有三点要注意：`status` 为 `pending`（等外部动作，例如多因素认证）、`refreshing` 或 `unknown` 时，清单不另给不可用的标志；网关以 home 模式运行时 `cooldowns` 为 null，凭据一级的冷却这时只表现为 `status=error`、`unavailable=true`，与持续的认证失败无从区分；一个通道有没有模型，要拿模型定义与 `/v1/models` 对照才知道，凭据清单本身不给出（源码，tag `v8.1.8`，2026-12-06；来源 12）。
 
 凭据清单只列出文件型与只在运行时存在的凭据：v8.1.8 的 `isAuthFileListable` 对没有 `path` 的凭据只在它是运行时凭据时才列出，而配置里的 API key 凭据没有 `path`；同一个函数也不列出只在运行时存在而被停用的凭据（源码，2026-12-07，v8.1.8 `auth_files.go` 第 267 至 284 行；来源 16）。所以通用来源（OpenAI 兼容与 Claude 两组）的凭据与它们的冷却，经凭据清单不可观测。
+
+8.1.31 的管理接口单独返回 `requires_sign_in`，值为真时还给出 `next_action: sign_in`。模型注册代码另行检查 `Disabled`。仅凭模型出现在清单里，不能推断其凭据的登录状态（源码，2026-12-20，8.1.31；来源 37）。在假网关保留模型注册的情况下，一份需要重新登录的凭据与另一份健康凭据可以登记不同模型。按来源汇总只能确认来源有可用凭据，不能代替按模型核对。这个对照没有验证真实凭据失效之后注册会保留多久（实测，2026-12-20；来源 36）。
 
 ### 7.4 `requests/api-call`
 
@@ -369,7 +381,7 @@ v8.1.8 里 v0 与 v8 两组路由同时存在，与 claudex 有关的几个对�
 
 ### 8.3 OpenRouter 的 credits
 
-直连 `GET https://openrouter.ai/api/v1/credits`，使用推理用的 key 即可，返回 `total_credits`（累计购买）与 `total_usage`（累计使用）（实测与官方文档，2026-11-08；来源 7、8）。这两个键是否包在 `data` 对象之下，未核实：材料只记了键名，没有记外层的结构，可以阅读 OpenRouter 的 API 参考核对。同一个 key 的详情另在 `GET https://openrouter.ai/api/v1/key`（官方文档，2026-11-08；来源 8），见 §8.4“OpenRouter 的 key 信息”。
+直连 `GET https://openrouter.ai/api/v1/credits`，使用推理用的 key 即可，返回 `total_credits`（累计购买）与 `total_usage`（累计使用）（实测与官方文档，2026-11-08；来源 7、8）。官方接口规范把这两个必需的数值字段放在 `data` 对象中，另列可选的 `grant_credits` 与 `grant_usage`，对应仍有效的赠送额度及其使用量。赠送额度可能有到期时间、模型或供应商限制，不能由购买余额推断（官方文档，2026-12-19；来源 23）。同一个 key 的详情另在 `GET https://openrouter.ai/api/v1/key`（官方文档，2026-11-08；来源 8），见 §8.4“OpenRouter 的 key 信息”。
 
 ### 8.4 OpenRouter 的 key 信息
 
@@ -395,7 +407,7 @@ DeepSeek 直连 `GET https://api.deepseek.com/user/balance`，返回 `is_availab
 
 - 顶层是 `{"data": [条目, …]}`。条目的键是 `alias_target`、`architecture`、`benchmarks`（只有部分条目有）、`canonical_slug`、`context_length`、`created`、`default_parameters`、`description`、`endpoints`、`expiration_date`、`hugging_face_id`、`id`、`knowledge_cutoff`、`links`、`name`、`per_request_limits`、`pricing`、`reasoning`、`supported_parameters`、`supported_voices`、`top_provider`（实测，2026-12-01；来源 9）。
 - 上下文长度在顶层的 `context_length`（整数）；`top_provider` 里另有 `context_length` 与 `max_completion_tokens`。
-- 单价在 `pricing`，是取值为字符串的对象，单位是每个 token 的美元数，键有 `prompt`、`completion`、`input_cache_read`、`input_cache_write`、`image`、`audio`、`web_search`、`internal_reasoning` 等；缓存的两项不一定存在。
+- 单价在 `pricing`，是取值为字符串的对象，单位是每个 token 的美元数，键有 `prompt`、`completion`、`input_cache_read`、`input_cache_write`、`image`、`audio`、`web_search`、`internal_reasoning` 等；官方 `PublicPricing` 结构将 `prompt` 与 `completion` 列为必需字段，缓存两项可以缺失。供应商有多种缓存保留时长时，`input_cache_write` 是默认的 5 分钟写入单价（官方文档，2026-12-19；来源 23）。
 - 推理档位在 `reasoning`，部分条目是对象、部分是 `null`。对象的键组合有六种：`{default_effort, default_enabled, mandatory, supported_efforts}`，再加 `supports_max_tokens`，`{default_effort, mandatory, supported_efforts}`，`{default_enabled, mandatory}`，`{default_enabled, mandatory, supports_max_tokens}`，`{mandatory}`。`supported_efforts` 是字符串的列表，出现过的取值是 `max`、`xhigh`、`high`、`medium`、`low`、`minimal`、`none`，按从高到低排列。例子：`{"mandatory": false, "default_enabled": false, "supported_efforts": ["high", "medium", "low", "none"], "default_effort": "medium"}`；`{"mandatory": false, "default_enabled": false}`。
 - `supported_parameters` 是字符串的列表，其中与推理有关的有 `reasoning`、`reasoning_effort`、`include_reasoning`，不列出档位。
 - `architecture` 里有 `input_modalities` 与 `output_modalities`，都是字符串的列表。
@@ -499,7 +511,20 @@ v7.3.17 起，发往 ChatGPT 后端的 Codex 请求带 `X-Codex-Routing-Hint` �
 - OpenRouter 响应里的 `usage.cost` 不被采集、不透传；流式路径上，上游 `message_start` 的 `input_tokens` 为 0 时，网关以本地 tokenizer 估算一个值并填入。
 - 内容块的顺序与形态随来源不同：有的 OpenAI 兼容上游将 thinking 块排在 text 之后，有的将推理内容作为 text 返回（实测，2026-09-24，7.3.16；来源 19）。
 
-除注明 v8.1.8 的两处之外，本小节未核实（按 7.3.20 读）。
+上面没有注明 v8.1.8 的读数只代表对应的旧版。另以模拟上游核对了以下路径（实测，2026-12-19；来源 34、35）：
+
+- 8.1.8 和 8.1.31 的模拟 Codex 流式响应中，上游给出总输入 1000、其中缓存命中 900、输出 20。下游 `message_start` 报告输入 1057、输出 0，`message_delta` 才报告普通输入 100、缓存读 900、输出 20。非流式应答只有最终读数。开头的输入估计不能另算一次。
+- 8.1.31 的 OpenAI 兼容与模拟 OpenRouter 两条路径，最终普通输入、缓存读、输出分别为 20、80、20。Anthropic 兼容路径的开头报告输入 30，末尾增量只补充输出 20。只取最后一个增量会在这条路径上丢失输入。
+
+客户端转录里如何识别重复的内容块与未完成的响应，见调研档案“Claude Code 在专用启动设置与视图目录下的行为”§10.4“主对话的响应与用量”。
+
+### 11.4 Codex 的公开说明与历史回放
+
+Codex 的 `phase: commentary` 是公开消息，不是推理摘要。默认转换时，网关将公开说明放入带专用签名标记的 `thinking` 块，Claude Code 的普通视图不显示这段正文。开启 `client.claude.show-codex-commentary` 之后，网关还会输出一个 `text` 副本，普通视图能在工具调用之前显示这段说明。带标记的内容仍参与历史回放。模拟推理摘要没有出现在普通正文中（实测，2026-12-19，Claude Code 2.1.353，CLIProxyAPI 8.1.8、8.1.31；来源 29）。
+
+网关进程的 `CPA_VISIBLE_CODEX_COMMENTARY=1` 也会开启显示，配置中的 `false` 不能抵消这个环境开关。网关为每次请求固定显示策略，热加载不改变已经开始的响应流（源码，2026-12-19，v8.1.31；来源 30）。
+
+在流式与非流式的模拟历史中，两段公开说明和最终回答在两个版本上都各回放一次。8.1.8 回放末条回答时没有阶段值，8.1.31 保留 `final_answer`。交互验收中，在提问框等待作答时，普通视图已经依次显示读取文件前的说明、读取记录和提问前的说明；作答后两段说明仍可见。这一交互读数只覆盖 8.1.31 与模拟 Codex 上游（实测，2026-12-19，Claude Code 2.1.353；来源 29）。
 
 ## 12. tool_result 里的图片
 
@@ -651,6 +676,22 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 - v7.3.16：Antigravity 的 Claude 工具 ID 清洗与冲突消解；Gemini 对含 `$ref` 的 function response 字符串化；相邻 text 块合并为一条 assistant 消息。
 - v7.3.17：`fix(claude): align 2.1.280 fingerprint and thinking visibility`、`fix(translator): sanitize tool names for Claude and inject fallback schema for parameterless tools`、`fix(api): immediately close connections on stop and guard state access`；对应的补丁没有逐条阅读。
 
+### 16.1 升级时的分来源核对
+
+安装链接指向的版本和正在运行的版本可能不同。`claudex gateway status` 分别报告两者。同步配置也可能触发热加载，因此比较版本时使用独立进程、临时配置和随机回环端口。以下结果来自 CLIProxyAPI 8.1.8 与 8.1.31 的隔离对照，以及 8.1.31 的协议实验，不代表真实账户的服务能力（实测，2026-12-19；来源 27、29、31 至 35）。
+
+| 来源 | 已核实的行为 | 未验证的部分 |
+| --- | --- | --- |
+| Codex | 两版都支持公开说明开关，8.1.31 的交互视图与历史回放见 §11.4“Codex 的公开说明与历史回放”。模拟 Responses 上游收到的服务档见 §6“`requests.payload` 的规则”。 | 模拟 API key 路径不能证明 OAuth 调度、提速或订阅扣量。 |
+| OpenAI 兼容 | 本地 Chat Completions 服务收到原始模型名，分块返回的工具参数能还原，未因专用头增加优先档。 | 具体供应商的工具执行、图像理解和文档解析能力。 |
+| OpenRouter | 模拟兼容端点收到保留斜杠和变体后缀的上游模型名。缓存读与普通输入分别回传。 | 实际托管商选择、费率与能力。 |
+| Anthropic 兼容 | 模拟 Messages 服务保持正文和工具调用次序，输入与输出可以分别出现在起始事件与末尾增量。 | 真实上游对图片、文件与档位的支持。 |
+| Antigravity | 离线夹具覆盖文本与图像模型筛选、登录状态、同名冲突与探测拒绝（来源 36）。 | 未在该版本上用真实 OAuth 或模拟其他来源替代该通道的协议验收。 |
+
+复核入口时，在临时目录中准备独立的配置、数据、状态、缓存、网关版本和链接目录，以及模拟的 Claude 配置目录和 `.claude.json`。为每个来源设置同一个主模型与四个级别，提供合成模型定义或目录，在假网关和假客户端上分别检查启动参数、`models --json`、`doctor --json` 与 `probe`。将唯一登记目标的凭据改为需要登录，再分别增加能提供同一模型和只能提供其他模型的凭据。判据是客户端是否实际启动、目标是否列为可用、诊断是否指出对应位置，以及假网关实际收到的模型请求数。单个目标的探测失败会记在结果里，不能仅凭整条命令的退出码判断是否发送了请求（实测，2026-12-20；来源 36）。
+
+协议核对另用 `-local-model` 启动临时网关，禁用控制面板，用不可达的外部代理隔离网络，只允许回环通信。对相同的模型名分别发送原始 id 和带前缀 id，比较模拟上游实际收到的路径。在带工具声明、图片与文件标记的请求上，让模拟上游拆开发送含中文和非基本多文种平面字符的工具参数，核对下游拼接出的 JSON、正文出现次数以及终止事件。图片和文件标记到达只表示载荷传递成功。流式断开与取消的客户端对照见调研档案“Claude Code 在专用启动设置与视图目录下的行为”§10.4“主对话的响应与用量”。
+
 ## 17. 易变的读数
 
 核对：2026-12-01
@@ -718,7 +759,18 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 20. 实测：在运行中的网关上取得的读数，CLIProxyAPI 8.1.8，2026-12-05：Antigravity 通道 429 的拒绝形态，报错里的模型 id，额度汇总的组；原始记录不随仓库保存，读数以本档案为准。
 21. 源码：golang.org/x/net v0.57.0 的 HTTP/2 客户端（RST_STREAM 的错误标记），读取日期未留存，早于 2026-09-24。
 22. 源码：`gh api 'repos/openai/codex/contents/codex-rs/model-provider-info/src/lib.rs?ref=rust-v0.166.0' --jq .content | base64 -d | grep -nP 'DEFAULT_STREAM_MAX_RETRIES|DEFAULT_STREAM_IDLE_TIMEOUT_MS'`，另读 `rust-v0.167.0` 的同一文件，2026-11-08。
-23. 官方文档：`https://openrouter.ai/openapi.json` 的 `/key` 与 `/credits` 两个路径（以 `jq` 读取）；`https://openrouter.ai/docs/api-reference/limits.md` 第 207 至 212 行；2026-11-08。
+23. 官方文档：`https://openrouter.ai/openapi.json` 的 `/key` 与 `/credits` 两个路径（以 `jq` 读取）；`https://openrouter.ai/docs/api-reference/limits.md` 第 207 至 212 行；2026-11-08。2026-12-19 复核 `/credits` 的成功应答结构，以及 `/models` 经 `ModelsListResponse`、`ModelsListResponseData` 与 `Model` 引用的 `PublicPricing`。
 24. 官方文档：`https://api-docs.deepseek.com/api/get-user-balance`；2026-11-08。
 25. 实测：并行智算云 `GET https://llmapi.paratera.com/v1/models` 与六条 LiteLLM 管理路由、推理请求的响应头 `x-litellm-key-spend`，2026-09-24；`x-ratelimit-*` 响应头，2026-09-01；只取状态码、报错原文与响应头的取值，不读账户的标识；原始记录不随仓库保存。
 26. 源码：本仓库 tag `v0.5.1` 的 `src/claudex/quota.py` 第 40 至 45 行（`ANTIGRAVITY_QUOTA_URLS`），2026-12-07。
+27. 实测：分别以 `cli-proxy-api -config <临时目录>/gateway.yaml -local-model` 启动 CLIProxyAPI 8.1.8、8.1.31 的临时实例。配置一个带前缀的兼容来源、一条独有别名和一份只供本地登记的虚构 Codex 凭据，另作一组对照，加入一条与订阅模型同名的别名。依次读取 `GET /v1/models`、`GET /v8/management/credentials` 与 `GET /v8/management/credentials/models?name=<编码后的文件名>`。以改名替换方式开启、关闭强制前缀，分别观察带前缀和不带前缀的模型名。未请求模型或验证真实账户，2026-12-19。
+28. 源码：`gh api --method GET 'repos/router-for-me/CLIProxyAPI/contents/<路径>?ref=v8.1.31' -H 'Accept: application/vnd.github.raw'`，路径为 `internal/api/server_management_v8.go`、`internal/api/handlers/management/auth_files.go` 的 `GetAuthFileModels` 与同目录 `config_v8.go` 的 `ConfigV8`，2026-12-19。
+29. 实测：临时网关与本地模拟 Responses 上游，交替启用和关闭 `client.claude.show-codex-commentary`。按主请求中的工具结果依次返回公开说明、读取工具、第二段说明、提问工具和最终回答，另提供模拟推理摘要。核对 Claude 消息块和下一轮转回的 Responses 历史；Claude Code 以临时配置目录启动，非交互模式读取 `-p --output-format stream-json --verbose` 结果，交互模式由项目负责人在提问框等待作答时核对普通视图。Claude Code 2.1.353，CLIProxyAPI 8.1.8、8.1.31，2026-12-19。
+30. 源码：同来源 28 的读取命令，路径为 `internal/runtime/executor/helps/codex_commentary.go`、`internal/translator/common/codex_commentary.go`、`internal/translator/codex/claude/codex_claude_response.go`，2026-12-19。
+31. 实测：按来源 27 的隔离方式，每版各启动两个实例。在第二个实例中额外配置一个仅提供同名模型的无前缀兼容来源，启用强制前缀。确认订阅登记之前该模型已单独出现，再等待订阅登记、移除额外来源，间隔约 0.05 秒读取来源 27 的三个端点与 `GET /v1/models/<id>`，2026-12-19。
+32. 实测：按来源 27 的隔离方式，将虚构订阅的一个已登记模型经 `oauth.model-alias.codex` 映射为 `oa/model-a`，与前缀为 `oa`、模型别名为 `model-a` 的兼容来源对照。启用强制前缀，仅比较订阅登记前后的聚合清单和逐凭据模型清单，未发出模型请求，2026-12-19。
+33. 官方文档与实测：同来源 28 的读取命令，路径为 `config.example.yaml`，核对第 12 至 21 行。临时实例中将 `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 同时写为 `embed` 时遇到目录解析错误，省略这些键并使用 `-local-model` 则成功启动；没有分别测试各键，2026-12-19，8.1.31。
+34. 实测：临时 CLIProxyAPI 8.1.31，回环模拟 Chat Completions、Messages 和 Responses 上游。用同一条带工具声明、图片与文件标记的流式请求，对照 OpenAI 兼容、带变体名的模拟 OpenRouter、Anthropic 兼容和模拟 Codex API key 路径。分别记录上游收到的服务档和下游起始与结束事件的用量，2026-12-19。
+35. 实测：临时 CLIProxyAPI 8.1.8 与 8.1.31，模拟 Codex 上游提供固定的输入、缓存命中与输出计数，分别对照流式开头、末尾与非流式的用量，2026-12-19。
+36. 实测：使用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，对每种来源分别核对入口。订阅凭据的目标注册与冲突对照见 `tests/test_probe.py`、`tests/test_launch.py` 和 `tests/test_doctor.py`，命令为 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py`，2026-12-20。
+37. 源码：同来源 28 的读取命令，路径为 `internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/service_models.go` 与 `sdk/cliproxy/auth/credential_renewal.go`，核对 `requires_sign_in`、`next_action` 和凭据停用条件，2026-12-20，8.1.31。

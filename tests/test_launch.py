@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import yaml
@@ -23,6 +23,7 @@ from claudex import cli, config, doctor, launch, paths, profiles, view
 from claudex import lineup as lineup_module
 from claudex.config import Config, Tier
 from claudex.effort import EffortLevel
+from claudex.gateway import render
 from claudex.gateway.client import GatewayClient
 from claudex.lineup import Lineup, Model, Price
 from claudex.output import LaunchError, UsageError
@@ -35,7 +36,7 @@ from conftest import (
     Roots,
     free_port,
 )
-from fake_gateway import definition
+from fake_gateway import credential, definition
 from fake_services import OPENROUTER_CATALOG, FakeServices
 
 type WriteConfig = Callable[[str], Path]
@@ -177,6 +178,15 @@ LINEUP = Lineup(
     ),
     origins={"sub": "live", "or": "live", "plan": "none", "oa": "none"},
     missing=(),
+)
+
+
+SAVE_PROOF = replace(
+    LINEUP,
+    source_proofs={
+        model.gateway_id: lineup_module.SourceProof(frozenset({model.source}))
+        for model in LINEUP.models
+    },
 )
 
 
@@ -507,9 +517,8 @@ def _view_model() -> object:
         ("model-b", {"main": "sub/model-b"}, None),  # 只有 main 含有 sub/model-b
         ("opus", {}, "级别名"),  # 直接输入 /model opus 保存的是级别名
         ("or/vendor-model-c", {}, "main、wide"),  # 两个 profile 都含有
-        ("oa/model-zz", {}, "不对应"),  # 通用来源的 id 形状而 oa 没有列出
-        # 不在订阅通道的定义缓存里：说出真实的原因
-        ("model-q", {}, "不在网关模型定义的缓存中"),
+        ("oa/model-zz", {}, "未取得运行中的模型注册证据"),
+        ("model-q", {}, "未取得运行中的模型注册证据"),
         (None, {}, None),  # 菜单里选 Default：键被删去，什么都不做
     ],
 )
@@ -521,7 +530,7 @@ def test_absorb_saved_model(
     noted: str | None,
 ) -> None:
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    launch.absorb_saved_model(cfg, saved)
+    launch.absorb_saved_model(cfg, saved, found=SAVE_PROOF)
     assert {name: r.model for name, r in profiles.read().items()} == recorded
     for name in recorded:
         assert profiles.read()[name].main == cfg.profiles[name].main
@@ -531,6 +540,13 @@ def test_absorb_saved_model(
     else:
         assert noted in err
         assert "未记录" in err
+
+
+def test_verified_registration_does_not_replace_menu_eligibility(cfg: Config) -> None:
+    _cache_definitions({"codex": ["model-b"]})
+    found = replace(SAVE_PROOF, models=(), defined={"codex": frozenset({"model-b"})})
+    launch.absorb_saved_model(cfg, "model-b", found=found)
+    assert profiles.read() == {}
 
 
 def test_absorb_from_view_records_under_view_lock(
@@ -555,14 +571,14 @@ def test_absorb_from_view_records_under_view_lock(
         original(name, ref, main)
 
     monkeypatch.setattr(profiles, "remember", remember)
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert held == [True]
     assert profiles.read()["main"].model == "sub/model-b"
 
 
 def test_absorb_keeps_record_on_default(cfg: Config) -> None:
     profiles.remember("main", "sub/model-b", "sub/model-a")
-    launch.absorb_saved_model(cfg, None)
+    launch.absorb_saved_model(cfg, None, found=SAVE_PROOF)
     assert profiles.read()["main"].model == "sub/model-b"
 
 
@@ -600,15 +616,26 @@ def test_absorb_two_subscriptions(
     不在任何通道定义里的 id 不记。"""
     two = config.load_config(write_config(TWO_SUBSCRIPTIONS))
     _cache_definitions({"codex": ["model-a", "model-b"], "antigravity": ["model-g"]})
-    launch.absorb_saved_model(two, "model-b")
-    launch.absorb_saved_model(two, "model-g")
+    proof = replace(
+        SAVE_PROOF,
+        models=(
+            _model("cx/model-b", "codex", "model-b", "Model B"),
+            _model("ag/model-g", "antigravity", "model-g", "Model G"),
+        ),
+        source_proofs={
+            "model-b": lineup_module.SourceProof(frozenset({"cx"})),
+            "model-g": lineup_module.SourceProof(frozenset({"ag"})),
+        },
+    )
+    launch.absorb_saved_model(two, "model-b", found=proof)
+    launch.absorb_saved_model(two, "model-g", found=proof)
     assert {name: r.model for name, r in profiles.read().items()} == {
         "cx-p": "cx/model-b",
         "ag-p": "ag/model-g",
     }
     capsys.readouterr()
-    launch.absorb_saved_model(two, "opusplan")
-    assert "不在网关模型定义的缓存中" in capsys.readouterr().err
+    launch.absorb_saved_model(two, "opusplan", found=proof)
+    assert "未取得运行中的模型注册证据" in capsys.readouterr().err
     assert set(profiles.read()) == {"cx-p", "ag-p"}
 
 
@@ -622,26 +649,25 @@ def test_absorb_one_profile_two_sources_same_id(
     )
     two = config.load_config(write_config(text))
     _cache_definitions({"codex": ["model-x"], "antigravity": ["model-x"]})
-    launch.absorb_saved_model(two, "model-x")
-    assert profiles.read() == {}
-    assert (
-        "profile cx-p 的多个来源都提供这个模型，无法确定归属" in capsys.readouterr().err
+    proof = replace(
+        SAVE_PROOF,
+        source_proofs={
+            "model-x": lineup_module.SourceProof(frozenset({"cx", "ag"})),
+        },
     )
+    launch.absorb_saved_model(two, "model-x", found=proof)
+    assert profiles.read() == {}
+    assert "来源冲突" in capsys.readouterr().err
 
 
 def test_use_remembered_subscription_not_in_cache(
     cfg: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """记住的订阅模型只经 menu 的来源带来，而定义缓存里没有它：
-
-    提示说出真实的原因。
-    """
+    """缓存尚未登记菜单来源的模型时，保留候选给实时清单核对。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
     profiles.remember("main", "sub/model-q", "sub/model-a")
-    assert _use(cfg).remembered is None
-    err = capsys.readouterr().err
-    assert "sub/model-q" in err
-    assert "不在网关模型定义的缓存中" in err
+    assert _use(cfg).remembered == "sub/model-q"
+    assert capsys.readouterr().err == ""
 
 
 def _use(
@@ -758,7 +784,7 @@ def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
     _save_in_view("model-b")
     assert cli.main(["profile", "reset", "main"]) == 0
     assert _view_model() is None
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert profiles.read() == {}
 
 
@@ -767,7 +793,7 @@ def test_reset_other_profile_keeps_pending_save(cfg: Config) -> None:
     _save_in_view("model-b")
     assert cli.main(["profile", "reset", "lean"]) == 0
     assert _view_model() == "model-b"
-    launch.absorb_from_view(cfg)
+    launch.absorb_from_view(cfg, found=SAVE_PROOF)
     assert profiles.read()["main"].model == "sub/model-b"
 
 
@@ -791,11 +817,11 @@ def test_late_absorber_redoes_same_value_after_reset(
     同步前的再读仍按归属记下它，只是不重复打印提示。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
     _save_in_view("model-b")
-    assert launch.absorb_from_view(cfg) == "model-b"
+    assert launch.absorb_from_view(cfg, found=SAVE_PROOF) == "model-b"
     assert cli.main(["profile", "reset", "main"]) == 0
     assert profiles.read() == {}
     capsys.readouterr()
-    launch.late_absorber(cfg, "model-b")("model-b")
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
 
@@ -805,11 +831,13 @@ def test_late_absorber_records_once_cache_arrives(
 ) -> None:
     """启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
     同一个值这时按归属记下，不重复打印开头那条提示。"""
-    launch.absorb_saved_model(cfg, "model-b")
+    launch.absorb_saved_model(
+        cfg, "model-b", found=replace(SAVE_PROOF, source_proofs={})
+    )
     assert profiles.read() == {}
     assert "未记录" in capsys.readouterr().err
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    launch.late_absorber(cfg, "model-b")("model-b")
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
 
@@ -819,7 +847,7 @@ def test_late_absorber_records_only_new_saves(
 ) -> None:
     """同步前在锁内再读一次：与启动开头读到的相同时不重复提示，新的保存按规则记下。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
-    absorb = launch.late_absorber(cfg, "opus")
+    absorb = launch.late_absorber(cfg, "opus", found=SAVE_PROOF)
     absorb("opus")
     assert capsys.readouterr().err == ""
     absorb("model-b")
@@ -936,24 +964,13 @@ def test_picker_omits_unusable(cfg: Config) -> None:
     assert "oa/model-h" in [row["model"] for row in rows["options"]]
 
 
-def test_lineup_for_unusable_aborts_without_waiting(
-    cfg: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """这一次用到的模型不可用：立即中止，不为它等待网关；报错带读数、出处与办法。"""
-
-    def no_poll(*_args: object, **_kwargs: object) -> Lineup:
-        raise AssertionError("不应为不可用的模型轮询清单")
-
-    monkeypatch.setattr(lineup_module, "build_lineup", no_poll)
+def test_lineup_for_unusable_aborts_without_waiting(cfg: Config) -> None:
+    """本次必需位置已知不可用时不等待；报错包含输入上限与应对办法。"""
     selection = _selection(cfg)
+    found = replace(_with_unusable("sub/model-b"), routable=frozenset())
+    assert not launch._assess_launch(cfg, selection, found).pending
     with pytest.raises(LaunchError) as caught:
-        launch._lineup_for(
-            cfg,
-            cast("Any", None),
-            selection,
-            _with_unusable("sub/model-b"),
-            wait=True,
-        )
+        launch._check_lineup(selection, found)
     error = caught.value
     assert "profile main 的 opus 键" in error.message
     assert "sub/model-b" in error.message
@@ -964,13 +981,47 @@ def test_lineup_for_unusable_aborts_without_waiting(
     assert "--opus" in (error.fix or "")
 
 
+@pytest.mark.parametrize(
+    ("fallback", "tier_pending", "expected"),
+    [
+        ("missing-key", False, False),
+        ("insufficient", False, False),
+        ("missing-key", True, True),
+        ("insufficient", True, True),
+        ("missing-route", False, True),
+    ],
+)
+def test_launch_waits_for_required_tiers_or_recoverable_fallback(
+    cfg: Config,
+    write_keys: WriteKeys,
+    fallback: str,
+    tier_pending: bool,
+    expected: bool,
+) -> None:
+    if fallback != "missing-key":
+        write_keys("oa")
+    selection = replace(_selection(cfg), main="oa/model-h", remembered="sub/model-q")
+    found = _with_unusable("oa/model-h") if fallback == "insufficient" else LINEUP
+    absent = {"oa/model-h"} if fallback == "missing-route" else set()
+    if tier_pending:
+        absent.add("sub/model-b")
+    models = tuple(model for model in found.models if model.ref not in absent)
+    found = replace(
+        found,
+        models=models,
+        routable=frozenset(model.gateway_id for model in models),
+        defined={"codex": frozenset({"model-a", "model-b"})},
+    )
+    assert launch._assess_launch(cfg, selection, found).pending is expected
+
+
 def test_lineup_for_unknown_input_limit_message(cfg: Config) -> None:
     item = lineup_module.Unusable(
         replace(LINEUP.models[0], context=None), "unknown", None, "none"
     )
     found = replace(LINEUP, models=LINEUP.models[1:], unusable={"sub/model-a": item})
     with pytest.raises(LaunchError) as caught:
-        launch._lineup_for(cfg, cast("Any", None), _selection(cfg), found, wait=False)
+        launch._check_lineup(_selection(cfg), found)
     assert "sub/model-a" in caught.value.message
     assert "无法取得" in caught.value.message
 
@@ -1023,6 +1074,50 @@ def test_settings_display_names_from_catalog(
     assert labels["model-a"] == "Gateway A"
 
 
+def test_generated_upper_effort_preserves_other_fields_for_same_model(
+    cfg: Config,
+) -> None:
+    selection = _selection(cfg)
+    extra = {
+        "env": {"KEEP": "untouched"},
+        "modelSettings": {
+            "model-a": {
+                "effortLevel": "low",
+                "autoCompactWindow": 160000,
+                "maxEffortLevel": "medium",
+            },
+            "another": {"effortLevel": "low"},
+        },
+    }
+    original = json.dumps(extra, sort_keys=True)
+    settings = launch.build_settings(
+        cfg, selection, LINEUP, fast=False, renderer=None, extra=extra
+    )
+    block = settings["modelSettings"]
+    assert isinstance(block, dict)
+    assert block["model-a"] == {
+        "effortLevel": "low",
+        "autoCompactWindow": 160000,
+        "maxEffortLevel": "xhigh",
+    }
+    assert block["another"] == {"effortLevel": "low"}
+    assert _env(settings)["KEEP"] == "untouched"
+    assert json.dumps(extra, sort_keys=True) == original
+
+
+@pytest.mark.parametrize("saved", [None, "high"])
+def test_empty_effort_message_does_not_promise_subscription_omission(
+    saved: str | None,
+) -> None:
+    subscription = replace(LINEUP.models[0], efforts=())
+    generic = replace(LINEUP.models[2], efforts=())
+    subscription_text = launch._effort_text(saved, subscription)
+    assert "订阅来源" in subscription_text
+    assert "无法保证" in subscription_text
+    assert "不发送档位" in launch._effort_text(saved, generic)
+    assert "关闭推理" not in launch._effort_text(saved, generic)
+
+
 def test_settings_model_settings(cfg: Config) -> None:
     model_settings = _settings(cfg)["modelSettings"]
     assert isinstance(model_settings, dict)
@@ -1064,6 +1159,24 @@ def test_settings_session_file_matches_record(cfg: Config) -> None:
     assert _env(written)["CLAUDEX_SESSION_FILE"] == str(record_path)
 
 
+def test_session_epoch_is_passed_only_to_new_client_process(
+    cfg: Config,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = launch.SESSION_STARTED_ENV
+    monkeypatch.setenv(name, "10")
+    (roots.config / "claude.extra.json").write_text(
+        json.dumps({"env": {name: "20"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(launch.time, "time", lambda: 30.0)
+    assert launch._session_env(view.view_dir())[name] == "30.0"
+    assert name not in _env(_settings(cfg))
+    assert name not in launch.build_record(
+        _selection(cfg), LINEUP, fast=False, renderer=None, extras=cfg.extras
+    )
+
+
 def test_settings_without_fast_no_tier_header(
     cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1088,6 +1201,30 @@ def test_settings_fast_headers_from_extra(
     )
     headers = _env(_settings(cfg, fast=True))["ANTHROPIC_CUSTOM_HEADERS"]
     assert headers == "X-Extra: 2\nX-Claudex-Tier: fast"
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_settings_reserved_fast_header_is_controlled_only_by_option(
+    cfg: Config,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    fast: bool,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Inherited: 1")
+    (roots.config / "claude.extra.json").write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_CUSTOM_HEADERS": (
+                        "X-Extra: 2\nx-claudex-tier: slow\nX-Claudex-Tier: fast"
+                    ),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    headers = _env(_settings(cfg, fast=fast))["ANTHROPIC_CUSTOM_HEADERS"]
+    assert headers == ("X-Extra: 2\nX-Claudex-Tier: fast" if fast else "X-Extra: 2")
 
 
 def test_settings_extra_is_base(cfg: Config, roots: Roots) -> None:
@@ -1288,6 +1425,20 @@ def test_resolve_renderer(
         settings_file.write_bytes(original)
 
 
+@pytest.mark.parametrize("mode", [None, 0o600, 0o700])
+def test_configured_claude_path_must_be_executable_file(
+    mode: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = tmp_path / "invalid-claude"
+    if mode == 0o700:
+        candidate.mkdir(mode=mode)
+    elif mode is not None:
+        candidate.touch(mode=mode)
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(candidate))
+    with pytest.raises(LaunchError, match="CLAUDEX_CLAUDE_BIN"):
+        launch.claude_binary()
+
+
 def test_claude_binary_is_fake(fake_claude: FakeClaude) -> None:
     assert launch.claude_binary() == fake_claude.path
 
@@ -1388,6 +1539,35 @@ def _run(run_claudex: RunClaudex, *args: str) -> tuple[int, str, str]:
     return result.returncode, result.stdout, result.stderr
 
 
+def test_launch_keeps_independent_login_and_splits_old_runtime(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    main_claude: MainClaude,
+) -> None:
+    _warm(run_claudex, fake_claude)
+    directory = view.view_dir()
+    login = directory / view.CREDENTIALS_NAME
+    login.unlink()
+    login.write_text("synthetic-independent-login", encoding="utf-8")
+    login_file = login.stat()
+    shared = directory / ".last-update-result.json"
+    target = main_claude.dir / shared.name
+    target.write_text("synthetic-old-shared-state", encoding="utf-8")
+    shared.symlink_to(target)
+    snapshot = main_claude.snapshot()
+    for _ in range(2):
+        code, _out, err = _run(run_claudex)
+        assert code == 0, err
+        assert not shared.is_symlink()
+        assert not login.is_symlink()
+        assert login.stat() == login_file
+        assert "合并" not in err
+    assert len(fake_claude.runs()) == 3
+    assert main_claude.snapshot() == snapshot
+    del ready
+
+
 def test_launch_execs_claude(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
@@ -1401,22 +1581,15 @@ def test_launch_execs_claude(
     env = run["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
-    for name in (
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-    ):
-        assert name not in env
+    assert run["cleared_env_present"] == []
     # 使用者自己设的压缩窗口照传（设计 1.1 第 11 条）
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "123"
-    assert env["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1"
+    assert run["custom_headers_preserved"] is True
     for name in paths.ROOT_ENVS:
         assert env[name] == os.environ[name]
     settings = run["settings"]
     assert isinstance(settings, dict)
     assert settings["model"] == "model-a"
-    assert env.get("CLAUDEX_SESSION_FILE") != "/nonexistent"
     assert settings["env"]["CLAUDEX_SESSION_FILE"].startswith(str(paths.sessions_dir()))
     assert (view.view_dir() / "CLAUDE.md").is_symlink()
     del ready
@@ -1432,7 +1605,8 @@ def test_launch_fast(
     assert (
         settings["env"]["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1\nX-Claudex-Tier: fast"
     )
-    assert "Codex" not in err
+    assert "--fast 只向" not in err
+    assert "已请求 Codex Fast" in err
     del ready
 
 
@@ -1457,11 +1631,24 @@ def _warm(run_claudex: RunClaudex, fake_claude: FakeClaude) -> None:
     assert len(fake_claude.runs()) == 1
 
 
+@pytest.fixture
+def failed_launch(monkeypatch: pytest.MonkeyPatch, instant_lineup_clock: None) -> None:
+    """错误路径在进程内验证；意外进入 exec 时报告测试失败。"""
+    del instant_lineup_clock
+
+    def unexpected_exec(*_args: object) -> None:
+        pytest.fail("预期启动失败，却进入了 exec")
+
+    monkeypatch.setattr(launch.os, "execve", unexpected_exec)
+
+
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_tier_missing_from_lineup(
     ready: object,
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
@@ -1469,8 +1656,8 @@ def test_launch_tier_missing_from_lineup(
     config_file.write_text(
         text.replace('opus = "sub/model-b"', 'opus = "sub/model-bb"'), "utf-8"
     )
-    code, _out, err = _run(run_claudex)
-    assert code == 1
+    assert cli.main([]) == 1
+    err = capsys.readouterr().err
     assert "opus" in err
     assert "sub/model-bb" in err
     assert "sub/model-b" in err.replace("sub/model-bb", "")
@@ -1484,22 +1671,21 @@ def test_launch_unusable_slot_aborts_without_waiting(
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    fake_gateway: FakeGateway,
 ) -> None:
-    """haiku 用的直连模型没有写 context：启动中止，报错带出处与办法，不等待网关。
-
-    去掉 context 使网关配置被改写，这时启动本会等待用到的模型出现在清单里；不可用的
-    模型不在等待之列，所以远早于等待的时限结束。
-    """
+    """haiku 的直连模型没有 context：启动中止，不为这个位置轮询。"""
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
     config_file.write_text(
         text.replace('[models."oa/model-h"]\ncontext = 1000000\n', ""), "utf-8"
     )
-    started = time.monotonic()
+    before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 1
-    assert time.monotonic() - started < launch.LINEUP_WAIT
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v1/models"
+    ) == 2
     assert "profile main 的 haiku 键" in err
     assert "oa/model-h" in err
     assert "无法取得" in err
@@ -1530,12 +1716,16 @@ def test_launch_waits_for_model_after_rewrite(
     del ready
 
 
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_model_option_missing_from_lineup(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _warm(run_claudex, fake_claude)
-    code, _out, err = _run(run_claudex, "--model", "sub/model-zz")
-    assert code == 1
+    assert cli.main(["--model", "sub/model-zz"]) == 1
+    err = capsys.readouterr().err
     assert "sub/model-zz" in err
     assert "--model" in err
     assert len(fake_claude.runs()) == 1
@@ -1578,6 +1768,146 @@ def test_launch_saved_main_used_next_time(
     del ready
 
 
+def test_cold_launch_waits_for_required_slots_and_recovers_saved_candidate(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    cfg = config.load_config(paths.config_file())
+    render.sync(cfg, lineup_module.static_metadata(cfg))
+    profiles.remember("main", "sub/model-c", "sub/model-a")
+    early = {"data": [{"id": "oa/model-h"}]}
+    fake_gateway.set_data(
+        {
+            "startup": {"/v1/models": [early, early]},
+            "definitions": {
+                "codex": [
+                    definition("model-a"),
+                    definition("model-b"),
+                    definition("model-c"),
+                ]
+            },
+        }
+    )
+    assert not paths.definitions_cache_file().exists()
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 0) == "model-c"
+    assert "取自上次保存" in err
+
+
+def test_menu_omits_prefixed_id_shared_by_unconfigured_subscription(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    file = paths.config_file()
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('models = ["model-h"]', 'models = ["model-h", "model-new"]')
+        + '\n[models."oa/model-new"]\ncontext = 1000000\n',
+        encoding="utf-8",
+    )
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a"), definition("model-b")],
+                "antigravity": [definition("oa/model-new")],
+            }
+        }
+    )
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    settings = fake_claude.runs()[0]["settings"]
+    assert isinstance(settings, dict)
+    picker = settings["modelPicker"]
+    assert "oa/model-new" not in str(picker)
+    assert "oa/model-h" in str(picker)
+
+
+def test_sign_in_required_blocks_only_the_registered_target(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    path = paths.config_file()
+    text = path.read_text(encoding="utf-8").replace(
+        'opus = "sub/model-b"', 'opus = "sub/model-a"'
+    )
+    path.write_text(text, encoding="utf-8")
+    _warm(run_claudex, fake_claude)
+    _save_in_session("model-b")
+    unavailable = credential("codex", "1", "a@example.invalid", requires_sign_in=True)
+    healthy = credential("codex", "2", "b@example.invalid")
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+            "credentials": [unavailable, healthy],
+            "registrations": {
+                str(unavailable["name"]): ["model-b"],
+                str(healthy["name"]): ["model-a"],
+            },
+        }
+    )
+    code, out, err = _run(run_claudex, "models", "sub", "--json")
+    assert code == 0, err
+    assert [item["ref"] for item in json.loads(out)["models"]] == ["sub/model-a"]
+    code, _, err = _run(run_claudex, "--all", "sub/model-b")
+    assert code == 1
+    assert "凭据" in err
+    assert len(fake_claude.runs()) == 1
+    code, _, err = _run(run_claudex)
+    assert code == 0, err
+    assert profiles.read() == {}
+    assert _main_of(fake_claude, 1) == "model-a"
+    settings = fake_claude.runs()[1]["settings"]
+    assert isinstance(settings, dict)
+    assert "model-b" not in str(settings["modelPicker"])
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    code, _, err = _run(run_claudex)
+    assert code == 0, err
+    assert _main_of(fake_claude, 2) == "model-a"
+    assert profiles.read()["main"].model == "sub/model-b"
+
+
+def test_saved_model_from_colliding_registration_is_not_recorded(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    file = paths.config_file()
+    text = file.read_text(encoding="utf-8")
+    file.write_text(
+        text.replace('opus = "sub/model-b"', 'opus = "sub/model-a"'), encoding="utf-8"
+    )
+    _warm(run_claudex, fake_claude)
+    _save_in_session("model-b")
+    fake_gateway.set_data(
+        {
+            "definitions": {
+                "codex": [definition("model-a"), definition("model-b")],
+                "antigravity": [definition("model-b")],
+            }
+        }
+    )
+    code, _out, err = _run(run_claudex)
+    assert code == 0, err
+    assert profiles.read() == {}
+    assert "来源冲突" in err
+    assert _main_of(fake_claude, 1) == "model-a"
+    settings = fake_claude.runs()[1]["settings"]
+    assert isinstance(settings, dict)
+    assert "model-b" not in str(settings["modelPicker"])
+
+
 def test_launch_saved_tier_name_not_remembered(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
@@ -1596,12 +1926,9 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     run_claudex: RunClaudex,
     fake_claude: FakeClaude,
     roots: Roots,
+    fake_gateway: FakeGateway,
 ) -> None:
-    """记住的主模型不在清单里：从 main 开始并提示，记录保留，不为它等待网关。
-
-    改一处来源的 models 使网关配置被改写：这时启动会等待这一次用到的模型出现，
-    记住的主模型不在等待之列，所以启动远早于等待的时限结束。
-    """
+    """配置已改写时，也不为唯一缺失的可选主模型额外轮询。"""
     _warm(run_claudex, fake_claude)
     config_file = roots.config / "claudex.toml"
     text = config_file.read_text(encoding="utf-8")
@@ -1611,10 +1938,12 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     # model-zz 在定义的缓存里（于是 menu 的 sub 含有它），但不在网关的 /v1/models 里
     _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
     profiles.remember("main", "sub/model-zz", "sub/model-a")
-    started = time.monotonic()
+    before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 0, err
-    assert time.monotonic() - started < launch.LINEUP_WAIT
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v1/models"
+    ) == 2
     assert "sub/model-zz" in err
     assert _main_of(fake_claude, 1) == "model-a"
     assert profiles.read()["main"].model == "sub/model-zz"
@@ -1657,10 +1986,10 @@ def test_launch_prints_one_line(
 def test_launch_line_states_fast(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
-    """带 --fast 时启动那一行以“Fast 已开启”结尾，不带时不写 Fast。"""
+    """带 --fast 时启动那一行以“已请求 Codex Fast”结尾，不带时不写 Fast。"""
     code, _out, err = _run(run_claudex, "--fast")
     assert code == 0, err
-    assert _launch_line(err).endswith("，Fast 已开启")
+    assert _launch_line(err).endswith("，已请求 Codex Fast")
     code, _out, err = _run(run_claudex)
     assert code == 0, err
     assert "Fast" not in _launch_line(err)
@@ -1770,8 +2099,13 @@ def test_launch_remembered_used_while_main_lacks_key(
     del ready
 
 
+@pytest.mark.usefixtures("failed_launch")
 def test_launch_dropped_candidate_and_main_lacks_key_aborts(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude, roots: Roots
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """候选因为不在清单里被丢下、main 所在来源缺 key：中止。"""
     _warm(run_claudex, fake_claude)
@@ -1781,9 +2115,8 @@ def test_launch_dropped_candidate_and_main_lacks_key_aborts(
     )
     _cache_definitions({"codex": ["model-a", "model-b", "model-zz"]})
     profiles.remember("spare-main", "sub/model-zz", "spare/model-s")
-    code, _out, err = _run(run_claudex, "--profile", "spare-main")
-    assert code == 1
-    assert "claudex key set spare" in err
+    assert cli.main(["--profile", "spare-main"]) == 1
+    assert "claudex key set spare" in capsys.readouterr().err
     assert len(fake_claude.runs()) == 1
     del ready
 
@@ -1941,6 +2274,7 @@ def test_client_key_helper_checked(
     del ready
 
 
+@pytest.mark.usefixtures("instant_lineup_clock")
 @pytest.mark.parametrize("broken", ["mode", "format"])
 def test_unused_source_with_bad_key_skipped(
     ready: object,

@@ -1,6 +1,6 @@
 # Claude Code 在专用启动设置与视图目录下的行为
 
-本档案记载 Claude Code 在两种安排之下的行为：一份以 `--settings` 传入的专用启动设置，模型请求经 `ANTHROPIC_BASE_URL` 发往本机的网关；一个由 `CLAUDE_CONFIG_DIR` 指向的视图目录，其中除用户设置之外的条目都是指向使用者 Claude 配置目录的链接。读数出自官方文档、变更说明与对一个假网关的实验。各节回答下面的问题：
+本档案记载 Claude Code 在两种安排之下的行为：一份以 `--settings` 传入的专用启动设置，模型请求经 `ANTHROPIC_BASE_URL` 发往本机的网关；一个由 `CLAUDE_CONFIG_DIR` 指向的视图目录，其中通过链接与普通会话共用历史和指令。读数出自官方文档、变更说明与对一个假网关的实验。各节回答下面的问题：
 
 - §1“要点”：哪些行为已经实测，哪些只有文档，哪些没有核实。
 - §2“读数怎样得到”：实验的形态，读数在什么条件下成立。
@@ -11,7 +11,7 @@
 - §7“`CLAUDE_CONFIG_DIR` 与由链接组成的配置目录”：经链接读写配置、会话记录与 `.claude.json` 的表现。
 - §8“项目一级的设置与权限规则的保存位置”：项目设置在哪里，从主目录启动时权限规则写入哪个文件。
 - §9“请求、鉴权与网关的模型发现”：请求发往哪个路径，凭据放在哪些请求头里。
-- §10“状态栏的输入”：状态栏命令收到的 JSON 里 `model`、`cost`、`effort`、`rate_limits`、`prompt_cache`、`context_window` 的口径与出现的条件。
+- §10“状态栏的输入”：状态栏命令收到的字段、刷新时机、主对话转录中的响应边界，以及断流对计量的影响。
 
 网关一侧的配置、推理档位的夹紧与管理接口不在本档案里，见调研档案“CLIProxyAPI v8：claudex 用到的配置与接口”。先读 §1“要点”。
 
@@ -25,7 +25,8 @@
 - 文档写明 `/model` 的回车选择写入用户设置的 `model`，没有查到能关掉这次写入的开关（§6“会话里的选择保存到哪里”）。
 - `CLAUDE_CONFIG_DIR` 指向一个由链接组成的目录时，Claude Code 经链接照常读写主配置，会话记录与 `.claude.json` 都落在链接所指的位置，两种启动方式的会话可以互相 `--continue`；主配置里还没有的条目被建在这个目录里（§7“`CLAUDE_CONFIG_DIR` 与由链接组成的配置目录”）。
 - 项目一级的设置不随 `CLAUDE_CONFIG_DIR` 改变；从主目录启动时，当前目录的 `.claude` 就是主配置目录，“以后不再询问”的规则写入它的 `settings.local.json`（§8“项目一级的设置与权限规则的保存位置”）。
-- 以上实测的读数都取自 Claude Code 2.1.332 的非交互会话，客户端不获取远端的特性开关。交互界面里 `/model` 的回车与 `/effort` 的保存经视图目录写在哪里，2026-12-05 在 2.1.336 的交互会话里读到，见 §6“会话里的选择保存到哪里”；信任对话框写在哪里，交互会话在 `.claude.json` 里记下的内容带不带网关的模型 id，状态栏输入里网关会话的几个字段怎样取值，仍未核实，各条写在 §7.5“没有核实的几件”与 §10.3“网关会话里没有核实的几件”。
+- 以上实测的读数都取自 Claude Code 2.1.332 的非交互会话，客户端不获取远端的特性开关。交互界面里 `/model` 的回车与 `/effort` 的保存经视图目录写在哪里，2026-12-05 在 2.1.336 的交互会话里读到，见 §6“会话里的选择保存到哪里”；信任对话框写在哪里，交互会话在 `.claude.json` 里记下的内容带不带网关的模型 id，状态栏输入里网关会话的部分字段怎样取值，仍未核实，各条写在 §7.5“没有核实的几件”与 §10.3“网关会话里没有核实的几件”。
+- 状态栏的用量快照可能包含流式开头的输入估计，同一个响应的用量又可能在转录中出现多次。计量时需要区分刷新、内容块与完成响应，见 §10.4“主对话的响应与用量”。
 
 ## 2. 读数怎样得到
 
@@ -39,7 +40,7 @@
 
 读数成立的条件有两条。其一，会话是非交互的，交互界面本身没有看过；文档写明 `-p` 模式下 `/model` 只对当前会话生效，所以保存一类的行为只能在交互会话里核对。其二，客户端不获取远端的特性开关，特性开关打开之后行为是否相同，未核实：缺少一组联网的交互会话读数，需要在真实的会话里核对。
 
-下文的几个名称：“主配置目录”指使用者的 Claude 配置目录（实验里是假主目录下的 `.claude/`），其中的 `settings.json` 称为“主设置”；“隔离目录”指以 `CLAUDE_CONFIG_DIR` 指向的另一个配置目录，其中放什么随实验而定（§7.2）；“视图目录”是隔离目录的一种，其中除用户设置之外的条目都是指向主配置目录的链接（§7.3）。
+下文的几个名称：“主配置目录”指使用者的 Claude 配置目录（实验里是假主目录下的 `.claude/`），其中的 `settings.json` 称为“主设置”；“隔离目录”指以 `CLAUDE_CONFIG_DIR` 指向的另一个配置目录，其中放什么随实验而定（§7.2）；“视图目录”是隔离目录的一种，借助链接共享主配置的部分条目（§7.3“视图目录中的共享条目与跨目录接续”）。
 
 “文档”指 `code.claude.com/docs/en/` 下各页的原始 Markdown，“变更说明”指 Claude Code 仓库的 `CHANGELOG.md`；两者取得的日期写在各句的括注与文末的来源里。
 
@@ -105,6 +106,8 @@ Claude Code 不认识的模型 id（例如网关上的 `gw/beta`）经 `--model`
 ### 4.3 `modelSettings`
 
 `modelSettings` 是以模型名为键的对象，每个条目可以有 `effortLevel`、`maxEffortLevel` 与 `autoCompactWindow`。文档写明 `effortLevel` 取“one of `"low"`, `"medium"`, `"high"`, or `"xhigh"`”，`autoCompactWindow` 是“a token count of `100000` or more, or `"auto"`”（官方文档，2026-11-29，对照 2.1.332；来源 2）；`maxEffortLevel` 自 2.1.267 起，“caps the effort level on every provider … users can still pick a lower level”（变更说明，2026-11-29；来源 11）。窗口另受模型窗口的封顶：“Whichever way you set the window, Claude Code caps it at the model's context window.”（官方文档，2026-11-29；来源 1）。
+
+在同一模型上，用户设置保存 `effortLevel: low`，启动设置指定 `maxEffortLevel: medium` 时，模拟上游收到 `low`；命令行另选 `xhigh` 时收到 `medium`。默认强度与上限可以同时生效，上限不会替代较低的保存值（实测，2026-12-19，2.1.353；来源 24）。
 
 `modelSettings` 的键可以直接写成网关的模型 id，实测读数如下（实测，2026-11-29 与 2026-12-01，2.1.332；来源 12）：
 
@@ -190,9 +193,11 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 - 不放 `CLAUDE.md` 与 `rules` 的链接时，从主目录或它的子目录启动，标记仍然各出现一次，因为主目录的 `.claude/` 被当作上层目录的项目 `.claude/` 读入；从主目录之外启动时标记为零。放了链接之后没有重复读入（实测，2026-12-01，2.1.332；来源 13）。
 - 从主目录本身启动、隔离目录里不放 `settings.json` 时，主配置的 hook 仍然触发一次，因为主配置的 `settings.json` 这时被当作项目设置读入；同时放副本时 hook 也只触发一次（实测，2026-12-01，2.1.332；来源 13）。
 
-### 7.3 视图目录：除用户设置之外全是链接
+### 7.3 视图目录中的共享条目与跨目录接续
 
-“视图目录”指这样一个目录：主配置目录的每个顶层条目在其中各有一个同名的链接指向它，`settings.json` 是自己的一份，`.claude.json` 链接到主目录下的那一份；以 `CLAUDE_CONFIG_DIR` 指向它运行（实测，2026-12-01，2.1.332；来源 15）。
+在 2.1.353 的非交互对照中，先保持配置目录不变只换模型，再保持模型不变只换配置目录，最后在同一目录继续。无论从普通配置还是视图开始，主指令标记在各次请求中都依次出现 1、1、2、2 次，项目指令和规则标记各保持 1 次。去掉视图里主指令与规则的链接后，两种标记都消失了，项目指令仍在。跨目录接续可能再次带入主指令，这个实验没有测量一般情况下的额外 token 数（实测，2026-12-19；来源 24）。
+
+以下是另一组实验。以 `CLAUDE_CONFIG_DIR` 指向临时视图目录，其中 `settings.json` 是独立副本，其他顶层条目链接到主配置目录，`.claude.json` 链接到主目录中的同名文件（实测，2026-12-01，2.1.332；来源 15）。
 
 - 会话记录写在主配置目录的 `projects/` 下（经链接），视图目录里没有多出不是链接的条目，主配置目录的 `settings.json` 没有被改动过（实测，2026-12-01，2.1.332；来源 15）。
 - 接续：视图会话之后，以普通方式（不设 `CLAUDE_CONFIG_DIR`）在同一目录 `--continue`，接上了视图会话，会话标识相同，请求里的消息数由 2 变 4；再以视图方式 `--continue`，接上同一个会话，消息数为 6（实测，2026-12-01，2.1.332；来源 15）。
@@ -219,7 +224,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 下面几件都要在真实的交互会话里读取，维护者在一个假主目录里以视图目录运行交互会话就能核对。
 
 - 交互会话在 `.claude.json` 里按项目记下的状态与用量带不带模型 id：上面的读数只取自非交互会话，缺少交互会话的读数。
-- 登录凭据被刷新、使用者的 `CLAUDE.md` 在会话里被改写时，视图目录里的链接是否保留：缺少这两种写入发生之后的读数。Claude Code 改写 `.claude.json` 的办法是对链接所指的路径做改名替换（§7.3），其余文件是否同样如此没有读数。
+- 登录凭据被刷新、使用者的 `CLAUDE.md` 在会话里被改写时，视图目录里的链接是否保留：缺少这两种写入发生之后的读数。Claude Code 改写 `.claude.json` 的办法是对链接所指的路径做改名替换（§7.3“视图目录中的共享条目与跨目录接续”），其余文件是否同样如此没有读数。
 - 正在运行的会话保存一项设置之前是否重读设置文件：缺少读数。文档与变更说明里相关的只有 2.1.323 一条“Fixed a setting saved in a running session undoing a hand edit made to `settings.json` moments earlier”（变更说明，2026-11-29；来源 11）。
 - Claude Code 以“写临时文件再改名”保存设置时使用什么临时文件名：没有取得读数。
 
@@ -257,7 +262,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 
 核对：2026-11-05
 
-状态栏由设置键 `statusLine` 设定（`type: "command"` 与 `command`），Claude Code 将一段 JSON 经标准输入交给命令，显示命令打印到标准输出的内容（官方文档，2026-11-29，对照 2.1.332；来源 7）。下面只记 `model`、`cost`、`effort`、`rate_limits`、`prompt_cache`、`context_window` 六组字段。
+状态栏由设置键 `statusLine` 设定（`type: "command"` 与 `command`），Claude Code 将一段 JSON 经标准输入交给命令，显示命令打印到标准输出的内容（官方文档，2026-11-29，对照 2.1.332；来源 7）。除显示字段外，`session_id` 和 `transcript_path` 可用于定位主对话，见 §10.4“主对话的响应与用量”。
 
 ### 10.1 刷新与取消
 
@@ -276,10 +281,10 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 | `prompt_cache` | 主对话的提示缓存统计，键见表下 | 主对话第一次 API 响应之后；要 2.1.251 或更新 |
 | `context_window.total_input_tokens`、`.total_output_tokens` | 取自最近一次 API 响应，输入含缓存的读写 | 文档没有写缺席的条件 |
 | `context_window.context_window_size` | 窗口的最大 token 数 | 同上 |
-| `context_window.used_percentage`、`.remaining_percentage` | 按 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` 预先算好的百分比；设了 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 时它不表示何时压缩 | 会话早期可能为 `null` |
-| `context_window.current_usage` | `input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` | 第一次 API 响应之前与 `/compact` 之后可能为 `null` |
+| `context_window.used_percentage`、`.remaining_percentage` | 本地会话从 2.1.336 起，已用比例的分母在开启自动压缩时为自动压缩窗口，关闭时为 `context_window_size`；剩余比例为 100 减去已用比例 | 会话早期可能为 `null` |
+| `context_window.current_usage` | 最近一次 API 调用的 `input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` | 首次响应之前为 `null`；`/compact` 后至下次调用之前可为 `null` 或全零 |
 
-表里的口径出自 statusline 页字段表的转述（官方文档，2026-11-29，对照 2.1.332；来源 7）。
+表里的口径出自 statusline 页字段表的转述（官方文档，2026-11-29，对照 2.1.332；其中 `context_window` 的口径于 2026-12-19 复核；来源 7）。
 
 `rate_limits` 的出现条件，原文是“appears only for claude.ai Pro, Max, and Ultra subscribers, or behind a Claude apps gateway that sets a spend limit for you. Even then, it appears only after the first API response in the session. Each window (`five_hour`, `seven_day`, `spend_limit`) may be independently absent, and Claude Code drops a window once its `resets_at` time passes.”（官方文档，2026-11-05；来源 7）。按型号的额度不在状态栏的输入里：2.1.280 与 2.1.281 的程序里，状态栏载荷的构造段只放入 `five_hour`、`seven_day` 与 `spend_limit`，程序里按型号的 `model_scoped` 属于 `/usage` 面板（源码，2026-09-24，2.1.280 与 2.1.281；来源 17）；以后的版本有没有变，可以使用 `LC_ALL=C grep -aoE '.{80}model_scoped.{120}' <程序>` 检查，2.1.332 上没有检查。
 
@@ -287,13 +292,23 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 
 ### 10.3 网关会话里没有核实的几件
 
-下面几件只能在交互的网关会话里读到，都未核实，缺少一次以 `--settings` 加本机网关运行的交互会话中的状态栏原始输入；维护者在这样的会话里让状态栏命令将收到的 JSON 存下来，就能核对：
+以下细节未核实。可在隔离的交互会话中让状态栏命令只输出相应字段，用预设值作对照：
 
 - `model.id` 是否带 `[1m]` 一类的后缀，`model.display_name` 对不认识的 id 与 `modelPicker` 行的 `label` 取什么。
 - 不认识的 id 之下 `effort` 是否出现：§4.1 读到这样的 id 照常发出档位，但状态栏是否把它当作支持推理强度的模型没有读数；所选的档位高于 `maxEffortLevel` 时界面与 `effort.level` 怎样显示。
-- `cost.total_cost_usd` 对不认识的 id 怎样计价，是否包含 subagent 的花费。
+- `cost.total_cost_usd` 对不认识的 id 采用什么价格，是否包含 subagent 的花费。一次交互实验的估价比同组非交互主对话高 0.00104 美元，恰好与两次辅助请求的预设用量对应，但不足以推断一般规则（实测，2026-12-19，2.1.353；来源 21）。
 - 经网关、以 `apiKeyHelper` 鉴权的会话里 `rate_limits` 是否出现。文档写明网关应当原样转发 `anthropic-ratelimit-unified-*` 响应头（官方文档，llm-gateway-protocol 页，2026-11-29，原文未摘录；来源 5），但会话的输入里有没有这个字段，取决于网关与上游是否给出这些头。
 - `context_window.context_window_size` 对不认识的 id 是否是 1000000，带 `modelSettings` 的 `autoCompactWindow` 时是否改变。旁证是 §4.3“`modelSettings`”末段 `/context` 与 `/config` 的读数；状态栏输入里的这个字段本身没有读取。
+
+### 10.4 主对话的响应与用量
+
+官方状态栏字段表中，`session_id` 标识会话，`transcript_path` 指向会话转录。`prompt_id` 对应用户提示，一次提示可以引起多次请求。`cost.total_duration_ms` 跨接续累计，但不包括会话没有运行的时间，不能用来反推本次启动时刻。`cost.total_cost_usd` 是客户端估价。字段表没有列出按响应区分的请求标识或逐模型累计用量（官方文档，2026-12-19；来源 7）。
+
+同一组模拟请求中，交互状态栏的 `current_usage` 既出现过流式开头的输入估计，也出现过最终读数。两个连续响应的最终用量可以完全相同。独立的非交互对照中，三次主请求在转录里分别留下 4、4、2 个助手内容块，按响应各取一次用量，普通输入、缓存读、缓存写和输出合计为 `3000, 28000, 0, 320`，与预设和非交互的 `result.usage` 相同。这个结果事件不属于交互状态栏输入（实测，2026-12-19，2.1.353；来源 21）。
+
+在模拟 Messages 服务返回两个文本块的实验中，同一响应的两个 `assistant` 块有相同的 `requestRef`，`apiBlockIndex` 依次递增。按块累加会把同一份用量计算两次。隔离测试另行构造了两个块之间插入工具返回、不同请求复用同一消息标识的情况，用于验证响应分组（实测与测试，2026-12-19；来源 22、23）。
+
+完整的转录行和 `end_turn` 也可能出现在断流之后。模拟服务在最终用量到达前断开，客户端写出了 `end_turn`，但保留的仍是开头的 60000 输入和零输出。相反，最终增量已经到达、仅缺 `message_stop` 时，客户端记录了最终用量。首次响应因 `max_tokens` 结束、后续请求失败时，首次响应的最终用量仍在。整个进程的退出码不能用于判断每个响应是否完成（实测，2026-12-19，2.1.353；来源 23）。
 
 ## 来源
 
@@ -303,7 +318,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 4. 官方文档：env-vars 页，`curl -fsSL https://code.claude.com/docs/en/env-vars.md`，2026-11-29 与 2026-12-01。
 5. 官方文档：llm-gateway-protocol 页，`curl -fsSL https://code.claude.com/docs/en/llm-gateway-protocol.md`，2026-11-29。
 6. 官方文档：llm-gateway-connect 页，`curl -fsSL https://code.claude.com/docs/en/llm-gateway-connect.md`，2026-11-29。
-7. 官方文档：statusline 页与 feature-availability 页，`curl -fsSL https://code.claude.com/docs/en/statusline.md`、`curl -fsSL https://code.claude.com/docs/en/feature-availability.md`，2026-11-05 与 2026-11-29。
+7. 官方文档：statusline 页与 feature-availability 页，`curl -fsSL https://code.claude.com/docs/en/statusline.md`、`curl -fsSL https://code.claude.com/docs/en/feature-availability.md`，2026-11-05 与 2026-11-29；2026-12-19 重读 statusline 页的刷新、字段表与上下文用量说明。
 8. 官方文档：hooks 页，`curl -fsSL https://code.claude.com/docs/en/hooks.md`，2026-12-01。
 9. 官方文档：errors 页，`curl -fsSL https://code.claude.com/docs/en/errors.md`，2026-12-01。
 10. 官方文档：cli-reference 页，`curl -fsSL https://code.claude.com/docs/en/cli-reference.md`，2026-11-29 与 2026-12-01。
@@ -317,3 +332,7 @@ Default 一行的指向（实测，2026-11-29，2.1.332；来源 12）：
 18. 实测：交互会话里的保存实验，共两轮，使用假主目录、视图目录与本地的假网关，由维护者在终端里操作，另有一个进程每 0.2 秒记录一次视图目录用户设置的变化，2026-12-05，Claude Code 2.1.336；原始记录不随仓库保存。
 19. 实测：输出上限的实验，隔离的假主目录，`claude -p` 只连接本机的假网关，假网关记下每次请求的 `max_tokens`，实验分三种情形：不认识的 id、`modelPicker` 行写了 `behavesAs` 的 id、第一次回答报告在 32000 处截断；2026-12-05，Claude Code 2.1.337；原始记录不随仓库保存。
 20. 实测：经网关的交互会话，从主目录启动，读 `/context`、`/config`、`/status` 与状态栏，另在不经 `CLAUDE_CONFIG_DIR` 的普通会话里从主目录启动、看是否弹出信任框，2026-12-05 与 2026-12-06，Claude Code 2.1.337；原始记录不随仓库保存。
+21. 实测：临时配置目录、CLIProxyAPI 8.1.31 与模拟 Responses 上游。按工具返回推进三次主响应，普通输入均为 1000，缓存读依次为 9000、9000、10000，缓存写均为 0，输出依次为 100、100、120。比较交互状态栏的用量变化、独立非交互转录与 `-p --output-format stream-json --verbose` 的结果，2026-12-19，Claude Code 2.1.353。
+22. 合成测试：`tests/test_statusline.py` 的 `test_settle_counts_equal_requests_and_retracts_conflicting_group` 与 `test_legacy_message_ids_are_scoped_to_the_call_boundary`，分别构造含请求引用和无请求引用的多块响应，2026-12-19。
+23. 实测：临时配置目录、回环模拟 Messages 服务，分别以 `claude -p` 对照正常结束、输出上限、流内错误、最终增量前断开、最终增量后断开和客户端中断。首次响应发送两个内容块，开头用量为 60000 输入、零输出，最终为 10 普通输入、80 缓存读、零缓存写、20 输出，后续请求返回 400。比较各块的终止原因与用量，2026-12-19，Claude Code 2.1.353。
+24. 实测：临时主配置和视图目录、回环模拟 Messages 服务，使用 `claude -p --strict-mcp-config --no-chrome --tools ''` 配合 `--session-id` 和 `--resume`。分别为主指令、用户规则与项目指令设置独立标记，统计各次请求中的出现次数；另以同一网关模型核对默认档位与上限，2026-12-19，Claude Code 2.1.353。

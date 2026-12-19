@@ -26,6 +26,8 @@ from conftest import (
 )
 from fake_gateway import DATA_NAME, LOG_NAME, cooldown, credential, definition
 
+pytestmark = pytest.mark.usefixtures("instant_lineup_clock")
+
 type WriteConfig = Callable[[str], Path]
 type WriteKeys = Callable[..., dict[str, str]]
 
@@ -115,6 +117,82 @@ def test_healthy(ready: Path) -> None:
     findings = _run(ready)
     assert {f.section for f in findings} == SECTIONS
     assert [f for f in findings if f.level == "fail"] == []
+
+
+def test_doctor_fix_preserves_live_record_when_configured_port_changes(
+    ready: Path,
+) -> None:
+    path = paths.gateway_pid_file()
+    before = path.read_bytes()
+    current = load_config(ready)
+    text = ready.read_text(encoding="utf-8")
+    ready.write_text(
+        text.replace(f"port = {current.port}", f"port = {free_port()}"),
+        encoding="utf-8",
+    )
+    findings = _run(ready, fix=True)
+    assert path.read_bytes() == before
+    assert "fail" in _levels(findings, "网关")
+
+
+def test_doctor_checks_last_round_credentials_and_lineup(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    routes = {"data": [{"id": "oa/model-h"}]}
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "startup": {
+                "/v1/models": [routes, routes],
+                "/v8/management/credentials": [{"files": []}],
+            },
+        }
+    )
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    assert not [f for f in findings if f.level == "fail"]
+    assert "来源 sub 有可用的凭据" in _text(_of(findings, "key 与登录"))
+    assert "没有凭据" not in _text(_of(findings, "key 与登录"))
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        "/v8/management/credentials"
+    ) == 2
+
+
+def test_doctor_waits_for_required_credential_alone(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    credential_path = "/v8/management/credentials"
+    fake_gateway.set_data({**_defs(), "startup": {credential_path: [{"files": []}]}})
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    text = _text(_of(findings, "key 与登录"))
+    assert "来源 sub 有可用的凭据" in text
+    assert "没有凭据" not in text
+    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
+        credential_path
+    ) == 2
+    assert not paths.definitions_cache_file().exists()
+
+
+def test_doctor_does_not_retry_rejected_credentials_while_route_converges(
+    ready: Path,
+    fake_gateway: FakeGateway,
+) -> None:
+    paths.management_key_file().write_text("d" * 64 + "\n", encoding="utf-8")
+    routes = {"data": [{"id": "model-a"}]}
+    fake_gateway.set_data({**_defs(), "startup": {"/v1/models": [routes, routes]}})
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    seen = [entry.get("path") for entry in fake_gateway.requests()[before:]]
+    assert seen.count("/v1/models") == 3
+    assert seen.count("/v8/management/credentials") == 1
+    assert seen.count("/v8/management/routing/model-definitions/codex") == 1
+    assert "401" in _text(_of(findings, "key 与登录"))
+    issues = [
+        f.message for f in findings if "oa/model-h" in f.message and f.level == "fail"
+    ]
+    assert issues
+    assert all("无法核实模型来源" in message for message in issues)
 
 
 # --------------------------------------------------------------------------
@@ -283,6 +361,31 @@ def test_credential_unusable_is_fail(
         f.level == "fail" and "claudex login sub" in (f.fix or "") for f in findings
     )
     assert not any(f.level == "ok" for f in findings)
+
+
+def test_profile_requires_usable_credential_for_the_target_model(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    invalid = credential("codex", "1", "a@example.invalid", requires_sign_in=True)
+    other = credential("codex", "2", "b@example.invalid")
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("model-a"), definition("model-b")]},
+            "credentials": [invalid, other],
+            "registrations": {
+                str(invalid["name"]): ["model-a"],
+                str(other["name"]): ["model-b"],
+            },
+        }
+    )
+    findings = _run(ready)
+    assert any(
+        f.level == "fail" and "sub/model-a" in f.message and "凭据" in f.message
+        for f in _of(findings, "profile")
+    )
+    assert any(
+        f.level == "ok" and "来源 sub" in f.message for f in _of(findings, "key 与登录")
+    )
 
 
 def test_credential_cooling_is_warn(ready: Path, fake_gateway: FakeGateway) -> None:
@@ -766,6 +869,7 @@ def test_listed_subscription_model_without_cache_is_info(
 
 def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> None:
     """网关没有运行、定义缓存存在而其中没有这个 id：记说明。"""
+    _run(ready, fix=True)  # 原 profile 齐全时写出定义缓存，其中只有 model-a。
     text = ready.read_text(encoding="utf-8")
     text = text.replace(
         '[sources.sub]\ntype = "codex"\n',
@@ -773,7 +877,6 @@ def test_listed_subscription_model_missing_from_cache_is_info(ready: Path) -> No
     )
     text = text.replace('opus = "sub/model-a"', 'opus = "sub/model-q"')
     ready.write_text(text, encoding="utf-8")
-    _run(ready, fix=True)  # 带 --fix 写出定义缓存，其中只有 model-a
     assert paths.definitions_cache_file().exists()
     process.stop(load_config(ready))
     findings = _run(ready)
@@ -929,6 +1032,28 @@ def test_claude_missing(
     assert "fail" in _levels(_run(ready), "Claude Code")
 
 
+def test_claude_configured_path_not_executable(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    not_executable = tmp_path / "not-executable"
+    not_executable.touch()
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(not_executable))
+    findings = _of(_run(ready), "Claude Code")
+    assert any(f.level == "fail" and str(not_executable) in f.message for f in findings)
+
+
+def test_claude_version_query_failure_is_reported_separately(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client = tmp_path / "client-without-version"
+    client.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    client.chmod(0o700)
+    monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(client))
+    findings = _of(_run(ready), "Claude Code")
+    assert any(f.level == "warn" and "版本" in f.message for f in findings)
+    assert all(f.level != "fail" for f in findings)
+
+
 def test_renderer_not_runnable(ready: Path) -> None:
     ready.write_text(
         ready.read_text(encoding="utf-8")
@@ -1071,6 +1196,58 @@ def test_main_settings_model_and_project_keys(
     assert "env.ANTHROPIC_BASE_URL" in text
     assert PLACEHOLDER not in text
     assert "oa/model-h" not in text
+
+
+@pytest.mark.parametrize(
+    "old_name", [".last-update-result.json", "mcp-needs-auth-cache.json"]
+)
+def test_special_view_files_are_reported_without_fixing_or_merging(
+    ready: Path,
+    main_claude: MainClaude,
+    old_name: str,
+    tmp_path: Path,
+) -> None:
+    directory = view.view_dir()
+    old_target = main_claude.dir / old_name
+    old_target.write_text("synthetic-old-shared-state", encoding="utf-8")
+    old_link = directory / old_name
+    old_link.symlink_to(old_target)
+    foreign_name = (
+        {".last-update-result.json", "mcp-needs-auth-cache.json"} - {old_name}
+    ).pop()
+    foreign_target = tmp_path / "foreign-placeholder"
+    foreign_target.touch()
+    foreign_link = directory / foreign_name
+    foreign_link.symlink_to(foreign_target)
+    login = directory / ".credentials.json"
+    login.unlink()
+    login.write_text("synthetic-independent-login", encoding="utf-8")
+    login_mode = login.stat().st_mode
+    ordinary = directory / "CLAUDE.md"
+    ordinary.unlink()
+    snapshot = main_claude.snapshot()
+    for fix in (False, True):
+        text = _text(_of(_run(ready, fix=fix), "视图"))
+        assert "独立登录凭据" in text
+        assert str(login) in text
+        assert "仍与主配置共享" in text
+        assert "下次正常启动" in text
+        assert foreign_name in text
+        assert "指向其他位置" in text
+        assert "未能并入" not in text
+        assert old_link.is_symlink()
+        assert foreign_link.is_symlink()
+        assert not login.is_symlink()
+        assert login.stat().st_mode == login_mode
+    assert ordinary.is_symlink()
+    for _ in range(2):
+        view.sync()
+        assert not old_link.exists()
+        assert not old_link.is_symlink()
+        assert foreign_link.readlink() == foreign_target
+        assert not login.is_symlink()
+    assert foreign_target.exists()
+    assert main_claude.snapshot() == snapshot
 
 
 def test_other_view_dirs_listed(ready: Path) -> None:

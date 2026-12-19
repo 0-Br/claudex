@@ -329,6 +329,28 @@ def test_source_type_unknown(write_config: WriteConfig) -> None:
     assert "magic" in error.message
 
 
+@pytest.mark.parametrize("value", ['["codex"]', '{name = "codex"}'])
+def test_source_type_must_be_string(write_config: WriteConfig, value: str) -> None:
+    error = _error(write_config, f"[sources.sub]\ntype = {value}\n" + PROFILE_OK)
+    assert "sources.sub.type" in error.message
+    assert "字符串" in error.message
+
+
+def test_generic_model_alias_collision_is_config_error(
+    write_config: WriteConfig,
+) -> None:
+    error = _error(
+        write_config,
+        FULL
+        + '\n[sources.demo]\ntype = "openai"\nbase_url = "https://example.invalid/v1"\n'
+        'models = ["vendor/model-a", "vendor-model-a"]\n',
+    )
+    assert "sources.demo.models" in error.message
+    assert "demo/vendor/model-a" in error.message
+    assert "demo/vendor-model-a" in error.message
+    assert error.fix is not None
+
+
 def test_one_source_per_subscription_type(write_config: WriteConfig) -> None:
     text = "[sources.a]\ntype = 'codex'\n[sources.b]\ntype = 'codex'\n" + PROFILE_OK
     error = _error(write_config, text)
@@ -788,6 +810,80 @@ debug: true
 def test_gateway_extra_reserved_paths(tmp_path: Path, text: str, path: str) -> None:
     error = _extra_error(tmp_path / "config", text)
     assert path in error.message
+
+
+@pytest.mark.parametrize(
+    ("text", "path"),
+    [
+        ("server:\n", "server"),
+        ("server: {kv-store: null}\n", "server.kv-store"),
+        ("access: null\n", "access"),
+        ("management: false\n", "management"),
+        ("oauth: 1\n", "oauth"),
+        ("api-keys: null\n", "api-keys"),
+        ("requests: {payload: null}\n", "requests.payload"),
+        ("routing: false\n", "routing"),
+        ("client: {claude: null}\n", "client.claude"),
+    ],
+)
+def test_gateway_extra_generated_parents_must_be_mappings(
+    tmp_path: Path,
+    text: str,
+    path: str,
+) -> None:
+    error = _extra_error(tmp_path / "config", text)
+    assert path in error.message
+    assert "映射" in error.message
+
+
+def test_gateway_extra_accepts_empty_generated_mappings(tmp_path: Path) -> None:
+    _write_extra(
+        tmp_path / "config",
+        "server: {kv-store: {}}\nclient: {claude: {}}\nrouting: {}\n",
+    )
+    assert config.load_gateway_extra() == {
+        "server": {"kv-store": {}},
+        "client": {"claude": {}},
+        "routing": {},
+    }
+
+
+def test_routing_digest_ignores_keys_accounts_and_unrelated_options() -> None:
+    route = {
+        "name": "oa",
+        "prefix": "oa",
+        "base-url": "https://example.invalid/v1",
+        "models": [{"name": "model-a"}, {"name": "model-b", "alias": "alt"}],
+    }
+    first = {
+        "api-keys": {
+            "openai-compatibility": [{**route, "keys": [{"api-key": "fake-one"}]}]
+        },
+        "routing": {"force-model-prefix": True},
+        "debug": False,
+    }
+    changed = {
+        "api-keys": {
+            "openai-compatibility": [
+                {
+                    **route,
+                    "base-url": "https://fake-user:fake-secret@example.invalid/v1?key=fake-token",
+                    "keys": [{"api-key": "fake-two", "account": "fake-account"}],
+                    "models": [
+                        {"name": "model-b", "alias": "alt"},
+                        {"name": "model-a"},
+                    ],
+                }
+            ]
+        },
+        "routing": {"force-model-prefix": True},
+        "debug": True,
+        "client": {"claude": {"show-codex-commentary": False}},
+    }
+    baseline = config.gateway_routes(first).routing_digest()
+    assert config.gateway_routes(changed).routing_digest() == baseline
+    changed["routing"] = {"force-model-prefix": False}
+    assert config.gateway_routes(changed).routing_digest() != baseline
 
 
 def test_gateway_extra_allows_other_server_keys(tmp_path: Path) -> None:

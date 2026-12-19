@@ -7,13 +7,15 @@ profile 直接写出主模型与四个级别各用哪个模型，引用在读配
 """
 
 import fnmatch
+import hashlib
 import json
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast, get_args
+from urllib.parse import urlsplit
 
 import yaml
 from yaml.composer import ComposerError
@@ -131,6 +133,22 @@ EXTRA_LIST_PATHS = (
     ("api-keys", "claude"),
     ("requests", "payload", "override"),
     ("requests", "payload", "filter"),
+)
+# 片段可以覆盖这些叶值，不能以非映射的父项遮蔽整节生成内容。
+_GENERATED_OVERRIDABLE_PATHS = (
+    ("routing", "force-model-prefix"),
+    ("client", "claude", "show-codex-commentary"),
+)
+_EXTRA_MAP_PATHS = tuple(
+    dict.fromkeys(
+        key[:length]
+        for key in (
+            *RESERVED_EXTRA_PATHS,
+            *EXTRA_LIST_PATHS,
+            *_GENERATED_OVERRIDABLE_PATHS,
+        )
+        for length in range(1, len(key))
+    )
 )
 
 _NAME = re.compile(r"[a-z0-9-]+")
@@ -357,6 +375,10 @@ def _source(name: str, value: object, where: _Where) -> Source:
             "缺少来源类型", f"取值应为 {'、'.join(SOURCE_KEYS)} 之一"
         )
     kind = table["type"]
+    if not isinstance(kind, str):
+        raise (where / "type").fail(
+            "来源类型应当是字符串", f"取值应为 {'、'.join(SOURCE_KEYS)} 之一"
+        )
     if kind not in SOURCE_KEYS:
         raise (where / "type").fail(
             f"无法识别的来源类型 {kind!r}", f"取值应为 {'、'.join(SOURCE_KEYS)} 之一"
@@ -396,7 +418,26 @@ def _source(name: str, value: object, where: _Where) -> Source:
         base_url = _text(table["base_url"], where / "base_url")
         if not base_url.startswith(_URL_SCHEMES):
             raise (where / "base_url").fail("应当以 http:// 或 https:// 开头")
-    return Source(name, source_type, base_url, models, exclude)
+    source = Source(name, source_type, base_url, models, exclude)
+    if source_type in GENERIC_TYPES:
+        aliases: dict[str, str] = {}
+        for upstream in models or ():
+            gateway_id = gateway_id_for(source, upstream)
+            other = aliases.setdefault(gateway_id, upstream)
+            if other != upstream:
+                raise (where / "models").fail(
+                    f"模型引用 {name}/{other} 与 {name}/{upstream} "
+                    f"的网关 ID 均为 {gateway_id}",
+                    "移除其中一个冲突的模型引用，或将两个模型放入不同的来源",
+                )
+    return source
+
+
+def gateway_id_for(source: Source, upstream_id: str) -> str:
+    """返回模型的网关 ID；通用来源加前缀并换算斜杠，订阅 ID 保持原样。"""
+    if source.type in GENERIC_TYPES:
+        return f"{source.name}/{upstream_id.replace('/', '-')}"
+    return upstream_id
 
 
 def _sources(value: object, where: _Where) -> dict[str, Source]:
@@ -626,6 +667,91 @@ def load_config(path: Path) -> Config:
 # -----------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class GatewayRoute:
+    """配置型上游的一条模型路由，只包含与路由有关的字段。"""
+
+    group: str
+    source: str
+    prefix: str
+    upstream: str
+    alias: str
+    destination: str = field(repr=False)
+
+    def matches(self, model_id: str, *, force_prefix: bool) -> bool:
+        """同时考虑模型原名、别名和前缀，不将显示目录等同于路由表。"""
+        return model_id in self.possible_ids(force_prefix=force_prefix)
+
+    def possible_ids(self, *, force_prefix: bool) -> frozenset[str]:
+        """列出原名与别名允许匹配的形式，不把原名当作运行见证。"""
+        names = {self.upstream, self.alias}
+        ids = {f"{self.prefix}/{name}" for name in names} if self.prefix else set()
+        if not self.prefix or not force_prefix:
+            ids.update(names)
+        elif self.prefix in names:
+            # 网关对与前缀同名的模型保留裸名，不能将强制前缀当作隔离证据。
+            ids.add(self.prefix)
+        return frozenset(ids)
+
+
+@dataclass(frozen=True)
+class GatewayRoutes:
+    """从网关配置投影出的来源关系，不含凭据。"""
+
+    force_prefix: bool
+    entries: frozenset[GatewayRoute]
+
+    def routing_digest(self) -> str:
+        """计算稳定的路由摘要，只取来源身份、模型匹配字段与地址的源。"""
+        entries = sorted(
+            {
+                (
+                    route.group,
+                    route.source,
+                    route.prefix,
+                    route.upstream,
+                    route.alias,
+                    *_routing_origin(route.destination),
+                )
+                for route in self.entries
+            }
+        )
+        payload = json.dumps(
+            [self.force_prefix, entries], ensure_ascii=True, separators=(",", ":")
+        )
+        return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+    def owners(self, model_id: str) -> frozenset[GatewayRoute]:
+        """返回可能响应目标 ID 的配置条目。"""
+        return frozenset(
+            route
+            for route in self.entries
+            if route.matches(model_id, force_prefix=self.force_prefix)
+        )
+
+    def prefix_witnesses(self, target: GatewayRoute) -> tuple[GatewayRoute, ...]:
+        """在同一来源中找可独立观察的其他别名。"""
+        if not target.prefix:
+            return ()
+        return tuple(
+            entry
+            for entry in self.entries
+            if entry.group == target.group
+            and entry.source == target.source
+            and entry.prefix == target.prefix
+            and entry.alias != target.alias
+            and self.owners(f"{entry.prefix}/{entry.alias}") == {entry}
+            and not self.owners(entry.alias) - {entry}
+        )
+
+    def prefix_is_observed(self, target: GatewayRoute, routes: frozenset[str]) -> bool:
+        """用同一来源的独有别名证实裸路由已消失。"""
+        return any(
+            f"{entry.prefix}/{entry.alias}" in routes and entry.alias not in routes
+            for entry in self.prefix_witnesses(target)
+        )
+
+
 def _dig(document: Mapping[str, object], keys: tuple[str, ...]) -> tuple[bool, object]:
     """沿着 `keys` 往下取值；途中不是映射或者缺键时返回 (False, None)。"""
     current: object = document
@@ -634,6 +760,64 @@ def _dig(document: Mapping[str, object], keys: tuple[str, ...]) -> tuple[bool, o
             return False, None
         current = cast("dict[str, object]", current)[key]
     return True, current
+
+
+def _routing_origin(destination: str) -> tuple[str, str, int]:
+    """只解析 URL 的协议、主机和端口；其余部分可能携带认证材料。"""
+    try:
+        parsed = urlsplit(destination)
+        return parsed.scheme, parsed.hostname or "", parsed.port or 0
+    except ValueError:
+        return "", "", 0
+
+
+def gateway_routes(document: Mapping[str, object]) -> GatewayRoutes:
+    """投影合并后的配置型模型，不将密钥带入来源核对。"""
+    _, forced = _dig(document, ("routing", "force-model-prefix"))
+    groups = document.get("api-keys")
+    routes: set[GatewayRoute] = set()
+    if isinstance(groups, dict):
+        for group, sources in cast("dict[str, object]", groups).items():
+            if not isinstance(sources, list):
+                continue
+            for raw in cast("list[object]", sources):
+                if not isinstance(raw, dict):
+                    continue
+                source = cast("dict[str, object]", raw)
+                models = source.get("models")
+                if not isinstance(models, list):
+                    continue
+                for model in cast("list[object]", models):
+                    if not isinstance(model, dict):
+                        continue
+                    item = cast("dict[str, object]", model)
+                    upstream, alias = item.get("name"), item.get("alias")
+                    if not isinstance(upstream, str) or not upstream:
+                        continue
+                    routes.add(
+                        GatewayRoute(
+                            group,
+                            str(source.get("name") or ""),
+                            str(source.get("prefix") or ""),
+                            upstream,
+                            alias if isinstance(alias, str) and alias else upstream,
+                            str(source.get("base-url") or ""),
+                        )
+                    )
+    return GatewayRoutes(forced is True, frozenset(routes))
+
+
+def read_gateway_routes() -> GatewayRoutes | None:
+    """读取已写入配置的来源投影；文件本身不证明网关已加载这份配置。"""
+    try:
+        document: object = yaml.safe_load(
+            paths.gateway_config_file().read_text(encoding="utf-8")
+        )
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return gateway_routes(cast("dict[str, object]", document))
 
 
 def load_gateway_extra() -> dict[str, object]:
@@ -650,7 +834,7 @@ def load_gateway_extra() -> dict[str, object]:
         不是合法的 YAML 或顶层不是映射；出现由 claudex 生成的路径；出现旧布局的
         写法（值为列表的顶层 `api-keys`，顶层的 `host`、`port`、`auth-dir`、
         `remote-management`、`openai-compatibility`、`claude-api-key`）；
-        `api-keys` 与 `requests.payload` 之下要合并的项不是列表。
+        要合并的父项不是映射，或者要合并的列表项不是列表。
 
     说明
     ----------
@@ -680,6 +864,10 @@ def load_gateway_extra() -> dict[str, object]:
             "v8 写作 access.api-keys，由 claudex 生成，从片段中删除；"
             "v8 的 api-keys 是上游来源的分组",
         )
+    for keys in _EXTRA_MAP_PATHS:
+        found, value = _dig(document, keys)
+        if found and not isinstance(value, dict):
+            raise _Where(path, keys).fail("应当是映射", "使用 YAML 映射，或者删除此项")
     for keys in RESERVED_EXTRA_PATHS:
         found, _value = _dig(document, keys)
         if found:

@@ -24,10 +24,12 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -122,12 +124,17 @@ class FakeGateway:
     log_file: Path
 
     def set_data(self, data: Mapping[str, object]) -> None:
-        """写入夹具数据；假网关在下一个请求时读到。"""
+        """写入夹具数据；假网关在下一个通过鉴权的请求时读到。
+
+        可选键 `startup` 的值是从请求路径到 JSON 对象列表的映射。假网关对各路径
+        按序返回 HTTP 200 和相应对象。序列耗尽后改用常规应答；再次写入夹具数据
+        不重置正在运行的子进程里的序列进度。
+        """
         self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.data_file.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
 
     def requests(self) -> list[dict[str, object]]:
-        """假网关记下的全部事件与请求，按时间先后。"""
+        """按写入顺序读取全部事件与请求，包括健康检查及随后同路径的读取。"""
         if not self.log_file.exists():
             return []
         lines = self.log_file.read_text(encoding="utf-8").splitlines()
@@ -275,6 +282,22 @@ def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.setattr(module, name, BLOCKED_URL)
     quota_module = importlib.import_module("claudex.quota")
     monkeypatch.setattr(quota_module, "ANTIGRAVITY_QUOTA_URLS", (BLOCKED_URL,))
+
+
+@pytest.fixture
+def instant_lineup_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """经过等待时只推进清单的单调时钟，不改变 HTTP、进程或缓存时钟。"""
+    offset = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal offset
+        offset += seconds
+
+    module = importlib.import_module("claudex.lineup")
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset, sleep=advance, time=time.time
+    )
+    monkeypatch.setattr(module, "time", clock)
 
 
 @pytest.fixture

@@ -7,6 +7,9 @@ observability:
     debug: false
     logging-to-file: true
 
+# claudex 默认启用 routing.force-model-prefix，避免无前缀的请求误用其他来源。
+# client.claude.show-codex-commentary 默认开启，让工具调用前的公开说明可见。
+# 如需关闭这项显示，在片段中将该键设为 false，并确认网关环境没有另行开启它。
 routing:
   strategy: round-robin
 
