@@ -380,6 +380,82 @@ def test_openrouter_truncated_response_keeps_balance_without_retry(
     assert request_paths == ["/api/v1/credits", "/api/v1/credits"]
 
 
+def test_quota_recovery_replaces_failed_read_and_advances_read_at(
+    env: Config,
+    fake_services: FakeServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [NOW]
+    monkeypatch.setattr(quota.time, "time", lambda: float(clock[0]))
+    previous = quota.refresh(env).items["or"]
+    fake_services.openrouter.reply("GET", "/api/v1/credits", {}, status=500)
+    clock[0] += 60
+    failed = quota.refresh(env).items["or"]
+    assert failed.balance == previous.balance
+    assert failed.read_at == NOW
+    assert failed.failed_at == NOW + 60
+    fake_services.openrouter.reply(
+        "GET", "/api/v1/credits", {"data": {"total_credits": 20, "total_usage": 8}}
+    )
+    clock[0] += 60
+    recovered = quota.refresh(env).items["or"]
+    assert recovered.balance == 12
+    assert recovered.read_at == NOW + 120
+    assert recovered.failure is None
+    assert recovered.failed_at is None
+
+
+def test_negative_openrouter_balance_is_valid(
+    env: Config, fake_services: FakeServices
+) -> None:
+    fake_services.openrouter.reply(
+        "GET", "/api/v1/credits", {"data": {"total_credits": 1, "total_usage": 2}}
+    )
+    result = quota.refresh(env).items["or"]
+    assert result.failure is None
+    assert result.balance == -1
+
+
+@pytest.mark.parametrize(
+    ("provider", "value", "valid"),
+    [
+        ("codex", 0, True),
+        ("codex", 100, True),
+        ("codex", 101, False),
+        ("ag", 0, True),
+        ("ag", 1, True),
+        ("ag", -0.01, False),
+    ],
+)
+def test_source_proportion_boundaries(
+    env: Config, fake_gateway: FakeGateway, provider: str, value: float, valid: bool
+) -> None:
+    data = _gateway_data()
+    calls = cast("list[dict[str, object]]", data["api_calls"])
+    if provider == "codex":
+        body = {"rate_limit": {"primary_window": {"used_percent": value}}}
+        calls[0]["body"] = json.dumps(body)
+    else:
+        body = {"groups": [{"buckets": [{"remainingFraction": value}]}]}
+        calls[1]["body"] = json.dumps(body)
+    fake_gateway.set_data(data)
+    source_name = "sub" if provider == "codex" else provider
+    item = quota.refresh(env).items[source_name]
+    if valid:
+        assert item.failure is None
+        actual = (
+            item.windows[0].used_fraction
+            if provider == "codex"
+            else item.buckets[0].window.used_fraction
+        )
+        assert actual == (value / 100 if provider == "codex" else 1 - value)
+    else:
+        assert item.failure == "response_invalid"
+        assert item.read_at is None
+        assert not item.windows
+        assert not item.buckets
+
+
 def test_cache_and_output_have_no_secrets(
     env: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -424,6 +500,88 @@ def test_failure_keeps_last_good_data(env: Config, fake_gateway: FakeGateway) ->
     assert item.windows == first.items["sub"].windows
     assert item.read_at == first.items["sub"].read_at
     assert second.items["ag"].failure is None
+
+
+@pytest.mark.parametrize("used", [-1, 101, "NaN", "Infinity"])
+def test_invalid_model_signal_preserves_old_quota(
+    env: Config,
+    fake_gateway: FakeGateway,
+    used: int | str,
+) -> None:
+    previous = quota.refresh(env).items["sub"]
+    data = _gateway_data()
+    files = cast("list[dict[str, object]]", data["credentials"])
+    files[0]["model_quotas"] = {
+        "model-image-a": {"signals": {"X-Codex-Primary-Used-Percent": used}}
+    }
+    fake_gateway.set_data(data)
+    current = quota.refresh(env).items["sub"]
+    assert current.failure == "response_invalid"
+    assert current.model_signals == previous.model_signals
+    assert current.read_at == previous.read_at
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"sources": [], "written_at": 1}, {"sources": {"sub": []}, "written_at": 1}],
+)
+def test_invalid_quota_cache_structure_is_unavailable(payload: object) -> None:
+    paths.ensure_private_dir(paths.state_dir())
+    paths.quota_cache_file().write_text(json.dumps(payload), encoding="utf-8")
+    assert quota.load_cache() is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("reset_at", float("nan")),
+        ("limit_window_seconds", float("inf")),
+        ("reset_at", 10**100),
+    ],
+)
+def test_invalid_quota_time_fails_only_affected_source(
+    env: Config,
+    fake_gateway: FakeGateway,
+    field: str,
+    value: float | int,
+) -> None:
+    previous = quota.refresh(env)
+    data = _gateway_data()
+    calls = cast("list[dict[str, object]]", data["api_calls"])
+    calls[0]["body"] = json.dumps(
+        {"rate_limit": {"primary_window": {"used_percent": 10, field: value}}}
+    )
+    fake_gateway.set_data(data)
+    updated = quota.refresh(env).items
+    assert updated["sub"].failure == "response_invalid"
+    assert updated["sub"].windows == previous.items["sub"].windows
+    assert updated["or"].failure is None
+    assert updated["or"].balance == previous.items["or"].balance
+
+
+@pytest.mark.parametrize(
+    ("source", "read_at"), [("other", 1_700_000_000), ("sub", 10**100)]
+)
+def test_invalid_stored_quota_identity_or_time_is_unavailable(
+    source: str, read_at: int
+) -> None:
+    paths.ensure_private_dir(paths.state_dir())
+    paths.quota_cache_file().write_text(
+        json.dumps(
+            {
+                "written_at": NOW,
+                "sources": {
+                    "sub": {
+                        "source": source,
+                        "source_type": "codex",
+                        "read_at": read_at,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert quota.load_cache() is None
 
 
 def test_rate_limited_is_cooldown(env: Config, fake_gateway: FakeGateway) -> None:

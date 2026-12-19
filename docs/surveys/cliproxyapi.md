@@ -243,6 +243,8 @@ override:
 - `filter` 删去档位成立：对不写 `thinking` 的模型，OpenAI 兼容一组按带前缀的 id 写一条删去 `reasoning_effort` 的规则之后，上游的请求体里不再有档位，请求带不带 `thinking` 字段都是如此；同一份配置里没有被点名的模型不受影响。Claude 一组删去 `output_config` 的规则同样成立。
 - 模型条目写全五档、另以 `filter` 只删去档位：OpenAI 兼容一组删 `reasoning_effort` 之后上游收不到档位。Claude 一组删 `output_config.effort` 时，带 `thinking` 字段的请求，上游收到的 `thinking` 仍是 `{"type": "adaptive"}`，`output_config` 成为空对象；不带 `thinking` 字段、只带档位的请求，上游同样收到空的 `output_config`；不带档位的请求没有 `output_config`。
 
+在 8.1.31 的模拟 Codex 接口上，分别只提供 `X-Claudex-Tier: fast` 与对应的规则、只提供请求体的 `speed: fast`、只提供 `service_tier: priority`，三次都收到了 `service_tier: priority`。三者都省略时没有服务档。携带专用头的模拟 OpenAI、OpenRouter 和 Anthropic 兼容请求都没有因此加上优先档，各模拟上游都没有收到专用头。这只验证了请求转换，不能证明订阅调度、速度或扣量（实测，2026-12-19，8.1.31；来源 34）。
+
 `headers` 规则在订阅的 Codex 来源上是否同样使上游收到 `service_tier`，未核实：订阅来源没有假上游可用，要在真实的订阅来源上以调试日志或上游的应答核对。v7 上按请求头匹配的规则在运行中的网关上有过三项旁证：同形态的 filter 规则删掉 `input` 之后上游返回 400；同一个匹配块注入 `max_output_tokens: 1`，Codex 上游以 400“Unsupported parameter”拒收，不带这个头的一次请求则正常；Claude Code 2.1.280 的 `claude -p` 发出的请求都带 `ANTHROPIC_CUSTOM_HEADERS` 里的头（实测，2026-09-14 至 2026-09-23，网关版本未记下；来源 19）。匹配请求头的函数是 `helps/payload_helpers.go` 的 `payloadHeadersMatch`（源码，2026-11-08，v7.3.20；来源 13）。
 
 Fast 的字段：Claude 格式请求的顶层 `speed: "fast"`，或者 `service_tier` 为 `fast` 或 `priority`，都由 Claude 到 Codex 的转换器映射成 Responses 顶层的 `service_tier: "priority"`，其他的值不转发（源码，2026-12-07，v8.1.8 `internal/translator/codex/claude/codex_claude_request.go` 第 635 至 640 行与第 689 至 700 行；来源 16）。v7.3.20 上 `ultrafast` 保持为 `ultrafast` 转发（源码，2026-11-08，v7.3.20 同一文件；来源 13）；v8.1.8 的归一化函数只认 `fast` 与 `priority`，`ultrafast` 不再转发。执行器发出请求之前删去的字段清单里不含 `service_tier`，所以它随请求出站（源码，2026-09-24，v7.3.16；来源 13）。所以经 payload 规则注入 `service_tier` 与经请求体的 `speed` 是两条可以并存的途径。Codex 一侧应用规则之后会重设 `model`，所以删掉 `model` 的规则不起作用（源码，2026-09-24，v7.3.16 `codex_executor_execute.go`，这个文件此后有改动，未核实（按 7.3.20 读）；来源 13）。
@@ -377,7 +379,7 @@ v8.1.8 里 v0 与 v8 两组路由同时存在，与 claudex 有关的几个对�
 
 ### 8.3 OpenRouter 的 credits
 
-直连 `GET https://openrouter.ai/api/v1/credits`，使用推理用的 key 即可，返回 `total_credits`（累计购买）与 `total_usage`（累计使用）（实测与官方文档，2026-11-08；来源 7、8）。这两个键是否包在 `data` 对象之下，未核实：材料只记了键名，没有记外层的结构，可以阅读 OpenRouter 的 API 参考核对。同一个 key 的详情另在 `GET https://openrouter.ai/api/v1/key`（官方文档，2026-11-08；来源 8），见 §8.4“OpenRouter 的 key 信息”。
+直连 `GET https://openrouter.ai/api/v1/credits`，使用推理用的 key 即可，返回 `total_credits`（累计购买）与 `total_usage`（累计使用）（实测与官方文档，2026-11-08；来源 7、8）。官方接口规范把这两个必需的数值字段放在 `data` 对象中，另列可选的 `grant_credits` 与 `grant_usage`，对应仍有效的赠送额度及其使用量。赠送额度可能有到期时间、模型或供应商限制，不能由购买余额推断（官方文档，2026-12-19；来源 23）。同一个 key 的详情另在 `GET https://openrouter.ai/api/v1/key`（官方文档，2026-11-08；来源 8），见 §8.4“OpenRouter 的 key 信息”。
 
 ### 8.4 OpenRouter 的 key 信息
 
@@ -403,7 +405,7 @@ DeepSeek 直连 `GET https://api.deepseek.com/user/balance`，返回 `is_availab
 
 - 顶层是 `{"data": [条目, …]}`。条目的键是 `alias_target`、`architecture`、`benchmarks`（只有部分条目有）、`canonical_slug`、`context_length`、`created`、`default_parameters`、`description`、`endpoints`、`expiration_date`、`hugging_face_id`、`id`、`knowledge_cutoff`、`links`、`name`、`per_request_limits`、`pricing`、`reasoning`、`supported_parameters`、`supported_voices`、`top_provider`（实测，2026-12-01；来源 9）。
 - 上下文长度在顶层的 `context_length`（整数）；`top_provider` 里另有 `context_length` 与 `max_completion_tokens`。
-- 单价在 `pricing`，是取值为字符串的对象，单位是每个 token 的美元数，键有 `prompt`、`completion`、`input_cache_read`、`input_cache_write`、`image`、`audio`、`web_search`、`internal_reasoning` 等；缓存的两项不一定存在。
+- 单价在 `pricing`，是取值为字符串的对象，单位是每个 token 的美元数，键有 `prompt`、`completion`、`input_cache_read`、`input_cache_write`、`image`、`audio`、`web_search`、`internal_reasoning` 等；官方 `PublicPricing` 结构将 `prompt` 与 `completion` 列为必需字段，缓存两项可以缺失。供应商有多种缓存保留时长时，`input_cache_write` 是默认的 5 分钟写入单价（官方文档，2026-12-19；来源 23）。
 - 推理档位在 `reasoning`，部分条目是对象、部分是 `null`。对象的键组合有六种：`{default_effort, default_enabled, mandatory, supported_efforts}`，再加 `supports_max_tokens`，`{default_effort, mandatory, supported_efforts}`，`{default_enabled, mandatory}`，`{default_enabled, mandatory, supports_max_tokens}`，`{mandatory}`。`supported_efforts` 是字符串的列表，出现过的取值是 `max`、`xhigh`、`high`、`medium`、`low`、`minimal`、`none`，按从高到低排列。例子：`{"mandatory": false, "default_enabled": false, "supported_efforts": ["high", "medium", "low", "none"], "default_effort": "medium"}`；`{"mandatory": false, "default_enabled": false}`。
 - `supported_parameters` 是字符串的列表，其中与推理有关的有 `reasoning`、`reasoning_effort`、`include_reasoning`，不列出档位。
 - `architecture` 里有 `input_modalities` 与 `output_modalities`，都是字符串的列表。
@@ -507,7 +509,12 @@ v7.3.17 起，发往 ChatGPT 后端的 Codex 请求带 `X-Codex-Routing-Hint` �
 - OpenRouter 响应里的 `usage.cost` 不被采集、不透传；流式路径上，上游 `message_start` 的 `input_tokens` 为 0 时，网关以本地 tokenizer 估算一个值并填入。
 - 内容块的顺序与形态随来源不同：有的 OpenAI 兼容上游将 thinking 块排在 text 之后，有的将推理内容作为 text 返回（实测，2026-09-24，7.3.16；来源 19）。
 
-除注明 v8.1.8 的两处之外，本小节未核实（按 7.3.20 读）。
+上面没有注明 v8.1.8 的读数只代表对应的旧版。另以模拟上游核对了以下路径（实测，2026-12-19；来源 34、35）：
+
+- 8.1.8 和 8.1.31 的模拟 Codex 流式响应中，上游给出总输入 1000、其中缓存命中 900、输出 20。下游 `message_start` 报告输入 1057、输出 0，`message_delta` 才报告普通输入 100、缓存读 900、输出 20。非流式应答只有最终读数。开头的输入估计不能另算一次。
+- 8.1.31 的 OpenAI 兼容与模拟 OpenRouter 两条路径，最终普通输入、缓存读、输出分别为 20、80、20。Anthropic 兼容路径的开头报告输入 30，末尾增量只补充输出 20。只取最后一个增量会在这条路径上丢失输入。
+
+客户端转录里如何识别重复的内容块与未完成的响应，见调研档案“Claude Code 在专用启动设置与视图目录下的行为”§10.4“主对话的响应与用量”。
 
 ### 11.4 Codex 的公开说明与历史回放
 
@@ -734,7 +741,7 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 20. 实测：在运行中的网关上取得的读数，CLIProxyAPI 8.1.8，2026-12-05：Antigravity 通道 429 的拒绝形态，报错里的模型 id，额度汇总的组；原始记录不随仓库保存，读数以本档案为准。
 21. 源码：golang.org/x/net v0.57.0 的 HTTP/2 客户端（RST_STREAM 的错误标记），读取日期未留存，早于 2026-09-24。
 22. 源码：`gh api 'repos/openai/codex/contents/codex-rs/model-provider-info/src/lib.rs?ref=rust-v0.166.0' --jq .content | base64 -d | grep -nP 'DEFAULT_STREAM_MAX_RETRIES|DEFAULT_STREAM_IDLE_TIMEOUT_MS'`，另读 `rust-v0.167.0` 的同一文件，2026-11-08。
-23. 官方文档：`https://openrouter.ai/openapi.json` 的 `/key` 与 `/credits` 两个路径（以 `jq` 读取）；`https://openrouter.ai/docs/api-reference/limits.md` 第 207 至 212 行；2026-11-08。
+23. 官方文档：`https://openrouter.ai/openapi.json` 的 `/key` 与 `/credits` 两个路径（以 `jq` 读取）；`https://openrouter.ai/docs/api-reference/limits.md` 第 207 至 212 行；2026-11-08。2026-12-19 复核 `/credits` 的成功应答结构，以及 `/models` 经 `ModelsListResponse`、`ModelsListResponseData` 与 `Model` 引用的 `PublicPricing`。
 24. 官方文档：`https://api-docs.deepseek.com/api/get-user-balance`；2026-11-08。
 25. 实测：并行智算云 `GET https://llmapi.paratera.com/v1/models` 与六条 LiteLLM 管理路由、推理请求的响应头 `x-litellm-key-spend`，2026-09-24；`x-ratelimit-*` 响应头，2026-09-01；只取状态码、报错原文与响应头的取值，不读账户的标识；原始记录不随仓库保存。
 26. 源码：本仓库 tag `v0.5.1` 的 `src/claudex/quota.py` 第 40 至 45 行（`ANTIGRAVITY_QUOTA_URLS`），2026-12-07。
@@ -745,3 +752,5 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 31. 实测：按来源 27 的隔离方式，每版各启动两个实例。在第二个实例中额外配置一个仅提供同名模型的无前缀兼容来源，启用强制前缀。确认订阅登记之前该模型已单独出现，再等待订阅登记、移除额外来源，间隔约 0.05 秒读取来源 27 的三个端点与 `GET /v1/models/<id>`，2026-12-19。
 32. 实测：按来源 27 的隔离方式，将虚构订阅的一个已登记模型经 `oauth.model-alias.codex` 映射为 `oa/model-a`，与前缀为 `oa`、模型别名为 `model-a` 的兼容来源对照。启用强制前缀，仅比较订阅登记前后的聚合清单和逐凭据模型清单，未发出模型请求，2026-12-19。
 33. 官方文档与实测：同来源 28 的读取命令，路径为 `config.example.yaml`，核对第 12 至 21 行。临时实例中将 `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 同时写为 `embed` 时遇到目录解析错误，省略这些键并使用 `-local-model` 则成功启动；没有分别测试各键，2026-12-19，8.1.31。
+34. 实测：临时 CLIProxyAPI 8.1.31，回环模拟 Chat Completions、Messages 和 Responses 上游。用同一条带工具声明、图片与文件标记的流式请求，对照 OpenAI 兼容、带变体名的模拟 OpenRouter、Anthropic 兼容和模拟 Codex API key 路径。分别记录上游收到的服务档和下游起始与结束事件的用量，2026-12-19。
+35. 实测：临时 CLIProxyAPI 8.1.8 与 8.1.31，模拟 Codex 上游提供固定的输入、缓存命中与输出计数，分别对照流式开头、末尾与非流式的用量，2026-12-19。

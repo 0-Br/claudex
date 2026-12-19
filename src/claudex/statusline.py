@@ -8,30 +8,33 @@
 一行，取 `slots` 时填进通用的 `slots` 对象交给渲染器。没有渲染器，或者渲染器失败、
 超时、没有输出时，以内置的一行代替，特有的内容按 `line` 的办法另起一行。
 
-费用按响应结算：以会话的标识与这次响应的用量判定是不是新的一次响应，结算状态放在
-状态目录的 `sessions/` 下。每次运行刷新记录文件、启动设置与结算文件的修改时间；额度
-缓存比 60 秒更旧时在后台启动一次 `claudex quota --refresh`。
+费用只以主对话转录中已完成的响应为依据。状态目录的 `sessions/` 下保留增量游标和
+结算所需的元数据，不保存消息、工具正文或凭据。每次运行刷新所用文件的修改时间；
+额度缓存超过有效期时后台请求刷新。
 """
 
 import contextlib
 import copy
+import fcntl
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from claudex import effort, launch, paths, quota
 from claudex.config import SUBSCRIPTION_TYPES
 from claudex.effort import LEVELS, EffortLevel
 from claudex.launch import RecordModel, SessionRecord
 from claudex.output import ClaudexError
-from claudex.quota import QuotaSnapshot, QuotaWindow
+from claudex.quota import QuotaSnapshot, QuotaWindow, balance_for, windows_for
 
 RENDERER_TIMEOUT = 3.0
 FIVE_HOUR = 18_000
@@ -57,6 +60,9 @@ class Extra:
     balance: float | None
     fast: bool
     cost_estimated: bool
+    cost_partial: bool = False
+    quota_old_at: int | None = None
+    quota_unavailable: bool = False
 
 
 # -----------------------------------------------------------------------------
@@ -186,6 +192,8 @@ def rewrite(
             _dict(cost_map).pop("total_cost_usd", None)
         else:
             _dict(cost_map)["total_cost_usd"] = cost
+    elif cost is not None:
+        result["cost"] = {"total_cost_usd": cost}
     efforts = _efforts(model)
     asked = _asked(payload)
     if efforts == ():
@@ -218,6 +226,7 @@ def extra(
     quota: QuotaSnapshot | None,
     *,
     cost_estimated: bool,
+    cost_partial: bool = False,
 ) -> Extra:
     """算出 claudex 特有的内容。
 
@@ -238,10 +247,24 @@ def extra(
             assured = False
     windows: tuple[QuotaWindow, ...] = ()
     balance = None
-    if quota is not None and model is not None:
+    quota_old_at = None
+    quota_unavailable = False
+    item = quota.items.get(source) if quota is not None and model is not None else None
+    if (
+        quota is not None
+        and item is not None
+        and item.source == source
+        and item.source_type == source_type
+    ):
         if source_type in SUBSCRIPTION_TYPES:
-            windows = _windows_for(quota, source, _model_id(payload))
-        balance = _balance_for(quota, source)
+            windows = windows_for(quota, source, _model_id(payload))
+        balance = balance_for(quota, source)
+        if item.failure is not None:
+            if item.read_at is not None and (windows or balance is not None):
+                quota_old_at = item.read_at
+            else:
+                windows, balance = (), None
+                quota_unavailable = True
     return Extra(
         source=source,
         source_type=source_type,
@@ -252,17 +275,18 @@ def extra(
         balance=balance,
         fast=record["fast"] and source_type == "codex",
         cost_estimated=cost_estimated,
+        cost_partial=cost_partial,
+        quota_old_at=quota_old_at,
+        quota_unavailable=quota_unavailable,
     )
 
 
-def _windows_for(
-    snapshot: QuotaSnapshot, source: str, gateway_id: str
-) -> tuple[QuotaWindow, ...]:
-    return quota.windows_for(snapshot, source, gateway_id)
-
-
-def _balance_for(snapshot: QuotaSnapshot, source: str) -> float | None:
-    return quota.balance_for(snapshot, source)
+def _quota_marker(info: Extra) -> str | None:
+    """以最近成功读取的时刻标明旧额度。"""
+    if info.quota_old_at is not None:
+        read_at = time.strftime("%m-%d %H:%M", time.localtime(info.quota_old_at))
+        return f"额度旧值（读取于 {read_at}）"
+    return "未取得当前额度" if info.quota_unavailable else None
 
 
 def format_extra(info: Extra) -> str:
@@ -274,17 +298,22 @@ def format_extra(info: Extra) -> str:
     parts.extend(_marker(w) for w in info.windows)
     if info.balance is not None:
         parts.append(f"余额 ${info.balance:.2f}")
+    status = _quota_marker(info)
+    if status is not None:
+        parts.append(status)
     if info.fast:
-        parts.append("Fast")
+        parts.append("Fast 已请求")
     if info.cost_estimated:
-        parts.append("费用为估算")
+        parts.append("费用为估算（部分）" if info.cost_partial else "费用为估算")
     return "claudex " + " · ".join(parts)
 
 
 def to_slots(info: Extra) -> dict[str, object]:
     """照设计 §10.1 的表填 `slots` 的四个键，没有内容的键不写。"""
     slots: dict[str, object] = {}
-    after_model = [t for t in (_effort_text(info), "Fast" if info.fast else None) if t]
+    after_model = [
+        t for t in (_effort_text(info), "Fast 已请求" if info.fast else None) if t
+    ]
     if after_model:
         slots["after_model"] = after_model
     chosen, others = _place(info.windows)
@@ -296,10 +325,13 @@ def to_slots(info: Extra) -> dict[str, object]:
     after_limits.extend(_marker(w) for w in others)
     if info.balance is not None:
         after_limits.append(f"余额 ${info.balance:.2f}")
+    status = _quota_marker(info)
+    if status is not None:
+        after_limits.append(status)
     if after_limits:
         slots["after_limits"] = after_limits
     if info.cost_estimated:
-        slots["cost_prefix"] = "≈"
+        slots["cost_prefix"] = "≈（部分）" if info.cost_partial else "≈"
     return slots
 
 
@@ -312,70 +344,455 @@ def _state_file(session_id: str) -> Path:
     return paths.sessions_dir() / f"{launch.COST_PREFIX}{digest}.json"
 
 
-def _response_cost(model: RecordModel | None, usage: dict[str, object]) -> float | None:
-    """一次响应的费用；模型没有单价时为 None。缓存的单价缺失时按输入的单价计。"""
-    if model is None or model["price"] is None:
+_USAGE_FIELDS = (
+    ("input_tokens", "input"),
+    ("output_tokens", "output"),
+    ("cache_read_input_tokens", "cache_read"),
+    ("cache_creation_input_tokens", "cache_write"),
+)
+_COMPLETED = ("end_turn", "tool_use", "max_tokens")
+_MAIN_REQUEST = "repl_main_thread"
+_METER_VERSION = 1
+_CONFLICT = "conflict"
+type _Request = tuple[str, str, float | None]
+type _Charge = tuple[str, float | None, bool]
+
+
+@dataclass
+class _Meter:
+    """增量游标及最少的请求边界、报价结果；不保存转录内容。"""
+
+    offset: int = 0
+    boundary: int = 0
+    requests: dict[str, _Request] = field(default_factory=dict)
+    groups: dict[str, _Charge] = field(default_factory=dict)
+    active_request: str = ""
+    anchor_at: int = 0
+    anchor: str = ""
+    incomplete_file: bool = False
+
+
+def _timestamp(value: object) -> float | None:
+    """只认带时区的转录时刻。"""
+    if not isinstance(value, str):
         return None
-    price = model["price"]
-    unit_in = price["input"] or 0.0
-    units = {
-        "input_tokens": unit_in,
-        "output_tokens": price["output"] or 0.0,
-        "cache_read_input_tokens": price["cache_read"]
-        if price["cache_read"] is not None
-        else unit_in,
-        "cache_creation_input_tokens": price["cache_write"]
-        if price["cache_write"] is not None
-        else unit_in,
-    }
-    total = 0.0
-    for key, unit in units.items():
-        count = usage.get(key)
-        if isinstance(count, int | float) and not isinstance(count, bool):
-            total += count * unit
-    return total
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.timestamp() if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _session_start() -> float | None:
+    """读取 claudex 交给本次客户端进程的启动时刻。"""
+    try:
+        moment = float(os.environ.get(launch.SESSION_STARTED_ENV, ""))
+    except ValueError:
+        return None
+    return moment if math.isfinite(moment) and moment > 0 else None
+
+
+def _response_cost(
+    model: RecordModel | None, counts: tuple[int, ...]
+) -> tuple[float | None, bool]:
+    """独立结算四类用量；没有对应单价的实际用量不回填。"""
+    prices = model["price"] if model is not None else None
+    parts: list[float] = []
+    partial = False
+    for count, (_, key) in zip(counts, _USAGE_FIELDS, strict=True):
+        if not count:
+            continue
+        price = prices.get(key) if prices is not None else None
+        if not isinstance(price, int | float) or isinstance(price, bool):
+            partial = True
+            continue
+        try:
+            amount = count * price
+        except OverflowError:
+            partial = True
+            continue
+        if price >= 0 and math.isfinite(amount):
+            parts.append(amount)
+        else:
+            partial = True
+    return math.fsum(parts) if parts else None, partial
+
+
+def _usage(message: dict[str, object]) -> tuple[int, ...] | None:
+    """只接受含四类非负整数用量的应答；不将缺失字段视为零。"""
+    raw = _dict(message.get("usage"))
+    counts: list[int] = []
+    for key, _ in _USAGE_FIELDS:
+        count = raw.get(key)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None
+        counts.append(count)
+    return tuple(counts)
+
+
+def _request_row(meter: _Meter, entry: dict[str, object]) -> None:
+    key = entry.get("id")
+    if not isinstance(key, str) or not key:
+        meter.active_request = ""
+        return
+    meter.active_request = key
+    source = entry.get("querySource")
+    kind = (
+        _MAIN_REQUEST
+        if source == _MAIN_REQUEST
+        else ("auxiliary" if isinstance(source, str) and source else "")
+    )
+    model = _dict(entry.get("params")).get("model")
+    value = (
+        kind,
+        model.removesuffix(ONE_MILLION_SUFFIX) if isinstance(model, str) else "",
+        _timestamp(entry.get("timestamp")),
+    )
+    previous = meter.requests.setdefault(key, value)
+    if previous != value:
+        meter.requests[key] = ("", "", None)
+        if f"ref:{key}" in meter.groups:
+            meter.groups[f"ref:{key}"] = (_CONFLICT, None, True)
+
+
+def _linked_key(reference: str, model: str, message_id: str) -> str:
+    """无引用块只有被调用边界明确关联时，才可以并入同请求同消息的计量。"""
+    return f"linked:{json.dumps((reference, model, message_id))}"
+
+
+def _promote_response(meter: _Meter, key: str, linked: str) -> None:
+    """收到确切引用后，将先前计量移到该请求，不新增一笔金额。"""
+    previous = meter.groups.pop(linked, None)
+    if previous is None:
+        return
+    current = meter.groups.get(key)
+    if current is None or not current[0]:
+        meter.groups[key] = previous
+    elif previous[0] and previous[0] != current[0]:
+        meter.groups[key] = (_CONFLICT, None, True)
+
+
+def _response_identity(
+    meter: _Meter,
+    entry: dict[str, object],
+    message: dict[str, object],
+    model: str,
+) -> tuple[str, _Request | None]:
+    reference = entry.get("requestRef")
+    message_id = message.get("id")
+    if isinstance(reference, str) and reference:
+        key = f"ref:{reference}"
+        if isinstance(message_id, str) and message_id:
+            _promote_response(meter, key, _linked_key(reference, model, message_id))
+        return key, meter.requests.get(reference)
+    if not isinstance(message_id, str) or not message_id:
+        request_id = entry.get("requestId")
+        if isinstance(request_id, str) and request_id in meter.requests:
+            return f"ref:{request_id}", meter.requests[request_id]
+        return "", None
+    active = meter.active_request
+    request = meter.requests.get(active)
+    response_at = _timestamp(entry.get("timestamp"))
+    if (
+        request is not None
+        and request[1] == model
+        and request[2] is not None
+        and response_at is not None
+        and request[2] <= response_at
+    ):
+        key = f"ref:{active}"
+        prior = meter.groups.get(key)
+        if prior is not None and prior[0]:
+            prefix = json.dumps([model, message_id], separators=(",", ":"))[:-1] + ","
+            if prior[0] == _CONFLICT or prior[0].startswith(prefix):
+                return key, request
+            # 该请求已经确认了另一条消息，不将无引用的新块归给它。
+            request = None
+        else:
+            return _linked_key(active, model, message_id), request
+    # 无法关联请求的旧转录只能在一次调用内按模型和消息标识区分。
+    return f"legacy:{json.dumps((meter.boundary, model, message_id))}", request
+
+
+def _apply_response(
+    meter: _Meter,
+    entry: dict[str, object],
+    record: SessionRecord,
+    since: float | None,
+) -> None:
+    if any(
+        entry.get(key) for key in ("isSidechain", "isSynthetic", "isApiErrorMessage")
+    ):
+        return
+    message = _dict(entry.get("message"))
+    raw_model = message.get("model")
+    if raw_model == "<synthetic>":
+        return
+    reference = entry.get("requestRef") or entry.get("requestId")
+    known_request = meter.requests.get(
+        reference if isinstance(reference, str) else meter.active_request
+    )
+    if (
+        known_request is not None
+        and known_request[0]
+        and known_request[0] != _MAIN_REQUEST
+    ):
+        return
+    stop_reason = message.get("stop_reason")
+    counts = _usage(message)
+    completed_usage = stop_reason in _COMPLETED and counts is not None and any(counts)
+    if not isinstance(raw_model, str) or not raw_model:
+        meter.incomplete_file |= completed_usage
+        return
+    model_id = raw_model.removesuffix(ONE_MILLION_SUFFIX)
+    key, request = _response_identity(meter, entry, message, model_id)
+    if not key:
+        meter.incomplete_file |= completed_usage
+        return
+    if request is not None and request[0] and request[0] != _MAIN_REQUEST:
+        return
+    prior = meter.groups.get(key)
+    if prior is not None and prior[0] == _CONFLICT:
+        return
+    if (
+        stop_reason not in _COMPLETED
+        or counts is None
+        or (message.get("content") and not any(counts[1:]))
+    ):
+        # 有输出块而只收到普通输入时，可能仍是开头的预估。
+        if prior is None:
+            if stop_reason in _COMPLETED or (counts is not None and any(counts)):
+                meter.groups[key] = ("", None, True)
+        elif prior[0] and stop_reason in _COMPLETED:
+            meter.groups[key] = (_CONFLICT, None, True)
+        return
+    message_id = message.get("id")
+    signature = json.dumps(
+        (
+            model_id,
+            message_id if isinstance(message_id, str) else None,
+            stop_reason,
+            counts,
+        ),
+        separators=(",", ":"),
+    )
+    if prior is not None and prior[0]:
+        if prior[0] != signature:
+            meter.groups[key] = (_CONFLICT, None, True)
+        return
+    response_at = _timestamp(entry.get("timestamp"))
+    known = (
+        request is not None
+        and request[0] == _MAIN_REQUEST
+        and request[1] == model_id
+        and request[2] is not None
+        and since is not None
+        and response_at is not None
+        and since <= request[2] <= response_at
+    )
+    amount, partial = _response_cost(
+        record["models"].get(model_id) if known else None, counts
+    )
+    meter.groups[key] = (signature, amount, partial)
+
+
+def _decode_row(line: bytes) -> dict[str, object]:
+    """损坏的完整行没有可结算的元数据。"""
+    try:
+        return _dict(json.loads(line))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _anchor(entry: dict[str, object]) -> str:
+    """用末行的标识与计量元数据识别截断后重新写入，不散列正文。"""
+    keys = ("type", "sessionId", "uuid", "id", "requestRef", "timestamp", "querySource")
+    values = {key: value for key in keys if isinstance(value := entry.get(key), str)}
+    message = _dict(entry.get("message"))
+    detail = [
+        value if isinstance(value, str) else None
+        for value in (
+            message.get("id"),
+            message.get("model"),
+            message.get("stop_reason"),
+            _dict(entry.get("params")).get("model"),
+        )
+    ]
+    counts = _usage(message)
+    flags = [
+        bool(entry.get(key))
+        for key in ("isSidechain", "isSynthetic", "isApiErrorMessage")
+    ]
+    proof = [values, detail, counts, flags, bool(message.get("content"))]
+    return hashlib.sha256(
+        json.dumps(proof, ensure_ascii=True).encode("ascii")
+    ).hexdigest()
+
+
+def _advance_meter(
+    stream: BinaryIO,
+    meter: _Meter,
+    session_id: str,
+    record: SessionRecord,
+) -> None:
+    """只消费已经写完的 JSONL 行；遇到未完成的尾行时保留旧位置。"""
+    stream.seek(meter.offset)
+    since = _session_start()
+    while line := stream.readline():
+        if not line.endswith(b"\n"):
+            break
+        entry = _decode_row(line)
+        meter.anchor_at = meter.offset
+        meter.anchor = _anchor(entry)
+        meter.offset = stream.tell()
+        if not entry:
+            meter.incomplete_file |= bool(line.strip())
+            continue
+        if entry.get("sessionId") != session_id or entry.get("isSidechain"):
+            continue
+        kind = entry.get("type")
+        if kind in ("user", "api-request"):
+            meter.boundary += 1
+            meter.active_request = ""
+        if kind == "api-request":
+            _request_row(meter, entry)
+        elif kind == "assistant":
+            _apply_response(meter, entry, record, since)
+
+
+def _cached_request(raw: object) -> _Request:
+    if not isinstance(raw, list):
+        raise ValueError("结算请求应为列表")
+    source, model, moment = cast("list[object]", raw)
+    if not isinstance(source, str) or not isinstance(model, str):
+        raise ValueError("结算请求缺少主对话或模型标识")
+    if moment is not None and (
+        not isinstance(moment, int | float)
+        or isinstance(moment, bool)
+        or not math.isfinite(moment)
+    ):
+        raise ValueError("结算请求的时刻无效")
+    return source, model, moment
+
+
+def _cached_charge(raw: object) -> _Charge:
+    if not isinstance(raw, list):
+        raise ValueError("结算应答应为列表")
+    signature, amount, partial = cast("list[object]", raw)
+    if not isinstance(signature, str) or not isinstance(partial, bool):
+        raise ValueError("结算应答的指纹或覆盖标记无效")
+    if amount is not None and (
+        not isinstance(amount, int | float)
+        or isinstance(amount, bool)
+        or not math.isfinite(amount)
+        or amount < 0
+    ):
+        raise ValueError("结算金额无效")
+    return signature, amount, partial
+
+
+def _load_meter(path: Path, stream: BinaryIO, info: os.stat_result) -> _Meter:
+    """复用同一份转录的游标；旧快照、截短、替换或损坏时重新核对。"""
+    try:
+        data = _dict(json.loads(path.read_text(encoding="utf-8")))
+        offset = data.get("offset")
+        anchor_at = data.get("anchor_at")
+        if (
+            data.get("version") != _METER_VERSION
+            or data.get("file") != [info.st_dev, info.st_ino]
+            or not isinstance(offset, int)
+            or not isinstance(anchor_at, int)
+            or not 0 <= anchor_at <= offset <= info.st_size
+        ):
+            return _Meter()
+        stream.seek(anchor_at)
+        if offset and _anchor(_decode_row(stream.read(offset - anchor_at))) != data.get(
+            "anchor"
+        ):
+            return _Meter()
+        if not isinstance(data.get("requests"), dict) or not isinstance(
+            data.get("groups"), dict
+        ):
+            return _Meter()
+        requests = {
+            key: _cached_request(raw) for key, raw in _dict(data["requests"]).items()
+        }
+        groups = {
+            key: _cached_charge(raw) for key, raw in _dict(data["groups"]).items()
+        }
+        return _Meter(
+            offset=offset,
+            boundary=int(cast("int", data["boundary"])),
+            requests=requests,
+            groups=groups,
+            active_request=cast("str", data.get("active_request", "")),
+            anchor_at=anchor_at,
+            anchor=cast("str", data["anchor"]),
+            incomplete_file=data.get("incomplete_file") is True,
+        )
+    except (OSError, OverflowError, ValueError, TypeError, KeyError):
+        return _Meter()
+
+
+def _settle_file(
+    path: Path, transcript: Path, session_id: str, record: SessionRecord
+) -> tuple[float | None, bool]:
+    """在原子更新同一份累计前持有目录锁，避免并发丢失游标或结算。"""
+    directory = paths.ensure_private_dir(path.parent)
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with transcript.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            meter = _load_meter(path, stream, info)
+            previous = meter.offset
+            _advance_meter(stream, meter, session_id, record)
+        if meter.offset != previous or meter.offset == 0 or not path.exists():
+            _write_state(
+                path,
+                {
+                    "version": _METER_VERSION,
+                    "file": [info.st_dev, info.st_ino],
+                    "offset": meter.offset,
+                    "boundary": meter.boundary,
+                    "anchor_at": meter.anchor_at,
+                    "anchor": meter.anchor,
+                    "requests": meter.requests,
+                    "groups": meter.groups,
+                    "active_request": meter.active_request,
+                    "incomplete_file": meter.incomplete_file,
+                },
+            )
+        else:
+            os.utime(path)
+        parts = [amount for _, amount, _ in meter.groups.values() if amount is not None]
+        partial = meter.incomplete_file or any(
+            flag for _, _, flag in meter.groups.values()
+        )
+        return math.fsum(parts) if parts else None, partial
+    finally:
+        os.close(lock)
 
 
 def settle(
     payload: dict[str, object], record: SessionRecord
 ) -> tuple[float | None, bool]:
-    """结算主对话的费用，返回到目前为止的费用与费用里有没有按标价折算的部分。
-
-    模型 id 与这次响应的用量（`context_window.current_usage`）与上一次结算的不同，
-    才算新的一次响应；会话里还没有一次计得出费用的响应时费用为 None。指纹不含
-    `total_input_tokens` 与 `total_output_tokens` 两个累计：它们是否包括 subagent
-    的用量、会话接回之后是否重新起算都没有读数，累计数单独变化时若算作新的响应，
-    同一次响应会被重复结算。
-    """
+    """按主转录中的完成响应结算，返回可核实金额与是否存在未计部分。"""
     session_id = payload.get("session_id")
-    if not isinstance(session_id, str) or not session_id:
+    raw_path = payload.get("transcript_path")
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or not isinstance(raw_path, str)
+    ):
         return None, False
-    path = _state_file(session_id)
-    state: dict[str, object] = {}
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        state = _dict(json.loads(path.read_text(encoding="utf-8")))
-    total = state.get("total")
-    total_value = float(total) if isinstance(total, int | float) else None
-    estimated = state.get("estimated") is True
-    window = _dict(payload.get("context_window"))
-    usage = window.get("current_usage")
-    if isinstance(usage, dict):
-        fingerprint = json.dumps([_model_id(payload), usage], sort_keys=True)
-        if fingerprint != state.get("last"):
-            model = _record_model(payload, record)
-            cost = _response_cost(model, _dict(usage))
-            if cost is not None:
-                # 单价一律取自 OpenRouter 目录的条目，是按标价折算的估算（设计 1.6）
-                total_value = (total_value or 0.0) + cost
-                estimated = True
-            _write_state(
-                path,
-                {"last": fingerprint, "total": total_value, "estimated": estimated},
-            )
-    # 每次结算都刷新修改时间，使会话还在用的结算文件不被七天的清理删去
-    with contextlib.suppress(OSError):
-        os.utime(path)
-    return total_value, estimated
+    transcript = Path(raw_path)
+    if transcript.name != f"{session_id}.jsonl" or not transcript.is_file():
+        return None, False
+    try:
+        return _settle_file(_state_file(session_id), transcript, session_id, record)
+    except (OSError, OverflowError, ValueError, TypeError):
+        return None, False
 
 
 def _write_state(path: Path, content: dict[str, object]) -> None:
@@ -429,14 +846,15 @@ def _maybe_refresh(record: SessionRecord, snapshot: QuotaSnapshot | None) -> Non
     _spawn_refresh()
 
 
-def _builtin_line(payload: dict[str, object]) -> str:
+def _builtin_line(payload: dict[str, object], *, partial: bool = False) -> str:
     parts = [str(_dict(payload.get("model")).get("display_name") or "claudex")]
     level = _dict(payload.get("effort")).get("level")
     if isinstance(level, str):
         parts.append(level)
     cost = _dict(payload.get("cost")).get("total_cost_usd")
     if isinstance(cost, int | float) and not isinstance(cost, bool):
-        parts.append(f"${cost:.2f}")
+        suffix = "（部分）" if partial else ""
+        parts.append(f"≈${cost:.2f}{suffix}")
     return " · ".join(parts)
 
 
@@ -483,14 +901,17 @@ def main() -> int:
         record = launch.load_record(Path(record_file))
     except ClaudexError as error:
         sys.stderr.write(f"claudex：状态栏无法读取记录文件（{error.message}）\n")
+        _dict(payload.get("cost")).pop("total_cost_usd", None)
         sys.stdout.write(_builtin_line(payload))
         return 0
     record_path = Path(record_file)
     _touch(record_path)
-    cost, estimated = settle(payload, record)
+    cost, partial = settle(payload, record)
     snapshot = quota.load_cache()
     _maybe_refresh(record, snapshot)
-    info = extra(payload, record, snapshot, cost_estimated=estimated)
+    info = extra(
+        payload, record, snapshot, cost_estimated=cost is not None, cost_partial=partial
+    )
     slots_mode = record["extras"] == "slots"
     rendered_input = rewrite(
         payload, record, cost, limits=info.windows if slots_mode else ()
@@ -506,7 +927,10 @@ def main() -> int:
         if reason is not None:
             sys.stderr.write(f"claudex：{reason}，以内置的一行代替\n")
     if output is None:
-        sys.stdout.write(f"{_builtin_line(rendered_input)}\n{format_extra(info)}")
+        builtin = _builtin_line(rendered_input, partial=partial)
+        sys.stdout.write(
+            f"{builtin}\n{format_extra(replace(info, cost_estimated=False))}"
+        )
     elif slots_mode:
         sys.stdout.write(output)
     else:

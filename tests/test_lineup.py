@@ -483,6 +483,36 @@ def test_openrouter_metadata(write_config: WriteConfig, catalog: FakeServices) -
     del catalog
 
 
+def test_directory_and_cache_preserve_independent_valid_prices(
+    write_config: WriteConfig,
+    catalog: FakeServices,
+) -> None:
+    catalog.openrouter.reply(
+        "GET",
+        "/api/v1/models",
+        {
+            "data": [
+                {
+                    "id": "vendor/model-c",
+                    "context_length": 1000000,
+                    "pricing": {
+                        "prompt": "0",
+                        "completion": "NaN",
+                        "input_cache_read": "-0.001",
+                        "input_cache_write": "0.000002",
+                    },
+                }
+            ]
+        },
+    )
+    for origin in ("live", "cache"):
+        found = _or_lineup(write_config)
+        assert found.origins["or"] == origin
+        model = found.get("or/vendor/model-c")
+        assert model is not None
+        assert model.price == Price(0.0, None, None, 0.000002)
+
+
 def test_openrouter_variant_price_and_missing_cache_prices(
     write_config: WriteConfig, catalog: FakeServices
 ) -> None:

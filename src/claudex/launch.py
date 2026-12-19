@@ -44,6 +44,7 @@ type MainFrom = Literal["--model", "--all", "main", "remembered"]
 
 CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
+SESSION_STARTED_ENV = "CLAUDEX_SESSION_STARTED_AT"
 # 启动之前从继承来的环境里清掉的变量
 CLEARED_ENV = (
     "ANTHROPIC_API_KEY",
@@ -587,6 +588,7 @@ def build_settings(
     env: dict[str, object] = (
         dict(cast("dict[str, object]", base_env)) if isinstance(base_env, dict) else {}
     )
+    env.pop(SESSION_STARTED_ENV, None)
     env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{config.port}"
     for tier in TIERS:
         model = _require(lineup, selection.tiers[tier])
@@ -599,11 +601,15 @@ def build_settings(
     env["ANTHROPIC_DEFAULT_MODEL"] = main_id
     env["CLAUDEX_MAIN_CLAUDE_DIR"] = str(view.main_claude_dir().resolve())
     env["CLAUDEX_MAIN_CLAUDE_JSON"] = str(view.main_claude_json().resolve())
-    if fast:
-        inherited = env.get(CUSTOM_HEADERS_ENV)
-        if not isinstance(inherited, str):
-            inherited = _strip_fast_header(os.environ.get(CUSTOM_HEADERS_ENV, ""))
-        lines = [line for line in (inherited, FAST_HEADER_LINE) if line]
+    extra_headers = env.get(CUSTOM_HEADERS_ENV)
+    if isinstance(extra_headers, str) or fast:
+        headers = (
+            extra_headers
+            if isinstance(extra_headers, str)
+            else os.environ.get(CUSTOM_HEADERS_ENV, "")
+        )
+        stripped = _strip_fast_header(headers)
+        lines = [line for line in (stripped, FAST_HEADER_LINE if fast else "") if line]
         env[CUSTOM_HEADERS_ENV] = "\n".join(lines)
     settings["env"] = env
     settings["modelPicker"] = _picker(config, selection, lineup)
@@ -894,6 +900,7 @@ def _session_env(view_path: Path) -> dict[str, str]:
         else:
             del env[CUSTOM_HEADERS_ENV]
     env["CLAUDE_CONFIG_DIR"] = str(view_path)
+    env[SESSION_STARTED_ENV] = str(time.time())
     return env
 
 
@@ -940,7 +947,7 @@ def _effort_text(saved: str | None, model: Model) -> str:
 
 def _announce(selection: Selection, main_model: Model, *, fast: bool) -> None:
     """启动时的一行：profile、主模型及其来由、为这个主模型保存过的推理强度，
-    带 `--fast` 时另写 Fast 已开启。
+    带 `--fast` 时另写已请求 Codex Fast。
 
     推理强度取视图用户设置里按网关 id 保存的档位，没有时写“默认值”（设计 1.5）；
     在视图同步之后读取，同步保留 claudex 一侧保存的档位。保存的档位按这个模型的
@@ -950,7 +957,7 @@ def _announce(selection: Selection, main_model: Model, *, fast: bool) -> None:
     effort_part = (
         "推理强度为默认值" if level == DEFAULT_EFFORT_TEXT else f"推理强度 {level}"
     )
-    fast_part = "，Fast 已开启" if fast else ""
+    fast_part = "，已请求 Codex Fast" if fast else ""
     note(
         f"claudex：本次启动使用 profile {selection.profile}，"
         f"主模型 {selection.main}（{_MAIN_ORIGINS[selection.main_from]}），"
@@ -1032,7 +1039,7 @@ def launch(
     main_model = _require(found, selection.main)
     if fast and main_model.source_type != "codex":
         note(
-            f"claudex：--fast 只对 Codex 来源生效；主模型 {main_model.ref} 属于 "
+            f"claudex：--fast 只向 Codex 来源请求 Fast；主模型 {main_model.ref} 属于 "
             f"{main_model.source_type} 类来源"
         )
     report = view.sync(

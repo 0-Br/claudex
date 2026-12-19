@@ -1115,6 +1115,24 @@ def test_settings_session_file_matches_record(cfg: Config) -> None:
     assert _env(written)["CLAUDEX_SESSION_FILE"] == str(record_path)
 
 
+def test_session_epoch_is_passed_only_to_new_client_process(
+    cfg: Config,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = launch.SESSION_STARTED_ENV
+    monkeypatch.setenv(name, "10")
+    (roots.config / "claude.extra.json").write_text(
+        json.dumps({"env": {name: "20"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(launch.time, "time", lambda: 30.0)
+    assert launch._session_env(view.view_dir())[name] == "30.0"
+    assert name not in _env(_settings(cfg))
+    assert name not in launch.build_record(
+        _selection(cfg), LINEUP, fast=False, renderer=None, extras=cfg.extras
+    )
+
+
 def test_settings_without_fast_no_tier_header(
     cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1139,6 +1157,30 @@ def test_settings_fast_headers_from_extra(
     )
     headers = _env(_settings(cfg, fast=True))["ANTHROPIC_CUSTOM_HEADERS"]
     assert headers == "X-Extra: 2\nX-Claudex-Tier: fast"
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_settings_reserved_fast_header_is_controlled_only_by_option(
+    cfg: Config,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    fast: bool,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Inherited: 1")
+    (roots.config / "claude.extra.json").write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_CUSTOM_HEADERS": (
+                        "X-Extra: 2\nx-claudex-tier: slow\nX-Claudex-Tier: fast"
+                    ),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    headers = _env(_settings(cfg, fast=fast))["ANTHROPIC_CUSTOM_HEADERS"]
+    assert headers == ("X-Extra: 2\nX-Claudex-Tier: fast" if fast else "X-Extra: 2")
 
 
 def test_settings_extra_is_base(cfg: Config, roots: Roots) -> None:
@@ -1490,7 +1532,8 @@ def test_launch_fast(
     assert (
         settings["env"]["ANTHROPIC_CUSTOM_HEADERS"] == "X-Keep: 1\nX-Claudex-Tier: fast"
     )
-    assert "Codex" not in err
+    assert "--fast 只向" not in err
+    assert "已请求 Codex Fast" in err
     del ready
 
 
@@ -1823,10 +1866,10 @@ def test_launch_prints_one_line(
 def test_launch_line_states_fast(
     ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
 ) -> None:
-    """带 --fast 时启动那一行以“Fast 已开启”结尾，不带时不写 Fast。"""
+    """带 --fast 时启动那一行以“已请求 Codex Fast”结尾，不带时不写 Fast。"""
     code, _out, err = _run(run_claudex, "--fast")
     assert code == 0, err
-    assert _launch_line(err).endswith("，Fast 已开启")
+    assert _launch_line(err).endswith("，已请求 Codex Fast")
     code, _out, err = _run(run_claudex)
     assert code == 0, err
     assert "Fast" not in _launch_line(err)

@@ -14,6 +14,7 @@
 import fnmatch
 import http.client
 import json
+import math
 import os
 import time
 import urllib.error
@@ -73,10 +74,10 @@ _COLD_ROUTE_PROOF: ContextVar[Callable[[], GatewayRoutes | None] | None] = Conte
 
 @dataclass(frozen=True)
 class Price:
-    """四项单价，单位是每个 token 的美元；目录里没有缓存的两项时为 None。"""
+    """四项单价，单位是每个 token 的美元；缺失或无效的单价为 None。"""
 
-    input: float
-    output: float
+    input: float | None
+    output: float | None
     cache_read: float | None
     cache_write: float | None
 
@@ -346,19 +347,22 @@ def _parse_price(value: object) -> Price | None:
 
     def number(key: str) -> float | None:
         raw = pricing.get(key)
-        if isinstance(raw, bool):
+        if not isinstance(raw, str | int | float) or isinstance(raw, bool):
             return None
         try:
-            return float(raw) if isinstance(raw, str | int | float) else None
-        except ValueError:
+            amount = float(raw)
+        except (OverflowError, ValueError):
             return None
+        return amount if math.isfinite(amount) and amount >= 0 else None
 
-    prompt, completion = number("prompt"), number("completion")
-    if prompt is None or completion is None:
-        return None
-    return Price(
-        prompt, completion, number("input_cache_read"), number("input_cache_write")
+    units = tuple(
+        number(key)
+        for key in ("prompt", "completion", "input_cache_read", "input_cache_write")
     )
+    if all(unit is None for unit in units):
+        return None
+    prompt, completion, cache_read, cache_write = units
+    return Price(prompt, completion, cache_read, cache_write)
 
 
 def _intelligence(value: object) -> int | None:
