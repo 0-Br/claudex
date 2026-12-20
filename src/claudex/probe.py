@@ -8,8 +8,10 @@
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from http import HTTPStatus
 
 from claudex import keys, lineup
 from claudex.config import GENERIC_TYPES, Config, gateway_id_for, parse_ref
@@ -70,9 +72,31 @@ def _base(gateway_id: str) -> dict[str, object]:
     }
 
 
-def _accepted(client: GatewayClient, body: Mapping[str, object]) -> bool:
-    status, _text = client.messages(body)
-    return status == HTTP_OK
+def _accepted(client: GatewayClient, body: Mapping[str, object], feature: str) -> bool:
+    """只有错误明确拒绝本次检验的参数，才能给出否定结论。"""
+    status, text = client.messages(body)
+    if status == HTTP_OK:
+        return True
+    if status in (HTTPStatus.BAD_REQUEST, HTTPStatus.UNPROCESSABLE_ENTITY):
+        try:
+            payload: object = json.loads(text)
+        except ValueError:
+            payload = None
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict) and error.get("type") == "invalid_request_error":
+            message = error.get("message")
+            if error.get("param") in (feature, f"output_config.{feature}"):
+                return False
+            if isinstance(message, str) and re.search(
+                rf"\b(?:rejected|unsupported|invalid)\s+{feature}\b"
+                rf"|\b{feature} (?:is |are )?not supported\b",
+                message,
+                re.IGNORECASE,
+            ):
+                return False
+    raise GatewayError(
+        f"无法判定接口是否接受 {feature}，状态码 {status}；请检查来源和请求参数"
+    )
 
 
 def _suggestion(
@@ -147,7 +171,7 @@ def _checks(
     source_type: str,
 ) -> ProbeResult:
     """应答正常之后的三项检验：工具调用、各推理档位、带图片的请求。"""
-    tools = _accepted(client, {**_base(gateway_id), "tools": [PROBE_TOOL]})
+    tools = _accepted(client, {**_base(gateway_id), "tools": [PROBE_TOOL]}, "tools")
     known = model.efforts if model is not None else None
     note = None
     levels: tuple[EffortLevel, ...] = LEVELS
@@ -171,7 +195,7 @@ def _checks(
             "thinking": {"type": "adaptive"},
             "output_config": {"effort": level},
         }
-        efforts[level] = _accepted(client, body)
+        efforts[level] = _accepted(client, body, "effort")
     image_message = {
         "role": "user",
         "content": [
@@ -186,7 +210,9 @@ def _checks(
             {"type": "text", "text": PROMPT},
         ],
     }
-    image = _accepted(client, {**_base(gateway_id), "messages": [image_message]})
+    image = _accepted(
+        client, {**_base(gateway_id), "messages": [image_message]}, "image"
+    )
     return ProbeResult(
         ref=ref,
         gateway_id=gateway_id,

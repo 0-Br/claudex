@@ -776,6 +776,6 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 33. 官方文档与实测：同来源 28 的读取命令，路径为 `config.example.yaml`，核对第 12 至 21 行。临时实例中将 `models.catalog`、`models.codex-catalog`、`models.devin-catalog` 同时写为 `embed` 时遇到目录解析错误，省略这些键并使用 `-local-model` 则成功启动；没有分别测试各键，2026-12-19，8.1.31。
 34. 实测：临时 CLIProxyAPI 8.1.31，回环模拟 Chat Completions、Messages 和 Responses 上游。用同一条带工具声明、图片与文件标记的流式请求，对照 OpenAI 兼容、带变体名的模拟 OpenRouter、Anthropic 兼容和模拟 Codex API key 路径。分别记录上游收到的服务档和下游起始与结束事件的用量，2026-12-19。
 35. 实测：临时 CLIProxyAPI 8.1.8 与 8.1.31，模拟 Codex 上游提供固定的输入、缓存命中与输出计数，分别对照流式开头、末尾与非流式的用量，2026-12-19。
-36. 实测：使用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，对每种来源分别核对入口。订阅凭据的目标注册与冲突对照见 `tests/test_probe.py`、`tests/test_launch.py` 和 `tests/test_doctor.py`，命令为 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py`，2026-12-20。
+36. 实测：独立的五来源入口实验复用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，步骤见 §16.1“升级时的分来源核对”。仓库中的 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py` 可以复核订阅凭据的目标注册与冲突等情形，不能单独复现当日五来源的全部入口实验，2026-12-20。
 37. 源码：同来源 28 的读取命令，路径为 `internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/service_models.go` 与 `sdk/cliproxy/auth/credential_renewal.go`，核对 `requires_sign_in`、`next_action` 和凭据停用条件，2026-12-20，8.1.31。
 38. 官方文档与源码：同来源 28 的读取命令，路径为 `config.example.yaml`、`internal/config/config_v8.go`、`internal/config/config_types.go`、`internal/config/config_normalization.go`、`internal/modelconfig/exclusion.go` 与 `sdk/cliproxy/service_models.go`，核对文件键的优先次序、`ExpandV8Groups`、`applyExcludedModels` 与别名和前缀的登记，2026-12-20，8.1.31。

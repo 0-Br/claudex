@@ -41,7 +41,6 @@ FIVE_HOUR = 18_000
 SEVEN_DAY = 604_800
 # 窗口的时长与 5 小时、7 天相差不到十分之一才写入对应的位置
 SPAN_TOLERANCE = 0.1
-STATE_FILE_MODE = 0o600
 # Claude Code 给百万上下文的模型 id 加的后缀
 ONE_MILLION_SUFFIX = "[1m]"
 _PLACES = (("five_hour", FIVE_HOUR), ("seven_day", SEVEN_DAY))
@@ -893,17 +892,9 @@ def settle(
 
 
 def _write_state(path: Path, content: dict[str, object]) -> None:
-    directory = paths.ensure_private_dir(path.parent)
-    temporary = directory / f".{path.name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, STATE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    paths.ensure_private_dir(path.parent)
+    with paths.private_writer(path) as stream:
+        json.dump(content, stream)
 
 
 # -----------------------------------------------------------------------------

@@ -20,7 +20,6 @@ import fcntl
 import http.client
 import json
 import math
-import os
 import time
 import urllib.error
 import urllib.request
@@ -53,7 +52,6 @@ QUOTA_TYPES = ("codex", "antigravity", "openrouter")
 REQUEST_TIMEOUT = 15.0
 # 缓存比这更旧时，状态栏在后台启动一次刷新
 CACHE_MAX_AGE = 60
-CACHE_FILE_MODE = 0o600
 HTTP_OK = 200
 HTTP_TOO_MANY = 429
 _NAMED_WINDOWS = {"hourly": 3600, "daily": 86_400, "weekly": 604_800}
@@ -600,22 +598,13 @@ def load_cache() -> QuotaSnapshot | None:
 
 
 def _write_cache(snapshot: QuotaSnapshot) -> None:
-    directory = paths.ensure_private_dir(paths.state_dir())
-    target = paths.quota_cache_file()
-    temporary = directory / f".{target.name}.{os.getpid()}.tmp"
+    paths.ensure_private_dir(paths.state_dir())
     content = {
         "written_at": snapshot.written_at,
         "sources": {name: asdict(item) for name, item in snapshot.items.items()},
     }
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream, ensure_ascii=False)
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(paths.quota_cache_file()) as stream:
+        json.dump(content, stream, ensure_ascii=False)
 
 
 # -----------------------------------------------------------------------------

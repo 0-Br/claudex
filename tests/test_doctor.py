@@ -1028,6 +1028,12 @@ def test_profile_section_orphan_records(ready: Path) -> None:
     assert "gone" in profiles.read()
 
 
+def test_orphan_with_all_option_name_has_single_reset_hint(ready: Path) -> None:
+    profiles.remember("--all", "sub/model-a", "sub/model-a")
+    findings = _of(_run(ready), "profile")
+    assert any(f.fix == "运行 claudex profile reset -- --all" for f in findings)
+
+
 def test_profile_section_other_profiles(ready: Path) -> None:
     """不是默认的 profile 同样逐个核对：主模型或级别不在清单里记 fail。"""
     text = ready.read_text(encoding="utf-8")

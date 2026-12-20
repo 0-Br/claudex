@@ -155,21 +155,12 @@ def _read_record() -> _Record | None:
 
 def _write_record(record: _Record) -> None:
     """原子写入进程记录；无启动证据时不写摘要字段。"""
-    directory = paths.ensure_private_dir(paths.state_dir())
-    target = paths.gateway_pid_file()
-    temporary = directory / f".{target.name}.{os.getpid()}.tmp"
+    paths.ensure_private_dir(paths.state_dir())
     content = {"pid": record.pid, "port": record.port, "binary": str(record.binary)}
     if record.routing_digest is not None:
         content["routing_digest"] = record.routing_digest
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, RECORD_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream)
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(paths.gateway_pid_file()) as stream:
+        json.dump(content, stream)
 
 
 def _alive(pid: int) -> bool:

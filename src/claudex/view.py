@@ -42,7 +42,6 @@ POLL_SECONDS = 0.05
 SETTINGS_NAME = "settings.json"
 SYNCED_NAME = "settings.synced.json"
 CLAUDE_JSON_NAME = ".claude.json"
-SETTINGS_FILE_MODE = 0o600
 # 视图目录里由 claudex 自己写的两个文件
 OWN_FILES: tuple[str, ...] = (SETTINGS_NAME, SYNCED_NAME)
 CREDENTIALS_NAME = ".credentials.json"
@@ -579,17 +578,8 @@ def _write_if_changed(path: Path, document: Document) -> None:
                 return
         except OSError:
             pass
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SETTINGS_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), SETTINGS_FILE_MODE)
-            stream.write(text)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(path) as stream:
+        stream.write(text)
 
 
 def _read_optional(path: Path) -> Document | Literal[False] | None:

@@ -52,7 +52,6 @@ SESSION_STARTED_ENV = "CLAUDEX_SESSION_STARTED_AT"
 CLEARED_ENV = (*RESERVED_CLIENT_ENV, "ANTHROPIC_BASE_URL", SESSION_FILE_ENV)
 FAST_HEADER_LINE = f"{FAST_HEADER}: fast"
 SESSION_MAX_AGE = 7 * 86400
-SESSION_FILE_MODE = 0o600
 SETTINGS_SUFFIX = ".settings.json"
 RECORD_SUFFIX = ".record.json"
 DIGEST_LENGTH = 16
@@ -635,17 +634,8 @@ def _write_private(path: Path, content: object) -> None:
     if path.is_file() and path.read_text(encoding="utf-8") == text:
         os.utime(path)
         return
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SESSION_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), SESSION_FILE_MODE)
-            stream.write(text)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(path) as stream:
+        stream.write(text)
 
 
 def _remove_stale(directory: Path, keep: Sequence[Path]) -> None:
@@ -800,6 +790,11 @@ def _slots(selection: Selection) -> list[tuple[str, str, str]]:
     return result
 
 
+def positional_arg(value: str) -> str:
+    """命令建议中的位置值按单个参数引用，短横线起头时先终止选项解析。"""
+    return ("-- " if value.startswith("-") else "") + shlex.quote(value)
+
+
 def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> None:
     """这一次用到的模型所在的通用来源都要有 key；`include_main` 为假时不查主模型。"""
     for index, (label, _option, ref) in enumerate(_slots(selection)):
@@ -809,7 +804,8 @@ def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> 
         if source.type in GENERIC_TYPES and keys.read_source_key(source.name) is None:
             raise LaunchError(
                 f"{label} {ref} 所在的来源 {source.name!r} 缺少 key 文件",
-                f"运行 claudex key set {source.name}，从标准输入提供这个来源的 key",
+                f"运行 claudex key set {positional_arg(source.name)}，"
+                "从标准输入提供这个来源的 key",
             )
 
 

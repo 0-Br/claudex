@@ -6,7 +6,11 @@
 """
 
 import os
+import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import IO
 
 CONFIG_DIR_ENV = "CLAUDEX_CONFIG_DIR"
 DATA_DIR_ENV = "CLAUDEX_DATA_DIR"
@@ -176,6 +180,30 @@ def openrouter_cache_file() -> Path:
 def gateway_link() -> Path:
     """指向当前版本网关二进制的链接 `cli-proxy-api`。"""
     return bin_dir() / GATEWAY_BINARY_NAME
+
+
+@contextmanager
+def private_writer(path: Path) -> Generator[IO[str]]:
+    """在目标目录创建 0600 的 UTF-8 临时文件，正常关闭后才原子替换目标。
+
+    调用方负责准备目录、持锁，以及在退出前按需刷盘和回读。
+    """
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            os.fchmod(stream.fileno(), 0o600)
+            yield stream.file
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def ensure_private_dir(path: Path) -> Path:

@@ -9,6 +9,7 @@ claudex 只在完全认得输入时才启动会话：第一个参数是命令名
 import difflib
 import http.client
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -74,10 +75,7 @@ LOGIN_FLAGS: dict[str, list[str]] = {
 LAUNCH_OPTIONS: tuple[str, ...] = (
     "--profile",
     "--model",
-    "--fable",
-    "--opus",
-    "--sonnet",
-    "--haiku",
+    *(f"--{name}" for name in TIERS),
     "--all",
     "--fast",
 )
@@ -98,11 +96,16 @@ class Command:
 # 参数的小工具
 
 
-def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[str]]:
-    """把参数分成位置参数与开关；出现无法识别的开关时是用法错误。"""
+def _flags(
+    args: Sequence[str], allowed: Sequence[str], *, allow_values: bool = False
+) -> tuple[list[str], set[str]]:
+    """仅接受名称或引用的命令允许用 `--` 终止选项解析。"""
     positional: list[str] = []
     flags: set[str] = set()
-    for arg in args:
+    for index, arg in enumerate(args):
+        if arg == "--" and allow_values:
+            positional.extend(args[index + 1 :])
+            break
         if arg.startswith("-"):
             if arg not in allowed:
                 accepted = (
@@ -254,15 +257,22 @@ def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
 
     与启动选项一样，下一个词一律当作取值，即使它以 `-` 开头。
     """
-    if option not in args:
-        return args, None
-    index = args.index(option)
-    if index + 1 >= len(args):
-        raise UsageError(f"选项 {option} 缺少取值")
-    rest = args[:index] + args[index + 2 :]
-    if option in rest:
-        raise UsageError(f"选项 {option} 重复出现")
-    return rest, args[index + 1]
+    rest: list[str] = []
+    value = None
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            rest.extend((word, *words))
+            break
+        if word != option:
+            rest.append(word)
+        elif value is not None:
+            raise UsageError(f"选项 {option} 重复出现")
+        else:
+            value = next(words, None)
+            if value is None:
+                raise UsageError(f"选项 {option} 缺少取值")
+    return rest, value
 
 
 def _roles(profile: Profile, ref: str) -> list[str]:
@@ -285,7 +295,9 @@ def _role_text(roles: list[str], menu: bool) -> str:
 
 def _models(args: list[str]) -> int:
     args, profile = _take_value(args, "--profile")
-    positional, flags = _flags(args, ("--upstream", "--refresh", "--json"))
+    positional, flags = _flags(
+        args, ("--upstream", "--refresh", "--json"), allow_values=True
+    )
     if len(positional) > 1:
         raise UsageError("models 至多接受一个来源名")
     config = _config()
@@ -434,7 +446,8 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     key = keys.read_source_key(name)
     if key is None:
         raise KeyFileError(
-            f"来源 {name!r} 没有 key 文件", f"运行 claudex key set {name}"
+            f"来源 {name!r} 没有 key 文件",
+            f"运行 claudex key set {launch.positional_arg(name)}",
         )
     base = (
         render.OPENROUTER_BASE_URL if source.type == "openrouter" else source.base_url
@@ -494,13 +507,16 @@ def _profile(args: list[str]) -> int:
     离线核实当前视图中待处理的保存，确认归属后再删除记录。全量操作不区分归属，
     但仍需确认设置可读。正在运行的客户端仍可能另行保存。
     """
-    if args[:1] != ["reset"] or len(args[1:]) != 1:
-        raise UsageError(
-            "用法：claudex profile reset <名>，或者 claudex profile reset --all"
-        )
-    # 取值按原样当作名字（profile 名可以以 - 起头），只有 --all 例外
-    name = args[1]
-    config = None if name == "--all" else _config()
+    match args:
+        case ["reset", "--all"]:
+            name = None
+        case ["reset", "--", name] | ["reset", name]:
+            pass
+        case _:
+            raise UsageError(
+                "用法：claudex profile reset [--] <名> 或 claudex profile reset --all"
+            )
+    config = None if name is None else _config()
     record = None
     with view.pending_save() as pending:
         if not pending.readable:
@@ -513,6 +529,7 @@ def _profile(args: list[str]) -> int:
             _drop_pending(pending)
             profiles.forget(None)
         else:
+            assert name is not None
             with profiles.edit() as records:
                 if name not in config.profiles and name not in records:
                     known = "、".join(dict.fromkeys([*config.profiles, *records]))
@@ -540,7 +557,7 @@ def _profile(args: list[str]) -> int:
 
 
 def _key(args: list[str]) -> int:
-    positional, _flags_found = _flags(args, ())
+    positional, _flags_found = _flags(args, (), allow_values=True)
     if positional[:1] != ["set"] or len(positional[1:]) != 1:
         raise UsageError("用法：claudex key set <来源名>，key 从标准输入读入")
     config = _config()
@@ -549,7 +566,7 @@ def _key(args: list[str]) -> int:
     if source.type not in GENERIC_TYPES:
         raise UsageError(
             f"{name!r} 是订阅来源，不需要 key",
-            f"订阅来源使用 claudex login {name} 登录",
+            f"订阅来源使用 claudex login {launch.positional_arg(name)} 登录",
         )
     keys.write_source_key(name, sys.stdin.read())
     emit(f"已写入 {paths.source_key_file(name)}")
@@ -557,7 +574,7 @@ def _key(args: list[str]) -> int:
 
 
 def _login(args: list[str]) -> int:
-    positional, _flags_found = _flags(args, ())
+    positional, _flags_found = _flags(args, (), allow_values=True)
     if len(positional) != 1:
         raise UsageError("用法：claudex login <来源名>")
     config = _config()
@@ -566,7 +583,7 @@ def _login(args: list[str]) -> int:
     if source.type not in SUBSCRIPTION_TYPES:
         raise UsageError(
             f"{name!r} 是通用来源，不需要登录",
-            f"通用来源使用 claudex key set {name} 写入 key",
+            f"请使用 claudex key set {launch.positional_arg(name)} 写入 key",
         )
     for directory in (paths.data_dir(), paths.auth_dir()):
         if not directory.is_dir():
@@ -756,7 +773,7 @@ def _yes_no(value: bool | None) -> str:
 
 
 def _probe(args: list[str]) -> int:
-    refs, _flags_found = _flags(args, ())
+    refs, _flags_found = _flags(args, (), allow_values=True)
     if not refs:
         raise UsageError("用法：claudex probe <模型引用>…")
     config = _config()
@@ -789,9 +806,21 @@ def _probe(args: list[str]) -> int:
 def _completion(args: list[str]) -> int:
     if args != ["bash"]:
         raise UsageError("用法：claudex completion bash")
-    script = resources.files("claudex") / "templates" / "completion.bash"
-    sys.stdout.write(script.read_text(encoding="utf-8"))
+    sys.stdout.write(completion_script())
     return 0
+
+
+def completion_script() -> str:
+    """为 Bash 生成与命令分发一致的候选，复用本次运行的 Python 环境。"""
+    template = resources.files("claudex") / "templates" / "completion.bash"
+    return (
+        template.read_text(encoding="utf-8")
+        .replace("@COMMANDS@", " ".join(COMMANDS))
+        .replace("@OPTIONS@", " ".join(LAUNCH_OPTIONS))
+        .replace("@TIERS@", " ".join(TIERS))
+        .replace("@TIER_OPTIONS@", " | ".join(f"--{tier}" for tier in TIERS))
+        .replace("@PYTHON@", shlex.quote(sys.executable))
+    )
 
 
 def _version(args: list[str]) -> int:
@@ -805,6 +834,8 @@ def _help(args: list[str]) -> int:
     emit("用法：")
     emit("  claudex [启动选项] [-- <交给 claude 的参数>]")
     emit("  claudex <命令> [参数]")
+    emit("  models、probe、login、key set 和 profile reset 可在位置值前写 --")
+    emit("  例如 claudex profile reset -- --all 只重置名为 --all 的 profile")
     emit("")
     emit("启动选项：")
     emit("  --profile <名>   本次启动使用指定的 profile；省略时使用默认的 profile")

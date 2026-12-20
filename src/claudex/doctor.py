@@ -273,7 +273,7 @@ def _section_keys(ctx: _Context) -> None:
                     section,
                     level,
                     f"来源 {source.name} 没有 key 文件{usage}",
-                    f"运行 claudex key set {source.name}",
+                    f"运行 claudex key set {launch.positional_arg(source.name)}",
                 )
             else:
                 _add(ctx, section, "ok", f"来源 {source.name} 的 key 正常")
@@ -383,7 +383,7 @@ def _check_credential(
             section,
             "warn",
             f"来源 {name} 在网关里没有凭据",
-            f"运行 claudex login {name}",
+            f"运行 claudex login {launch.positional_arg(name)}",
         )
         return
     usable = [entry for entry in entries if quota.credential_usable(entry)]
@@ -402,7 +402,8 @@ def _check_credential(
                 section,
                 "warn",
                 f"{label} 处于错误状态",
-                f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
+                f"运行 claudex login {launch.positional_arg(name)} 重新登录；"
+                "如仍失败，查看网关的日志",
             )
         elif state == "sign_in":
             _add(
@@ -410,7 +411,7 @@ def _check_credential(
                 section,
                 bad,
                 f"{label} 需要重新登录：网关自动续期失败",
-                f"运行 claudex login {name}",
+                f"运行 claudex login {launch.positional_arg(name)}",
             )
         elif state == "cooling":
             _add(
@@ -438,7 +439,7 @@ def _check_credential(
         section,
         "fail" if used else "warn",
         f"来源 {name} 没有可用的凭据：{len(entries)} 份都处于错误状态；{usage}",
-        f"运行 claudex login {name} 重新登录",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录",
     )
 
 
@@ -461,7 +462,7 @@ def _report_disabled(
             f"{label} 已被网关停用：上游以违反服务条款为由停用"
             "这份凭据，申诉入口记录在网关的凭据记录中",
             "按网关凭据记录中的申诉入口提出申诉；或者改用另一个账户，运行 "
-            f"claudex login {name}",
+            f"claudex login {launch.positional_arg(name)}",
         )
         return
     _add(
@@ -469,7 +470,8 @@ def _report_disabled(
         section,
         level,
         f"{label} 已被网关停用",
-        f"运行 claudex login {name} 重新登录，或者在网关中重新启用这份凭据",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录，"
+        "或者在网关中重新启用这份凭据",
     )
 
 
@@ -490,7 +492,8 @@ def _check_source_models(
         section,
         level,
         f"来源 {name} 的凭据可用，但网关的清单里没有属于这个来源的模型",
-        f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录；"
+        "如仍失败，查看网关的日志",
     )
 
 
@@ -783,7 +786,8 @@ def _section_models(ctx: _Context) -> None:
                 section,
                 "info",
                 f"{model.ref} 的推理档位未核实，档位原样发给上游",
-                f"运行 claudex probe {model.ref}，将结果写入 [models]",
+                f"运行 claudex probe {launch.positional_arg(model.ref)}，"
+                "按明确的探测结果填写 [models]",
             )
 
 
@@ -888,7 +892,7 @@ def _check_profile(
             section,
             "info",
             f"profile {name} 记住的主模型：{remembered.model}{stale}",
-            f"如需回到 main，运行 claudex profile reset {name}",
+            f"如需回到 main，运行 claudex profile reset {launch.positional_arg(name)}",
         )
 
 
@@ -966,7 +970,7 @@ def _section_profiles(ctx: _Context) -> None:
             "warn",
             f"配置里已没有 profile {orphan}，{paths.profiles_file().name} 中仍留有"
             f" profile {orphan} 记住的主模型 {records[orphan].model}",
-            f"运行 claudex profile reset {orphan}",
+            f"运行 claudex profile reset {launch.positional_arg(orphan)}",
         )
 
 

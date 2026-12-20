@@ -316,6 +316,10 @@ Claude Code 在视图目录里新建的其他文件或目录，claudex 会在下
 | `claudex version`、`claudex help` | 版本与用法，也可以写作 `--version`、`-V`、`--help`、`-h` |
 | `claudex-client-key` | 向标准输出写一行网关的下游 key，供 Claude Code 的 `apiKeyHelper` 与其他本机工具使用；出错时非零退出，标准输出为空 |
 
+来源名、模型引用或 profile 名以短横线起头时，可以在位置参数之前写 `--`，例如 `claudex models --json -- -oa`、`claudex probe -- -oa/model-h`、`claudex login -- -sub` 和 `claudex key set -- -oa`。请将选项放在 `--` 之前。`claudex profile reset -- --all` 只重置名为 `--all` 的 profile，`claudex profile reset --all` 则删除全部记录。直接启动会话时，`claudex --` 之后的参数仍原样交给 Claude Code。
+
+`claudex probe` 只在接口明确拒绝所检验的参数时报告不接受。遇到认证失败、限流、服务错误或无法确定原因的拒绝时，探测会跳过该模型剩余的检验，不建议据此修改配置。
+
 `claudex models` 指定来源时，只列出该来源的模型、不可用项、缺失项和元数据来源。所选 profile 的信息仍完整保留。`models` 与 `doctor` 都不启动网关；已有的网关刚启动时，两个命令只在启动窗口的剩余时间内等候本次所需的数据。`probe` 在发送模型请求之前等候路由登记，不会在等候期间重复发送探测请求。
 
 退出码：0 成功，1 失败，2 用法错误。不接受位置参数的命令收到多余参数时，claudex 会在执行操作之前报错。正式的结果写到标准输出，提示与错误写到标准错误；`--json` 的输出不带任何修饰；设置了 `NO_COLOR` 或者输出不是终端时不使用颜色。

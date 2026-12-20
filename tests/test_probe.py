@@ -4,7 +4,7 @@
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -564,6 +564,57 @@ def test_truncated_error_reply_recorded_and_rest_continue(
     assert broken.error is not None
     assert "跳过" in broken.error
     assert other.reply is True
+
+
+@pytest.mark.parametrize("failure", [400, 401, 403, 429, 500, 503, "transport"])
+def test_uncertain_effort_never_produces_a_suggestion(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | str,
+) -> None:
+    send = GatewayClient.messages
+    attempts: list[object] = []
+
+    def fail_effort(
+        client: GatewayClient, body: Mapping[str, object]
+    ) -> tuple[int, str]:
+        if body["model"] == "model-a" and "output_config" in body:
+            attempts.append(body["output_config"])
+            if isinstance(failure, int):
+                return (
+                    failure,
+                    '{"error":{"type":"invalid_request_error","message":"opaque-marker"}}',
+                )
+            raise GatewayError("模拟传输失败")
+        return send(client, body)
+
+    monkeypatch.setattr(GatewayClient, "messages", fail_effort)
+    first, other = probe.probe(cfg, ["sub/model-a", "oa/model-h"])
+    assert first.reply
+    assert first.error is not None
+    assert "opaque-marker" not in first.error
+    assert not first.suggestion
+    assert attempts == [{"effort": "low"}]
+    assert _messages_for(fake_gateway, "model-a") == 2
+    assert other.reply
+
+
+def test_cli_aborts_after_second_failure_without_reporting_first(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    process.ensure_running(cfg, lineup.static_metadata(cfg))
+    monkeypatch.setattr(GatewayClient, "healthy", lambda _self: False)
+    assert cli.main(["probe", "sub/model-a", "oa/model-k", "oa/model-h"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "中止" in captured.err
+    assert _messages_for(fake_gateway, "model-a") > 1
+    assert _messages_for(fake_gateway, "oa/model-k") == 1
+    assert _messages_for(fake_gateway, "oa/model-h") == 0
 
 
 def test_unhealthy_gateway_aborts_batch(

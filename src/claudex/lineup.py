@@ -60,7 +60,6 @@ OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 CACHE_SECONDS = 24 * 3600
 FETCH_TIMEOUT = 10.0
 LINEUP_POLL = 0.2
-CACHE_FILE_MODE = 0o600
 TEXT_ONLY = ["text"]
 # 目录缓存里每个条目的分数字段；没有这个字段的缓存是旧格式
 CACHE_SCORE_KEY = "intelligence"
@@ -321,19 +320,11 @@ def _read_json(path: Path) -> dict[str, object] | None:
 
 def _write_json(path: Path, content: Mapping[str, object]) -> None:
     """以同目录的临时文件加改名写入一份缓存，权限 0600。"""
-    directory = paths.ensure_private_dir(path.parent)
-    temporary = directory / f".{path.name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    paths.ensure_private_dir(path.parent)
+    with paths.private_writer(path) as stream:
+        json.dump(content, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _fresh(fetched_at: object, refresh: bool) -> bool:

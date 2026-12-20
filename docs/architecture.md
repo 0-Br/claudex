@@ -41,7 +41,7 @@ claudex 以一份专用的启动设置运行 Claude Code，将模型请求经本
 | `cli` | 命令分发、参数解析、退出码；命令表 `COMMANDS` 与启动选项表 |
 | `config` | `claudex.toml` 与两份片段（`gateway.extra.yaml` 与 `claude.extra.json`）的解析与校验，模型引用的解析，旧写法的报错 |
 | `profiles` | 状态目录里 `profiles.json` 的读写：各 profile 记住的主模型、归属与清除 |
-| `paths` | 六个可写的根目录与全部文件路径，用到时求值 |
+| `paths` | 六个可写的根目录与全部文件路径，用到时求值；私有文件的同目录临时写入与原子替换 |
 | `keys` | key 文件的生成、读取、权限与格式校验；`claudex-client-key` 的入口 |
 | `effort` | 推理档位的名字、归一与换算，换算只有 `resolve` 一个函数 |
 | `lineup` | 模型的清单与元数据：网关的模型定义、OpenRouter 目录、配置里的例外，带缓存 |

@@ -20,6 +20,7 @@ import importlib
 import json
 import os
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -460,6 +461,29 @@ def fake_claude(
     monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(script))
     monkeypatch.setenv(RECORD_ENV, str(record_file))
     return FakeClaude(script, record_file)
+
+
+def complete(
+    tmp_path: Path, script: str, words: list[str], *, models: str = ""
+) -> list[str]:
+    """在净化的 Bash 中执行实际补全脚本，只替换模型清单的输出。"""
+    driver = tmp_path / "completion-driver.sh"
+    driver.write_text(
+        'claudex() { printf "%s" "$MODEL_OUTPUT"; }\n'
+        + script
+        + f"\nCOMP_WORDS=({shlex.join(words)})\nCOMP_CWORD={len(words) - 1}\n"
+        + '_claudex\nprintf "%s\\n" "${COMPREPLY[@]}"\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(driver)],
+        env={**subprocess_env(), "MODEL_OUTPUT": models},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    return result.stdout.splitlines() if result.stdout.strip() else []
 
 
 @pytest.fixture

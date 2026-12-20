@@ -31,7 +31,6 @@ from claudex.config import (
 )
 from claudex.output import ConfigError, LaunchError
 
-FILE_MODE = 0o600
 # 网关模型定义的缓存里各订阅通道的 id，形状同 `lineup.cached_definition_ids`
 type ChannelIds = Mapping[str, Collection[str]]
 
@@ -110,15 +109,8 @@ def _write(records: dict[str, Remembered]) -> None:
         name: {"model": item.model, "main": item.main} for name, item in records.items()
     }
     text = json.dumps(content, indent=2, ensure_ascii=False) + "\n"
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), FILE_MODE)
-            stream.write(text)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(path) as stream:
+        stream.write(text)
 
 
 @contextmanager

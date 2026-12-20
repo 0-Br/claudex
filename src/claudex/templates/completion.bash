@@ -1,50 +1,27 @@
 # shellcheck shell=bash
-# claudex 的 bash 补全：补命令名、启动选项、级别选项与 probe 之后的模型引用，
-# key set 与 login 之后的来源名，--profile 与 profile reset 之后的 profile 名，
-# 以及各命令的选项。
-#
-# 用法：在 ~/.bashrc 里写入 eval "$(claudex completion bash)"。
-#
-# 来源名与 profile 名从 claudex.toml 的 [sources.<名>] 与 [profiles.<名>] 表头读出；
-# 模型引用取自 claudex models 的输出：只取模型的各行，即以两个空格加
-# <来源名>/ 起头的行；profile 的各行（主模型、级别、menu）以中文或级别名加空格
-# 起头，不会被取到。含冒号的模型引用受 bash 的 COMP_WORDBREAKS 影响，补全到冒号
-# 为止。
+# 在 ~/.bashrc 中写入 eval "$(claudex completion bash)"。
+# 命令、选项、级别与解释器由 claudex 生成。来源与 profile 按补全时的本地配置读取。
 
-_claudex_config_file() {
-  local base=${CLAUDEX_CONFIG_DIR:-}
-  if [[ -z $base ]]; then
-    if [[ ${XDG_CONFIG_HOME:-} == /* ]]; then
-      base=$XDG_CONFIG_HOME/claudex
-    else
-      base=$HOME/.config/claudex
-    fi
-  fi
-  printf '%s\n' "$base/claudex.toml"
+_claudex_names() {
+  @PYTHON@ -I -c '
+import sys
+from claudex import config, paths
+from claudex.output import ConfigError
+try:
+    loaded = config.load_config(paths.config_file())
+except (OSError, ConfigError):
+    sys.exit(1)
+names = loaded.profiles if sys.argv[1] == "profiles" else loaded.sources
+sys.stdout.write("\n".join(names))
+' "$1"
 }
 
-# 配置里的来源名，一行一个
-_claudex_sources() {
-  local file
-  file=$(_claudex_config_file)
-  [[ -r $file ]] || return 0
-  sed -n 's/^\[sources\.\([a-z0-9-]*\)\].*/\1/p' "$file"
-}
-
-# 配置里的 profile 名，一行一个
-_claudex_profiles() {
-  local file
-  file=$(_claudex_config_file)
-  [[ -r $file ]] || return 0
-  sed -n 's/^\[profiles\.\([a-z0-9-]*\)\].*/\1/p' "$file"
-}
-
-# 清单里的模型引用，一行一个
+# 只取可用模型行，略去 profile 的角色与不可用项。
 _claudex_refs() {
   claudex models 2>/dev/null | sed -n 's/^  \([a-z0-9-]*\/[^ ]*\).*/\1/p'
 }
 
-# 动态候选按行匹配，不让 shell 展开模型名中的特殊字符。
+# 逐项匹配字面前缀，不让 shell 展开配置或模型名。
 _claudex_reply() {
   local candidate
   COMPREPLY=()
@@ -56,57 +33,60 @@ _claudex_reply() {
 }
 
 _claudex() {
-  local cur=${COMP_WORDS[COMP_CWORD]}
-  local prev=""
-  if ((COMP_CWORD > 0)); then
-    prev=${COMP_WORDS[COMP_CWORD - 1]}
+  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
+  local commands="@COMMANDS@" options="@OPTIONS@" tiers="@TIERS@"
+  local command=${COMP_WORDS[1]} index names
+  COMPREPLY=()
+  if ((COMP_CWORD == 1)); then
+    _claudex_reply "$commands $options -- --help --version" "$cur"
+    return 0
   fi
-  local commands="init models profile doctor quota probe key login gateway completion version help"
-  local options="--profile --model --fable --opus --sonnet --haiku --all --fast"
-  local tiers="fable opus sonnet haiku"
-  local index
   for ((index = 1; index < COMP_CWORD; index++)); do
-    if [[ ${COMP_WORDS[index]} == -- ]]; then
-      COMPREPLY=()
-      return 0
-    fi
+    [[ ${COMP_WORDS[index]} == -- ]] || continue
+    case $command in
+      profile) _claudex_reply "$(_claudex_names profiles)" "$cur" ;;
+      key | login | models) _claudex_reply "$(_claudex_names sources)" "$cur" ;;
+      probe) _claudex_reply "$(_claudex_refs)" "$cur" ;;
+    esac
+    return 0
   done
   case $prev in
     --profile)
-      _claudex_reply "$(_claudex_profiles)" "$cur"
+      _claudex_reply "$(_claudex_names profiles)" "$cur"
       return 0
       ;;
     --model)
       _claudex_reply "$tiers $(_claudex_refs)" "$cur"
       return 0
       ;;
-    --fable | --opus | --sonnet | --haiku | --all)
+    @TIER_OPTIONS@ | --all)
       _claudex_reply "$(_claudex_refs)" "$cur"
       return 0
       ;;
   esac
-  if ((COMP_CWORD == 1)); then
-    _claudex_reply "$commands $options -- --help --version" "$cur"
-    return 0
-  fi
-  case ${COMP_WORDS[1]} in
-    key)
-      if ((COMP_CWORD == 2)); then
-        _claudex_reply "set" "$cur"
-      elif ((COMP_CWORD == 3)); then
-        _claudex_reply "$(_claudex_sources)" "$cur"
+  case $command in
+    key | login | models)
+      if [[ $command == key && $COMP_CWORD == 2 ]]; then
+        _claudex_reply set "$cur"
+        return 0
       fi
-      ;;
-    login)
-      if ((COMP_CWORD == 2)); then
-        _claudex_reply "$(_claudex_sources)" "$cur"
+      names=$(_claudex_names sources) || names=""
+      if [[ $command == models ]]; then
+        names+=" --profile --upstream --refresh --json"
       fi
+      _claudex_reply "$names" "$cur"
       ;;
     profile)
       if ((COMP_CWORD == 2)); then
-        _claudex_reply "reset" "$cur"
+        _claudex_reply reset "$cur"
       elif ((COMP_CWORD == 3)); then
-        _claudex_reply "$(_claudex_profiles) --all" "$cur"
+        names=$(_claudex_names profiles) || return 0
+        if [[ $'\n'$names$'\n' == *$'\n--all\n'* ]]; then
+          names=$(sed '/^--all$/d' <<<"$names")
+          _claudex_reply "$names --" "$cur"
+        else
+          _claudex_reply "$names --all" "$cur"
+        fi
       fi
       ;;
     gateway)
@@ -116,26 +96,11 @@ _claudex() {
         _claudex_reply "--yes" "$cur"
       fi
       ;;
-    completion)
-      if ((COMP_CWORD == 2)); then
-        _claudex_reply "bash" "$cur"
-      fi
-      ;;
-    models)
-      _claudex_reply "$(_claudex_sources) --profile --upstream --refresh --json" "$cur"
-      ;;
-    doctor)
-      _claudex_reply "--fix --json" "$cur"
-      ;;
-    quota)
-      _claudex_reply "--refresh --json" "$cur"
-      ;;
-    probe)
-      _claudex_reply "$(_claudex_refs)" "$cur"
-      ;;
-    -*)
-      _claudex_reply "$options --" "$cur"
-      ;;
+    completion) _claudex_reply bash "$cur" ;;
+    doctor) _claudex_reply "--fix --json" "$cur" ;;
+    quota) _claudex_reply "--refresh --json" "$cur" ;;
+    probe) _claudex_reply "$(_claudex_refs)" "$cur" ;;
+    -*) _claudex_reply "$options --" "$cur" ;;
   esac
   return 0
 }

@@ -1175,6 +1175,14 @@ def test_cache_writes_are_atomic_and_private(
     names = sorted(p.name for p in paths.cache_dir().iterdir())
     assert names == ["model-definitions.json", "openrouter-models.json"]
     assert paths.cache_dir().stat().st_mode & 0o777 == 0o700
+    for name in names:
+        path = paths.cache_dir() / name
+        assert path.stat().st_mode & 0o777 == 0o600
+        before = path.read_bytes()
+        with pytest.raises(TypeError):
+            lineup._write_json(path, {"invalid": object()})
+        assert path.read_bytes() == before
+        assert sorted(p.name for p in paths.cache_dir().iterdir()) == names
     del catalog
 
 

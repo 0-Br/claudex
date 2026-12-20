@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -1376,7 +1376,7 @@ def test_record_contents(cfg: Config) -> None:
             "cache_write": None,
         },
     }
-    assert record["models"]["sub/model-b" if False else "model-b"]["efforts"] is None
+    assert record["models"]["model-b"]["efforts"] is None
     assert record["models"]["plan/model-e"]["efforts"] == []
 
 
@@ -1595,7 +1595,7 @@ def ready(
     roots: Roots,
     main_claude: MainClaude,
     monkeypatch: pytest.MonkeyPatch,
-) -> object:
+) -> Iterator[None]:
     """一套可以启动的环境：配置、key、数据目录、假网关的模型定义与继承来的变量。"""
     write_config(LAUNCH_CONFIG.format(port=free_port()))
     write_keys("oa")

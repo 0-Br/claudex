@@ -20,6 +20,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 from typing import cast
 
 import yaml
@@ -44,7 +45,6 @@ from claudex.output import ConfigError, GatewayError, KeyFileError
 CONFIG_VERSION = 8
 LISTEN_HOST = "127.0.0.1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-CONFIG_FILE_MODE = 0o600
 # 通用来源的类型 → (网关里的分组, 规则的 protocol, 档位在发往上游的请求体里的路径)
 _SOURCE_LAYOUT: dict[str, tuple[str, str, str]] = {
     "openrouter": ("openai-compatibility", "openai", "reasoning_effort"),
@@ -334,25 +334,17 @@ def _write_private(path_name: str, text: str) -> None:
     """在状态目录里以临时文件加改名写入，权限 0600；写配置时按 YAML 回读核对。"""
     directory = paths.ensure_private_dir(paths.state_dir())
     target = directory / path_name
-    temporary = directory / f".{path_name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CONFIG_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), CONFIG_FILE_MODE)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
+    with paths.private_writer(target) as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
         if target == paths.gateway_config_file():
+            temporary = Path(stream.name)
             reread: object = yaml.safe_load(temporary.read_text(encoding="utf-8"))
             if reread != yaml.safe_load(text):
                 raise GatewayError(
                     f"网关配置 {temporary} 写入之后回读的内容与生成的内容不一致"
                 )
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
