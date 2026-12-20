@@ -5,9 +5,11 @@
 """
 
 import copy
+import fcntl
 import io
 import json
 import os
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -720,6 +722,195 @@ def _append_rows(path: Path, *rows: dict[str, object]) -> None:
             stream.write(json.dumps(row) + "\n")
 
 
+def _priced_record() -> SessionRecord:
+    record = _record()
+    record["models"][MODEL_REF]["price"] = {"input": 0.000008, "output": 0.0}
+    return record
+
+
+def _block(ref: str, message_id: str, index: int = 0) -> dict[str, object]:
+    counts = {
+        "input_tokens": 10000,
+        "output_tokens": 1,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    row = _response_row(ref, index=index, usage=counts)
+    cast("dict[str, object]", row["message"])["id"] = message_id
+    if not ref:
+        del row["requestRef"]
+    return row
+
+
+@pytest.mark.parametrize("first_has_ref", [True, False])
+def test_competing_requests_resolve_only_continuous_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_has_ref: bool
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    record = _priced_record()
+    _append_rows(
+        path,
+        _request_row("one"),
+        _request_row("two"),
+        _block("one" if first_has_ref else "", "m"),
+    )
+    first = statusline.settle(payload, record)
+    assert first == ((pytest.approx(0.08), False) if first_has_ref else (None, True))
+    _append_rows(path, _block("" if first_has_ref else "one", "m", 1))
+    assert statusline.settle(payload, record) == (pytest.approx(0.08), False)
+    _append_rows(path, _block("two", "n"))
+    assert statusline.settle(payload, record) == (pytest.approx(0.16), False)
+    # 替换转录使游标失效，一次扫描必须给出相同结果。
+    copy_path = tmp_path / "replacement"
+    copy_path.write_bytes(path.read_bytes())
+    copy_path.replace(path)
+    assert statusline.settle(payload, record) == (pytest.approx(0.16), False)
+
+
+def test_later_request_between_blocks_does_not_claim_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(path, _request_row("a"), _block("a", "m"), _request_row("b"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    _append_rows(path, _block("", "m", 1))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    _append_rows(path, _block("b", "n"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), False)
+
+
+def test_repeated_first_block_does_not_prove_a_second_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path, _request_row("a"), _request_row("b"), _block("a", "m"), _block("", "m")
+    )
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), True)
+    _append_rows(path, _block("b", "n"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), True)
+
+
+def test_ambiguous_usage_stays_partial_across_unrelated_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path,
+        _request_row("a"),
+        _request_row("b"),
+        _block("", "m"),
+        _block("a", "m", 2),
+        _block("b", "n"),
+    )
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), True)
+
+
+def test_unidentified_new_message_keeps_confirmed_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(path, _request_row("a"), _block("a", "first"), _block("", "other"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), True)
+
+
+def test_unrelated_request_allows_late_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path,
+        _request_row("a"),
+        _request_row("b"),
+        _block("", "m"),
+        _request_row("x", model="other"),
+    )
+    assert statusline.settle(payload, _priced_record()) == (None, True)
+    _append_rows(path, _block("a", "m", 1), _block("b", "n"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), False)
+
+
+@pytest.mark.parametrize("reference", ["", "one"])
+def test_only_proven_conflict_retracts_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path, _request_row("one"), _block("", "first"), _block(reference, "other", 1)
+    )
+    amount = None if reference else pytest.approx(0.08)
+    assert statusline.settle(payload, _priced_record()) == (amount, True)
+
+
+@pytest.mark.parametrize("message_id", [True, False])
+def test_exact_request_id_and_same_length_last_row_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message_id: bool
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    row = _block("", "m")
+    if not message_id:
+        del cast("dict[str, object]", row["message"])["id"]
+    row["requestId"] = "one"
+    _append_rows(
+        path, _request_row("one"), _request_row("two", source="agent:helper"), row
+    )
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    info = path.stat()
+    path.write_bytes(
+        path.read_bytes().replace(b'"requestId": "one"', b'"requestId": "two"')
+    )
+    assert (path.stat().st_ino, path.stat().st_size) == (info.st_ino, info.st_size)
+    assert statusline.settle(payload, _priced_record()) == (None, False)
+
+
+def test_meter_does_not_import_unverified_groups_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(path, _request_row("old"), _block("old", "m"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    cache = statusline._state_file("session-1")
+    state = json.loads(cache.read_bytes())
+    state["version"] = 1
+    state["groups"] = {"ref:old": ["old-signature", 0.24, False]}
+    cache.write_text(json.dumps(state))
+    monkeypatch.setenv("CLAUDEX_SESSION_STARTED_AT", "1735689600")
+    assert statusline.settle(payload, _record()) == (None, True)
+    now = "2026-01-02T00:00:00Z"
+    _append_rows(
+        path,
+        _request_row("current", timestamp=now),
+        {**_block("current", "n"), "timestamp": now},
+    )
+    assert statusline.settle(payload, _record()) == (pytest.approx(0.010002), True)
+
+
+def test_meter_only_anchors_last_consumed_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    anchors: list[object] = []
+    original = statusline._anchor
+
+    def observe(row: dict[str, object] | None) -> str:
+        anchors.append(row.get("uuid") if row else None)
+        return original(row)
+
+    monkeypatch.setattr(statusline, "_anchor", observe)
+    _append_rows(
+        path,
+        _request_row("one"),
+        _block("one", "m"),
+        {"type": "user", "uuid": "last", "sessionId": "other"},
+    )
+    with path.open("ab") as stream:
+        stream.write(b'{"type":')
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    assert anchors == ["last"]
+    statusline.settle(payload, _priced_record())
+    assert anchors == ["last", "last"]
+
+
 def test_settle_counts_equal_requests_and_retracts_conflicting_group(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -912,6 +1103,73 @@ def test_concurrent_statusline_refreshes_keep_one_total(
         for job in jobs:
             assert job.result(timeout=5) == (pytest.approx(0.00144), True)
     assert statusline.settle(payload, record) == (pytest.approx(0.00144), True)
+
+
+def test_concurrent_refresh_reads_previous_commit_before_advancing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(path, _request_row("a"), _block("a", "m"))
+    writing = threading.Event()
+    blocked = threading.Event()
+    flock = fcntl.flock
+    write = statusline._write_state
+    offsets: list[object] = []
+
+    def pause_commit(file: Path, content: dict[str, object]) -> None:
+        offsets.append(content["offset"])
+        if len(offsets) == 1:
+            writing.set()
+            assert blocked.wait(5)
+        write(file, content)
+
+    def observe_lock(fd: int, operation: int) -> None:
+        if writing.is_set():
+            with pytest.raises(BlockingIOError):
+                flock(fd, operation | fcntl.LOCK_NB)
+            blocked.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(statusline, "_write_state", pause_commit)
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(statusline.settle, payload, _priced_record())
+        assert writing.wait(5)
+        end = path.stat().st_size
+        _append_rows(path, _request_row("b"), _block("b", "n"))
+        second = pool.submit(statusline.settle, payload, _record())
+        assert first.result(timeout=5) == (pytest.approx(0.08), False)
+        # 第二次使用不同的单价。第一笔若被重新计价，合计便会改变。
+        assert second.result(timeout=5) == (pytest.approx(0.090002), False)
+    assert offsets == [end, path.stat().st_size]
+    assert (
+        json.loads(statusline._state_file("session-1").read_bytes())["offset"]
+        == path.stat().st_size
+    )
+
+
+def test_reused_message_id_after_new_uncontested_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path, _request_row("a"), _block("", "m"), _request_row("b"), _block("", "m")
+    )
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), False)
+
+
+def test_blank_tail_replaced_with_invalid_row_changes_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(path, _request_row("a"), _block("a", "m"))
+    with path.open("ab") as stream:
+        stream.write(b"  \n")
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), False)
+    with path.open("r+b") as stream:
+        stream.seek(-3, os.SEEK_END)
+        stream.write(b"xx\n")
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), True)
 
 
 def test_legacy_message_ids_are_scoped_to_the_call_boundary(

@@ -9,9 +9,8 @@ import fcntl
 import json
 import os
 import stat
-import threading
-import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,7 @@ import pytest
 from claudex import paths, view
 from claudex.output import LaunchError
 from claudex.view import Change
-from conftest import MainClaude, Roots
+from conftest import MainClaude, Roots, lock_held
 
 type Doc = dict[str, object]
 
@@ -220,6 +219,7 @@ def test_independent_login_file_stays_in_view(
         assert all(item.name != name for item in report.stranded)
         assert not path.is_symlink()
         assert path.is_file()
+        assert path.read_bytes() == b"synthetic-invalid-login"
     assert main_claude.snapshot() == original
 
 
@@ -242,6 +242,7 @@ def test_runtime_file_is_never_shared_or_moved(
         assert all(item.name != name for item in report.stranded)
         assert not path.is_symlink()
         assert path.is_file()
+        assert path.read_bytes() == b"synthetic-view-runtime"
     assert main_claude.snapshot() == snapshot
 
 
@@ -618,14 +619,7 @@ def _saved(lock_timeout: float = view.VIEW_LOCK_TIMEOUT) -> str | None:
 
 
 def _lock_held() -> bool:
-    """另开一个描述符取视图目录的锁：取不到说明锁正被持有。"""
-    with _lock_path().open("a") as other:
-        try:
-            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-        return False
+    return lock_held(_lock_path())
 
 
 def _lock_path() -> Path:
@@ -744,21 +738,19 @@ def test_saved_model_handlers_do_not_interleave() -> None:
     view.sync()
     record = view.view_dir().parent / "record-under-test.json"
     record.write_text("{}", encoding="utf-8")
-    started = threading.Barrier(2)
 
-    def run(name: str) -> None:
-        started.wait()
-        with view.pending_save():
+    def update(name: str) -> None:
+        with view.pending_save(lock_timeout=0):
             current = json.loads(record.read_text(encoding="utf-8"))
-            time.sleep(0.2)
             current[name] = True
             record.write_text(json.dumps(current), encoding="utf-8")
 
-    threads = [threading.Thread(target=run, args=(name,)) for name in ("a", "b")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with view.pending_save():
+            with pytest.raises(LaunchError, match="等待视图目录的锁"):
+                pool.submit(update, "b").result(timeout=5)
+            record.write_text('{"a": true}', encoding="utf-8")
+        pool.submit(update, "b").result(timeout=5)
     assert json.loads(record.read_text(encoding="utf-8")) == {"a": True, "b": True}
 
 
@@ -886,17 +878,14 @@ def test_nested_conflicts_main_wins(
     assert dropped in report.dropped
 
 
-def test_main_settings_empty_or_missing(main_claude: MainClaude) -> None:
+def test_main_settings_empty(main_claude: MainClaude) -> None:
     path = main_claude.dir / "settings.json"
     path.write_text("", encoding="utf-8")
     _EXPECTED[-1]["expected"] = b""
     assert view.main_settings() == {}
     view.sync()
     assert _view_doc() == {}
-    path.unlink()
-    _EXPECTED[-1]["expected"] = b""
-    path.write_text("", encoding="utf-8")
-    assert view.main_settings() == {}
+    assert path.read_bytes() == b""
 
 
 def test_main_settings_absent(main_claude: MainClaude) -> None:
@@ -904,6 +893,9 @@ def test_main_settings_absent(main_claude: MainClaude) -> None:
     path.unlink()
     try:
         assert view.main_settings() == {}
+        view.sync()
+        assert _view_doc() == {}
+        assert not path.exists()
     finally:
         path.write_bytes(_EXPECTED[-1]["expected"])
 

@@ -15,10 +15,13 @@ HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.jso
 `run_claudex`（以子进程运行 claudex 的入口）。
 """
 
+import fcntl
 import hashlib
 import importlib
 import json
 import os
+import select
+import shlex
 import shutil
 import signal
 import socket
@@ -52,6 +55,10 @@ _CLEARED_NAMES = (
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
     "NO_COLOR",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
     "http_proxy",
     "https_proxy",
     "all_proxy",
@@ -133,6 +140,16 @@ class FakeGateway:
         self.data_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.data_file.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
 
+    @staticmethod
+    def bound_port(process: subprocess.Popen[bytes]) -> int:
+        """假网关自行绑定端口 0 后，通过管道返回实际监听端口。"""
+        assert process.stdout is not None
+        with process.stdout as stream:
+            assert select.select([stream], [], [], 10)[0], "未取得假网关监听端口"
+            line = stream.readline()
+        assert line.strip().isdigit(), "假网关未成功监听"
+        return int(line)
+
     def requests(self) -> list[dict[str, object]]:
         """按写入顺序读取全部事件与请求，包括健康检查及随后同路径的读取。"""
         if not self.log_file.exists():
@@ -154,7 +171,22 @@ def subprocess_env() -> dict[str, str]:
     子进程不受 `no_external_urls` 的改指，所以发往外部的请求一律经这个代理而
     立即失败，不会联网；`NO_PROXY` 只放过本机，使本机的假服务照常可达。
     """
-    env = dict(os.environ)
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith(("CLAUDEX_", "ANTHROPIC_"))
+        or name
+        in (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "NO_COLOR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            RECORD_ENV,
+        )
+    }
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
         env[name] = env[name.lower()] = BLOCKED_PROXY
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
@@ -287,16 +319,14 @@ def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def instant_lineup_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """经过等待时只推进清单的单调时钟，不改变 HTTP、进程或缓存时钟。"""
-    offset = 0.0
+    now = time.monotonic()
 
     def advance(seconds: float) -> None:
-        nonlocal offset
-        offset += seconds
+        nonlocal now
+        now += seconds
 
     module = importlib.import_module("claudex.lineup")
-    clock = SimpleNamespace(
-        monotonic=lambda: time.monotonic() + offset, sleep=advance, time=time.time
-    )
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance, time=time.time)
     monkeypatch.setattr(module, "time", clock)
 
 
@@ -348,21 +378,39 @@ def write_keys(roots: Roots) -> Callable[..., dict[str, str]]:
     return write
 
 
-def _alive(pid: int) -> bool:
-    """进程是否还在（不在或者是僵尸都算不在）。"""
+def _cleanup_gateway(entry: dict[str, object], state: Path) -> None:
+    """只回收本用例的同一次启动，描述符绑定后再核对启动时刻和临时配置。"""
+    pid = entry.get("pid")
+    if entry.get("event") != "start" or not isinstance(pid, int):
+        return
     try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return text.rsplit(")", 1)[1].split()[0] != "Z"
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        proc = Path(f"/proc/{pid}")
+        stat = (proc / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        if stat[0] == b"Z" or int(stat[19]) != entry["start_ticks"]:
+            return
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        if args[1:3] != [b"-config", os.fsencode(state / "gateway.yaml")]:
+            return
+        signal.pidfd_send_signal(handle, signal.SIGKILL)
+        exited = select.poll()
+        exited.register(handle, select.POLLIN)
+        assert exited.poll(5000), "假网关未在 5 秒内退出"
+    except (ProcessLookupError, FileNotFoundError):
+        # 检查期间实例已经退出。
+        return
+    finally:
+        os.close(handle)
 
 
 @pytest.fixture
 def fake_gateway(roots: Roots) -> Iterator[FakeGateway]:
     """在“网关的各个版本”与“网关的链接”两个目录里装好假网关。
 
-    用例结束时结束这个假网关启动过的全部进程（按它的事件记录里的进程号），因为
-    claudex 启动的网关脱离了测试进程，不会随测试结束。
+    claudex 启动的网关脱离测试进程，退出时按启动时刻和配置路径确认后回收。
     """
     link = install(roots.gateway_versions, roots.bin, FAKE_GATEWAY_VERSION)
     gateway = FakeGateway(
@@ -373,9 +421,7 @@ def fake_gateway(roots: Roots) -> Iterator[FakeGateway]:
     )
     yield gateway
     for entry in gateway.requests():
-        pid = entry.get("pid")
-        if entry.get("event") == "start" and isinstance(pid, int) and _alive(pid):
-            os.kill(pid, signal.SIGKILL)
+        _cleanup_gateway(entry, roots.state)
 
 
 @dataclass(frozen=True)
@@ -416,6 +462,39 @@ def fake_claude(
     monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(script))
     monkeypatch.setenv(RECORD_ENV, str(record_file))
     return FakeClaude(script, record_file)
+
+
+def lock_held(path: Path) -> bool:
+    """通过另一个描述符的非阻塞申请判断锁是否已被持有。"""
+    with path.open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def complete(
+    tmp_path: Path, script: str, words: list[str], *, models: str = ""
+) -> list[str]:
+    """在净化的 Bash 中执行实际补全脚本，只替换模型清单的输出。"""
+    driver = tmp_path / "completion-driver.sh"
+    driver.write_text(
+        'claudex() { printf "%s" "$MODEL_OUTPUT"; }\n'
+        + script
+        + f"\nCOMP_WORDS=({shlex.join(words)})\nCOMP_CWORD={len(words) - 1}\n"
+        + '_claudex\nprintf "%s\\n" "${COMPREPLY[@]}"\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(driver)],
+        env={**subprocess_env(), "MODEL_OUTPUT": models},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    return result.stdout.splitlines() if result.stdout.strip() else []
 
 
 @pytest.fixture

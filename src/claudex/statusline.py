@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import BinaryIO, Literal, NamedTuple, cast
 
 from claudex import effort, launch, paths, quota
 from claudex.config import SUBSCRIPTION_TYPES
@@ -41,7 +41,6 @@ FIVE_HOUR = 18_000
 SEVEN_DAY = 604_800
 # 窗口的时长与 5 小时、7 天相差不到十分之一才写入对应的位置
 SPAN_TOLERANCE = 0.1
-STATE_FILE_MODE = 0o600
 # Claude Code 给百万上下文的模型 id 加的后缀
 ONE_MILLION_SUFFIX = "[1m]"
 _PLACES = (("five_hour", FIVE_HOUR), ("seven_day", SEVEN_DAY))
@@ -352,24 +351,50 @@ _USAGE_FIELDS = (
 )
 _COMPLETED = ("end_turn", "tool_use", "max_tokens")
 _MAIN_REQUEST = "repl_main_thread"
-_METER_VERSION = 1
-_CONFLICT = "conflict"
+_METER_VERSION = 2
 type _Request = tuple[str, str, float | None]
-type _Charge = tuple[str, float | None, bool]
+
+
+class _Signature(NamedTuple):
+    """同一请求的完成块必须给出一致的响应与用量。"""
+
+    model: str
+    message: str
+    reason: str
+    counts: tuple[int, ...]
+
+
+class _Block(NamedTuple):
+    """相邻内容块的关联依据；空引用表示尚未解决的歧义。"""
+
+    reference: str
+    position: int | None
+    signature: _Signature
+    new_request: bool = False
+
+
+type _Charge = tuple[_Signature | Literal["conflict"] | None, float | None, bool]
+_CONFLICT: _Charge = ("conflict", None, True)
 
 
 @dataclass
 class _Meter:
-    """增量游标及最少的请求边界、报价结果；不保存转录内容。"""
+    """每个请求至多结算一笔。只保存身份、用量与报价结果，不保存正文。"""
 
     offset: int = 0
-    boundary: int = 0
     requests: dict[str, _Request] = field(default_factory=dict)
     groups: dict[str, _Charge] = field(default_factory=dict)
-    active_request: str = ""
+    outstanding: set[str] = field(default_factory=set)
+    last: _Block | None = None
     anchor_at: int = 0
     anchor: str = ""
     incomplete_file: bool = False
+
+    def finish_blocks(self) -> None:
+        """不再连续的无归属块不能由后来的其他响应补签。"""
+        if self.last is not None and not self.last.reference:
+            self.incomplete_file = True
+        self.last = None
 
 
 def _timestamp(value: object) -> float | None:
@@ -431,11 +456,12 @@ def _usage(message: dict[str, object]) -> tuple[int, ...] | None:
 
 
 def _request_row(meter: _Meter, entry: dict[str, object]) -> None:
+    """记录候选请求；同一 ID 的请求事实矛盾时撤销已有结算。"""
     key = entry.get("id")
     if not isinstance(key, str) or not key:
-        meter.active_request = ""
+        meter.outstanding.clear()
         return
-    meter.active_request = key
+    meter.outstanding.add(key)
     source = entry.get("querySource")
     kind = (
         _MAIN_REQUEST
@@ -451,67 +477,63 @@ def _request_row(meter: _Meter, entry: dict[str, object]) -> None:
     previous = meter.requests.setdefault(key, value)
     if previous != value:
         meter.requests[key] = ("", "", None)
-        if f"ref:{key}" in meter.groups:
-            meter.groups[f"ref:{key}"] = (_CONFLICT, None, True)
+        if key in meter.groups:
+            meter.groups[key] = _CONFLICT
 
 
-def _linked_key(reference: str, model: str, message_id: str) -> str:
-    """无引用块只有被调用边界明确关联时，才可以并入同请求同消息的计量。"""
-    return f"linked:{json.dumps((reference, model, message_id))}"
-
-
-def _promote_response(meter: _Meter, key: str, linked: str) -> None:
-    """收到确切引用后，将先前计量移到该请求，不新增一笔金额。"""
-    previous = meter.groups.pop(linked, None)
-    if previous is None:
-        return
-    current = meter.groups.get(key)
-    if current is None or not current[0]:
-        meter.groups[key] = previous
-    elif previous[0] and previous[0] != current[0]:
-        meter.groups[key] = (_CONFLICT, None, True)
+def _block_index(entry: dict[str, object]) -> int | None:
+    index = entry.get("apiBlockIndex")
+    return index if type(index) is int and index >= 0 else None
 
 
 def _response_identity(
     meter: _Meter,
     entry: dict[str, object],
-    message: dict[str, object],
     model: str,
-) -> tuple[str, _Request | None]:
+    message_id: str,
+    response_at: float | None,
+    continuous: bool,
+) -> str:
+    """优先用明确引用。不能排除其他请求时不按最后一个请求推定。"""
     reference = entry.get("requestRef")
-    message_id = message.get("id")
     if isinstance(reference, str) and reference:
-        key = f"ref:{reference}"
-        if isinstance(message_id, str) and message_id:
-            _promote_response(meter, key, _linked_key(reference, model, message_id))
-        return key, meter.requests.get(reference)
-    if not isinstance(message_id, str) or not message_id:
-        request_id = entry.get("requestId")
-        if isinstance(request_id, str) and request_id in meter.requests:
-            return f"ref:{request_id}", meter.requests[request_id]
-        return "", None
-    active = meter.active_request
-    request = meter.requests.get(active)
-    response_at = _timestamp(entry.get("timestamp"))
-    if (
-        request is not None
-        and request[1] == model
-        and request[2] is not None
-        and response_at is not None
-        and request[2] <= response_at
-    ):
-        key = f"ref:{active}"
-        prior = meter.groups.get(key)
-        if prior is not None and prior[0]:
-            prefix = json.dumps([model, message_id], separators=(",", ":"))[:-1] + ","
-            if prior[0] == _CONFLICT or prior[0].startswith(prefix):
-                return key, request
-            # 该请求已经确认了另一条消息，不将无引用的新块归给它。
-            request = None
-        else:
-            return _linked_key(active, model, message_id), request
-    # 无法关联请求的旧转录只能在一次调用内按模型和消息标识区分。
-    return f"legacy:{json.dumps((meter.boundary, model, message_id))}", request
+        return reference
+    request_id = entry.get("requestId")
+    if isinstance(request_id, str) and request_id in meter.requests:
+        _, expected, start = meter.requests[request_id]
+        if (
+            model == expected
+            and start is not None
+            and response_at is not None
+            and start <= response_at
+        ):
+            return request_id
+        return ""
+    if not message_id or not model or response_at is None:
+        return ""
+    last = meter.last
+    if last is not None:
+        if continuous:
+            return last.reference
+        if (
+            not meter.outstanding
+            and last.signature.model == model
+            and last.signature.message == message_id
+        ):
+            return last.reference
+        # 复用消息 ID 需要新的请求边界；单独重复序号零也可能只是重复记录。
+        if (
+            last.signature.model == model
+            and last.signature.message == message_id
+            and not (last.new_request and _block_index(entry) == 0)
+        ):
+            return ""
+    candidates: list[str] = []
+    for key in meter.outstanding:
+        _, expected, start = meter.requests[key]
+        if expected == model and start is not None and start <= response_at:
+            candidates.append(key)
+    return candidates[0] if len(candidates) == 1 else ""
 
 
 def _apply_response(
@@ -528,59 +550,62 @@ def _apply_response(
     raw_model = message.get("model")
     if raw_model == "<synthetic>":
         return
-    reference = entry.get("requestRef") or entry.get("requestId")
-    known_request = meter.requests.get(
-        reference if isinstance(reference, str) else meter.active_request
+    model_id = (
+        raw_model.removesuffix(ONE_MILLION_SUFFIX) if isinstance(raw_model, str) else ""
     )
-    if (
-        known_request is not None
-        and known_request[0]
-        and known_request[0] != _MAIN_REQUEST
-    ):
+    raw_id = message.get("id")
+    message_id = raw_id if isinstance(raw_id, str) else ""
+    response_at = _timestamp(entry.get("timestamp"))
+    index = _block_index(entry)
+    last = meter.last
+    continuous = (
+        last is not None
+        and last.position is not None
+        and index == last.position + 1
+        and bool(message_id)
+        and last.signature.message == message_id
+        and last.signature.model == model_id
+    )
+    key = _response_identity(
+        meter, entry, model_id, message_id, response_at, continuous
+    )
+    request = meter.requests.get(key)
+    if request is not None and request[0] == "auxiliary":
+        meter.outstanding.discard(key)
+        meter.finish_blocks()
         return
-    stop_reason = message.get("stop_reason")
+    reason = message.get("stop_reason")
+    stop_reason = reason if isinstance(reason, str) else ""
     counts = _usage(message)
-    completed_usage = stop_reason in _COMPLETED and counts is not None and any(counts)
-    if not isinstance(raw_model, str) or not raw_model:
-        meter.incomplete_file |= completed_usage
-        return
-    model_id = raw_model.removesuffix(ONE_MILLION_SUFFIX)
-    key, request = _response_identity(meter, entry, message, model_id)
-    if not key:
-        meter.incomplete_file |= completed_usage
-        return
-    if request is not None and request[0] and request[0] != _MAIN_REQUEST:
-        return
+    completed = stop_reason in _COMPLETED
     prior = meter.groups.get(key)
-    if prior is not None and prior[0] == _CONFLICT:
-        return
     if (
-        stop_reason not in _COMPLETED
+        not completed
         or counts is None
+        or not model_id
         or (message.get("content") and not any(counts[1:]))
     ):
         # 有输出块而只收到普通输入时，可能仍是开头的预估。
-        if prior is None:
-            if stop_reason in _COMPLETED or (counts is not None and any(counts)):
-                meter.groups[key] = ("", None, True)
-        elif prior[0] and stop_reason in _COMPLETED:
-            meter.groups[key] = (_CONFLICT, None, True)
+        if key and (completed or (counts and any(counts))):
+            if prior is None:
+                meter.groups[key] = (None, None, True)
+            elif completed and prior[0] is not None:
+                meter.groups[key] = _CONFLICT
+        elif completed and counts and any(counts):
+            meter.incomplete_file = True
         return
-    message_id = message.get("id")
-    signature = json.dumps(
-        (
-            model_id,
-            message_id if isinstance(message_id, str) else None,
-            stop_reason,
-            counts,
-        ),
-        separators=(",", ":"),
-    )
-    if prior is not None and prior[0]:
+    signature = _Signature(model_id, message_id, stop_reason, counts)
+    if not continuous or last is None or signature != last.signature:
+        meter.finish_blocks()
+    if key or any(counts):
+        meter.last = _Block(key, index, signature)
+    if not key:
+        return
+    meter.outstanding.discard(key)
+    if prior is not None and prior[0] is not None:
         if prior[0] != signature:
-            meter.groups[key] = (_CONFLICT, None, True)
+            meter.groups[key] = _CONFLICT
         return
-    response_at = _timestamp(entry.get("timestamp"))
     known = (
         request is not None
         and request[0] == _MAIN_REQUEST
@@ -596,17 +621,28 @@ def _apply_response(
     meter.groups[key] = (signature, amount, partial)
 
 
-def _decode_row(line: bytes) -> dict[str, object]:
-    """损坏的完整行没有可结算的元数据。"""
+def _decode_row(line: bytes) -> dict[str, object] | None:
+    """空白行不影响统计，无法解析的非空行表示可能遗漏用量。"""
     try:
-        return _dict(json.loads(line))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}
+        return _dict(json.loads(line)) or None
+    except (ValueError, RecursionError):
+        return None if line.strip() else {}
 
 
-def _anchor(entry: dict[str, object]) -> str:
+def _anchor(entry: dict[str, object] | None) -> str:
     """用末行的标识与计量元数据识别截断后重新写入，不散列正文。"""
-    keys = ("type", "sessionId", "uuid", "id", "requestRef", "timestamp", "querySource")
+    if entry is None:
+        return "invalid"
+    keys = (
+        "type",
+        "sessionId",
+        "uuid",
+        "id",
+        "requestRef",
+        "requestId",
+        "timestamp",
+        "querySource",
+    )
     values = {key: value for key in keys if isinstance(value := entry.get(key), str)}
     message = _dict(entry.get("message"))
     detail = [
@@ -623,7 +659,14 @@ def _anchor(entry: dict[str, object]) -> str:
         bool(entry.get(key))
         for key in ("isSidechain", "isSynthetic", "isApiErrorMessage")
     ]
-    proof = [values, detail, counts, flags, bool(message.get("content"))]
+    proof = [
+        values,
+        detail,
+        counts,
+        flags,
+        bool(message.get("content")),
+        _block_index(entry),
+    ]
     return hashlib.sha256(
         json.dumps(proof, ensure_ascii=True).encode("ascii")
     ).hexdigest()
@@ -636,28 +679,41 @@ def _advance_meter(
     record: SessionRecord,
 ) -> None:
     """只消费已经写完的 JSONL 行；遇到未完成的尾行时保留旧位置。"""
-    stream.seek(meter.offset)
+    previous = meter.offset
+    stream.seek(previous)
     since = _session_start()
+    entry = None
     while line := stream.readline():
         if not line.endswith(b"\n"):
             break
         entry = _decode_row(line)
         meter.anchor_at = meter.offset
-        meter.anchor = _anchor(entry)
         meter.offset = stream.tell()
-        if not entry:
-            meter.incomplete_file |= bool(line.strip())
+        if entry is None:
+            meter.incomplete_file = True
             continue
         if entry.get("sessionId") != session_id or entry.get("isSidechain"):
             continue
         kind = entry.get("type")
-        if kind in ("user", "api-request"):
-            meter.boundary += 1
-            meter.active_request = ""
-        if kind == "api-request":
+        if kind == "user":
+            meter.finish_blocks()
+            meter.outstanding.clear()
+        elif kind == "api-request":
+            # 其他模型的请求不改变当前响应的候选范围。
             _request_row(meter, entry)
+            key = entry.get("id")
+            request = meter.requests.get(key) if isinstance(key, str) else None
+            if meter.last is not None and (
+                request is None or request[1] == meter.last.signature.model
+            ):
+                if meter.last.reference:
+                    meter.last = meter.last._replace(new_request=True)
+                else:
+                    meter.finish_blocks()
         elif kind == "assistant":
             _apply_response(meter, entry, record, since)
+    if meter.offset != previous:
+        meter.anchor = _anchor(entry)
 
 
 def _cached_request(raw: object) -> _Request:
@@ -675,12 +731,51 @@ def _cached_request(raw: object) -> _Request:
     return source, model, moment
 
 
+def _cached_signature(raw: object) -> _Signature:
+    """从派生缓存恢复用于逐字段比较的响应，不接受缺失或越界的用量。"""
+    if not isinstance(raw, list):
+        raise ValueError("结算响应的格式无效")
+    model, message, reason, counts = cast("list[object]", raw)
+    if (
+        not isinstance(model, str)
+        or not isinstance(message, str)
+        or not isinstance(reason, str)
+        or reason not in _COMPLETED
+        or not isinstance(counts, list)
+        or len(counts) != len(_USAGE_FIELDS)
+        or any(type(n) is not int or n < 0 for n in counts)
+    ):
+        raise ValueError("结算响应的身份或用量无效")
+    return _Signature(model, message, reason, tuple(counts))
+
+
+def _cached_block(raw: object) -> _Block | None:
+    """只有相邻块可以利用上一轮保留的序号。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("结算内容块应为列表")
+    reference, index, signature, new_request = cast("list[object]", raw)
+    if (
+        not isinstance(reference, str)
+        or not isinstance(new_request, bool)
+        or (index is not None and (type(index) is not int or index < 0))
+    ):
+        raise ValueError("结算内容块的标识或序号无效")
+    return _Block(reference, index, _cached_signature(signature), new_request)
+
+
 def _cached_charge(raw: object) -> _Charge:
+    """保留已核实的历史金额，不使用接续后的价目重算。"""
     if not isinstance(raw, list):
         raise ValueError("结算应答应为列表")
     signature, amount, partial = cast("list[object]", raw)
-    if not isinstance(signature, str) or not isinstance(partial, bool):
-        raise ValueError("结算应答的指纹或覆盖标记无效")
+    if not isinstance(partial, bool):
+        raise ValueError("结算应答的覆盖标记无效")
+    if signature is None or signature == "conflict":
+        if amount is not None or not partial:
+            raise ValueError("未核实的应答不能带有金额")
+        return _CONFLICT if signature else (None, None, True)
     if amount is not None and (
         not isinstance(amount, int | float)
         or isinstance(amount, bool)
@@ -688,7 +783,7 @@ def _cached_charge(raw: object) -> _Charge:
         or amount < 0
     ):
         raise ValueError("结算金额无效")
-    return signature, amount, partial
+    return _cached_signature(signature), amount, partial
 
 
 def _load_meter(path: Path, stream: BinaryIO, info: os.stat_result) -> _Meter:
@@ -720,12 +815,17 @@ def _load_meter(path: Path, stream: BinaryIO, info: os.stat_result) -> _Meter:
         groups = {
             key: _cached_charge(raw) for key, raw in _dict(data["groups"]).items()
         }
+        outstanding = data["outstanding"]
+        if not isinstance(outstanding, list) or not all(
+            isinstance(k, str) and k in requests for k in outstanding
+        ):
+            return _Meter()
         return _Meter(
             offset=offset,
-            boundary=int(cast("int", data["boundary"])),
             requests=requests,
             groups=groups,
-            active_request=cast("str", data.get("active_request", "")),
+            outstanding=set(outstanding),
+            last=_cached_block(data["last"]),
             anchor_at=anchor_at,
             anchor=cast("str", data["anchor"]),
             incomplete_file=data.get("incomplete_file") is True,
@@ -754,20 +854,23 @@ def _settle_file(
                     "version": _METER_VERSION,
                     "file": [info.st_dev, info.st_ino],
                     "offset": meter.offset,
-                    "boundary": meter.boundary,
                     "anchor_at": meter.anchor_at,
                     "anchor": meter.anchor,
                     "requests": meter.requests,
                     "groups": meter.groups,
-                    "active_request": meter.active_request,
+                    "outstanding": sorted(meter.outstanding),
+                    "last": meter.last,
                     "incomplete_file": meter.incomplete_file,
                 },
             )
         else:
             os.utime(path)
         parts = [amount for _, amount, _ in meter.groups.values() if amount is not None]
-        partial = meter.incomplete_file or any(
-            flag for _, _, flag in meter.groups.values()
+        pending = meter.last is not None and not meter.last.reference
+        partial = (
+            meter.incomplete_file
+            or pending
+            or any(flag for _, _, flag in meter.groups.values())
         )
         return math.fsum(parts) if parts else None, partial
     finally:
@@ -791,22 +894,15 @@ def settle(
         return None, False
     try:
         return _settle_file(_state_file(session_id), transcript, session_id, record)
-    except (OSError, OverflowError, ValueError, TypeError):
+    except (OSError, OverflowError, UnicodeError):
+        # 转录、缓存或数值无法读取时，仍渲染其余字段，不采用客户端估价。
         return None, False
 
 
 def _write_state(path: Path, content: dict[str, object]) -> None:
-    directory = paths.ensure_private_dir(path.parent)
-    temporary = directory / f".{path.name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, STATE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    paths.ensure_private_dir(path.parent)
+    with paths.private_writer(path) as stream:
+        json.dump(content, stream)
 
 
 # -----------------------------------------------------------------------------

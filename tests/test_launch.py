@@ -4,14 +4,13 @@
 网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
 """
 
-import fcntl
 import json
 import os
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -35,6 +34,7 @@ from conftest import (
     MainClaude,
     Roots,
     free_port,
+    lock_held,
 )
 from fake_gateway import credential, definition
 from fake_services import OPENROUTER_CATALOG, FakeServices
@@ -560,14 +560,7 @@ def test_absorb_from_view_records_under_view_lock(
     original = profiles.remember
 
     def remember(name: str, ref: str, main: str) -> None:
-        with lock.open("a") as other:
-            try:
-                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                held.append(True)
-            else:
-                fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-                held.append(False)
+        held.append(lock_held(lock))
         original(name, ref, main)
 
     monkeypatch.setattr(profiles, "remember", remember)
@@ -693,14 +686,7 @@ def test_use_remembered_candidate(cfg: Config) -> None:
 
 def _lock_is_held() -> bool:
     root = paths.ensure_private_dir(paths.views_root())
-    lock = root / f"{view.view_dir().name}.lock"
-    with lock.open("a") as other:
-        try:
-            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-        return False
+    return lock_held(root / f"{view.view_dir().name}.lock")
 
 
 def test_use_remembered_main_changed_forgets_under_lock(
@@ -709,13 +695,13 @@ def test_use_remembered_main_changed_forgets_under_lock(
     """main 改了而删去记录时，视图目录的锁被持有。"""
     profiles.remember("main", "sub/model-b", "sub/model-old")
     held: list[bool] = []
-    original = profiles.forget
+    original = profiles._write
 
-    def forget(name: str | None) -> None:
+    def write(records: dict[str, profiles.Remembered]) -> None:
         held.append(_lock_is_held())
-        original(name)
+        original(records)
 
-    monkeypatch.setattr(profiles, "forget", forget)
+    monkeypatch.setattr(profiles, "_write", write)
     assert _use(cfg).remembered is None
     assert held == [True]
     assert "main" not in profiles.read()
@@ -746,6 +732,13 @@ def test_use_remembered_rereads_under_lock(
 def test_reset_keeps_pending_save_held_by_several(cfg: Config) -> None:
     """保存的模型同时属于被重置的与别的 profile（不归属）：reset 不去掉它。"""
     _save_in_view("or/vendor-model-c")
+    # 未排除订阅同名时拒绝重置；明确排除后，两项共享的通用模型仍不属于单项。
+    assert cli.main(["profile", "reset", "main"]) == 1
+    assert _view_model() == "or/vendor-model-c"
+    path = paths.config_file()
+    path.write_text(
+        path.read_text().replace('type = "codex"', 'type = "codex"\nexclude = ["or/*"]')
+    )
     assert cli.main(["profile", "reset", "main"]) == 0
     assert _view_model() == "or/vendor-model-c"
 
@@ -776,6 +769,123 @@ def test_use_remembered_unreadable_records(
     err = capsys.readouterr().err
     assert str(path) in err
     assert "删除" in err
+
+
+def test_reset_without_subscription_evidence_preserves_both_files(
+    cfg: Config, capsys: pytest.CaptureFixture[str], fake_gateway: FakeGateway
+) -> None:
+    del cfg
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _save_in_view("model-b")
+    files = (paths.profiles_file(), view.view_dir() / "settings.json")
+    original = [path.read_bytes() for path in files]
+    assert cli.main(["profile", "reset", "main"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "归属" in output.err
+    assert [path.read_bytes() for path in files] == original
+    assert not fake_gateway.requests()
+
+
+@pytest.mark.parametrize("name", ["main", "--all"])
+@pytest.mark.parametrize("problem", ["json", "read", "invalid-model", "reread"])
+def test_reset_requires_readable_view(
+    cfg: Config, name: str, problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del cfg
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _cache_definitions({"codex": ["model-b"]})
+    _save_in_view("model-b")
+    settings = view.view_dir() / "settings.json"
+    if problem == "json":
+        settings.write_text("{bad")
+    elif problem == "invalid-model":
+        settings.write_text('{"model": 42}')
+    original = settings.read_bytes(), paths.profiles_file().read_bytes()
+    read = Path.read_text
+    reads = 0
+
+    def observe(
+        path: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        nonlocal reads
+        if path == settings:
+            reads += 1
+            if problem == "read" or (problem == "reread" and reads == 2):
+                raise PermissionError
+        return read(path, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    assert cli.main(["profile", "reset", name]) == 1
+    assert (settings.read_bytes(), paths.profiles_file().read_bytes()) == original
+
+
+def test_late_absorber_does_not_rewrite_unchanged_selection(cfg: Config) -> None:
+    _cache_definitions({"codex": ["model-b"]})
+    _save_in_view("model-b")
+    assert launch.absorb_from_view(cfg, found=SAVE_PROOF) == "model-b"
+    original = paths.profiles_file().stat()
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
+    assert paths.profiles_file().stat().st_ino == original.st_ino
+
+
+@pytest.mark.parametrize("name", ["main", "--all"])
+@pytest.mark.parametrize("failure", ["shared", "view", "restore"])
+def test_reset_commit_failure_preserves_pending(
+    cfg: Config,
+    name: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del cfg
+    _cache_definitions({"codex": ["model-b"]})
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _save_in_view("model-b")
+    shared, settings = paths.profiles_file(), view.view_dir() / "settings.json"
+    saved, original = settings.read_bytes(), shared.read_bytes()
+    unlink, replace_file = Path.unlink, Path.replace
+
+    def fail_drop(file: Path, missing_ok: bool = False) -> None:
+        if failure == "shared" and file == shared:
+            raise PermissionError
+        unlink(file, missing_ok=missing_ok)
+
+    def fail_write(file: Path, target: Path) -> Path:
+        if (failure != "shared" and target == settings) or (
+            failure == "restore" and target == shared
+        ):
+            raise PermissionError
+        return replace_file(file, target)
+
+    monkeypatch.setattr(Path, "unlink", fail_drop)
+    monkeypatch.setattr(Path, "replace", fail_write)
+    assert cli.main(["profile", "reset", name]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert settings.read_bytes() == saved
+    if failure == "restore":
+        assert not shared.exists()
+        assert "恢复失败" in captured.err
+        assert "视图" in captured.err
+    else:
+        assert shared.read_bytes() == original
+
+
+def test_reset_does_not_promise_other_view_start(
+    cfg: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del cfg
+    _save_in_view("model-b")
+    other = view.view_dir() / "settings.json"
+    before = other.read_bytes()
+    monkeypatch.setenv("CLAUDEX_MAIN_CLAUDE_DIR", str(tmp_path / "other"))
+    assert cli.main(["profile", "reset", "--all"]) == 0
+    assert "下次启动" not in capsys.readouterr().out
+    assert other.read_bytes() == before
 
 
 def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
@@ -826,17 +936,16 @@ def test_late_absorber_redoes_same_value_after_reset(
     assert capsys.readouterr().err == ""
 
 
-def test_late_absorber_records_once_cache_arrives(
+def test_late_absorber_records_once_registration_is_verified(
     cfg: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
-    同一个值这时按归属记下，不重复打印开头那条提示。"""
+    """定义不变，补齐注册证据后重试相同保存值，不重复提示。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
     launch.absorb_saved_model(
         cfg, "model-b", found=replace(SAVE_PROOF, source_proofs={})
     )
     assert profiles.read() == {}
     assert "未记录" in capsys.readouterr().err
-    _cache_definitions({"codex": ["model-a", "model-b"]})
     launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
@@ -1192,6 +1301,36 @@ def test_settings_fast_headers_from_inherited(
     assert headers == "X-A: 1\nX-Claudex-Tier: fast"
 
 
+@pytest.mark.parametrize("header", ["Authorization", "x-API-Key"])
+@pytest.mark.parametrize("source", ["extra", "inherited"])
+def test_auth_headers_rejected_before_start(
+    ready: object,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+    run_claudex: RunClaudex,
+    source: str,
+    header: str,
+) -> None:
+    del ready
+    value = f"X-Keep: 1\n{header}: private-marker"
+    if source == "extra":
+        (roots.config / "claude.extra.json").write_text(
+            json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": value}}), encoding="utf-8"
+        )
+    else:
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", value)
+    result = run_claudex("--fast")
+    assert result.returncode == 1
+    error = result.stderr
+    assert header.lower() in error.lower()
+    assert "private-marker" not in error
+    assert fake_gateway.requests() == []
+    assert fake_claude.runs() == []
+    assert not paths.sessions_dir().exists()
+
+
 def test_settings_fast_headers_from_extra(
     cfg: Config, roots: Roots, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1288,7 +1427,7 @@ def test_record_contents(cfg: Config) -> None:
             "cache_write": None,
         },
     }
-    assert record["models"]["sub/model-b" if False else "model-b"]["efforts"] is None
+    assert record["models"]["model-b"]["efforts"] is None
     assert record["models"]["plan/model-e"]["efforts"] == []
 
 
@@ -1507,7 +1646,7 @@ def ready(
     roots: Roots,
     main_claude: MainClaude,
     monkeypatch: pytest.MonkeyPatch,
-) -> object:
+) -> Iterator[None]:
     """一套可以启动的环境：配置、key、数据目录、假网关的模型定义与继承来的变量。"""
     write_config(LAUNCH_CONFIG.format(port=free_port()))
     write_keys("oa")
@@ -1568,9 +1707,46 @@ def test_launch_keeps_independent_login_and_splits_old_runtime(
     del ready
 
 
-def test_launch_execs_claude(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+def test_relative_root_survives_child_directory_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", "relative-state")
+    env = launch._session_env(tmp_path / "view")
+    child = tmp_path / "child"
+    child.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "from claudex.paths import state_dir; import sys; "
+                "sys.stdout.write(str(state_dir()))"
+            ),
+        ],
+        cwd=child,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert result.stdout == str(tmp_path / "relative-state")
+
+
+def test_launch_execs_claude(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("CLAUDEX_SESSION_STARTED_AT", "1700000000")
+    before = time.time()
     code, _out, err = _run(run_claudex, "--", "--resume", "--model", "x")
     assert code == 0, err
     (run,) = fake_claude.runs()
@@ -1581,6 +1757,18 @@ def test_launch_execs_claude(
     env = run["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
+    assert run["cwd"] == str(work)
+    started = "CLAUDEX_SESSION_STARTED_AT"
+    assert started in env
+    assert before <= float(env[started]) <= time.time()
+    settings_path = Path(argv[1])
+    record_path = Path(
+        json.loads(settings_path.read_text())["env"]["CLAUDEX_SESSION_FILE"]
+    )
+    for file in (settings_path, record_path):
+        content = file.read_text()
+        assert started not in content
+        assert env[started] not in content
     assert run["cleared_env_present"] == []
     # 使用者自己设的压缩窗口照传（设计 1.1 第 11 条）
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "123"
@@ -1695,6 +1883,28 @@ def test_launch_unusable_slot_aborts_without_waiting(
     del ready
 
 
+def test_insufficient_limit_never_waits_for_empty_competitor(
+    ready: object, failed_launch: None, fake_gateway: FakeGateway
+) -> None:
+    del ready, failed_launch
+    path = paths.config_file()
+    path.write_text(path.read_text().replace("context = 1000000", "context = 800000"))
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("oa/model-h")]},
+            "startup": {"/v8/management/credentials/models": [{"models": []}]},
+        }
+    )
+    assert cli.main(["--all", "oa/model-h"]) == 1
+    assert (
+        sum(
+            e.get("path") == "/v8/management/credentials"
+            for e in fake_gateway.requests()
+        )
+        == 1
+    )
+
+
 def test_launch_waits_for_model_after_rewrite(
     ready: object,
     run_claudex: RunClaudex,
@@ -1796,6 +2006,26 @@ def test_cold_launch_waits_for_required_slots_and_recovers_saved_candidate(
     assert code == 0, err
     assert _main_of(fake_claude, 0) == "model-c"
     assert "取自上次保存" in err
+
+
+def test_launch_checks_late_collision_before_exec(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    endpoint = "/v8/management/credentials/models"
+    fake_gateway.set_data(
+        {
+            "startup": {endpoint: [{"models": []}]},
+            "definitions": {"codex": [definition("oa/model-h")]},
+        }
+    )
+    code, _, err = _run(run_claudex, "--all", "oa/model-h")
+    assert (code, fake_claude.runs()) == (1, [])
+    assert "来源冲突" in err
+    assert sum(e.get("path") == endpoint for e in fake_gateway.requests()) == 2
 
 
 def test_menu_omits_prefixed_id_shared_by_unconfigured_subscription(
@@ -1941,9 +2171,17 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 0, err
-    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
-        "/v1/models"
-    ) == 2
+    # 新增带前缀的模型要先核对旧路由。改写后只检查一次健康状态、取一轮清单。
+    assert [e.get("path") for e in fake_gateway.requests()[before:]] == [
+        "/v1/models",
+        "/v8/management/credentials",
+        "/v8/management/credentials/models",
+        "/v1/models",
+        "/v1/models",
+        "/v8/management/routing/model-definitions/codex",
+        "/v8/management/credentials",
+        "/v8/management/credentials/models",
+    ]
     assert "sub/model-zz" in err
     assert _main_of(fake_claude, 1) == "model-a"
     assert profiles.read()["main"].model == "sub/model-zz"

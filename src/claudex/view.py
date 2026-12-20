@@ -42,7 +42,6 @@ POLL_SECONDS = 0.05
 SETTINGS_NAME = "settings.json"
 SYNCED_NAME = "settings.synced.json"
 CLAUDE_JSON_NAME = ".claude.json"
-SETTINGS_FILE_MODE = 0o600
 # 视图目录里由 claudex 自己写的两个文件
 OWN_FILES: tuple[str, ...] = (SETTINGS_NAME, SYNCED_NAME)
 CREDENTIALS_NAME = ".credentials.json"
@@ -112,8 +111,8 @@ class SyncReport:
 class ViewState:
     """视图目录的现状（只读取得）。
 
-    `broken` 是缺失或指错的链接的名字，其中包括可以并入、下一次启动会换成链接的
-    不是链接的条目；`stranded` 是并不进主配置的条目；`changes` 是 claudex 一侧的设置
+    `broken` 是缺失或指错的链接，`pending` 是下次正常启动时可以并入的真实条目；
+    `stranded` 是不能并入主配置的条目；`changes` 是 claudex 一侧的设置
     相对上一次底稿的差异。`independent_login` 只说明视图里的登录文件是独立条目；
     `shared_runtime` 和 `foreign_runtime` 分别列出仍指向主配置及指向其他位置的运行文件。
     """
@@ -124,6 +123,7 @@ class ViewState:
     independent_login: bool = False
     shared_runtime: tuple[str, ...] = ()
     foreign_runtime: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
 
 
 # -----------------------------------------------------------------------------
@@ -578,26 +578,17 @@ def _write_if_changed(path: Path, document: Document) -> None:
                 return
         except OSError:
             pass
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SETTINGS_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), SETTINGS_FILE_MODE)
-            stream.write(text)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(path) as stream:
+        stream.write(text)
 
 
 def _read_optional(path: Path) -> Document | Literal[False] | None:
     """读取视图目录里的一份设置：不存在为 None，不能解析成对象为 False。"""
-    if not path.exists():
-        return None
     try:
         loaded: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return False if path.is_symlink() else None
+    except (OSError, ValueError):
         return False
     return cast("Document", loaded) if isinstance(loaded, dict) else False
 
@@ -719,7 +710,7 @@ def sync(
                 path.unlink(missing_ok=True)
                 removed.append(name)
         if before_rewrite is not None:
-            before_rewrite(_saved_model_in(view))
+            before_rewrite(_pending_in(view).model)
         dropped, reset = _sync_settings(view, base)
     return SyncReport(
         linked=tuple(linked),
@@ -738,6 +729,7 @@ def inspect() -> ViewState:
     special = _special_kinds(view, main)
     desired = _desired_links(main, companion, special)
     broken: list[str] = []
+    pending: list[str] = []
     stranded: list[Stranded] = []
     for name, target in sorted(desired.items()):
         if _link_status(view / name, target) in ("missing", "wrong"):
@@ -757,13 +749,14 @@ def inspect() -> ViewState:
                 blocked, reason = True, "cross_device"
             if blocked:
                 stranded.append(Stranded(entry.name, reason))
-            elif entry.name not in broken:
-                broken.append(entry.name)
+            else:
+                pending.append(entry.name)
     changes, _reset = _claudex_changes(view) if view.is_dir() else ((), False)
     return ViewState(
         tuple(broken),
         tuple(stranded),
         changes,
+        pending=tuple(pending),
         independent_login=special[CREDENTIALS_NAME] == "private",
         shared_runtime=tuple(
             name for name in _RUNTIME_FILES if special[name] == "shared"
@@ -774,12 +767,15 @@ def inspect() -> ViewState:
     )
 
 
-def _saved_model_in(view: Path) -> str | None:
+def _pending_in(view: Path) -> "PendingSave":
+    """区分缺失、有效的保存和无法核实的设置。"""
     document = _read_optional(view / SETTINGS_NAME)
-    if not isinstance(document, dict):
-        return None
-    value = document.get("model")
-    return value if isinstance(value, str) and value else None
+    if not isinstance(document, dict) or "model" not in document:
+        return PendingSave(None, view, readable=document is not False)
+    value = document["model"]
+    if isinstance(value, str) and value:
+        return PendingSave(value, view)
+    return PendingSave(None, view, readable=False)
 
 
 def saved_effort(gateway_id: str) -> str | None:
@@ -804,12 +800,13 @@ def saved_effort(gateway_id: str) -> str | None:
 class PendingSave:
     """视图用户设置里会话保存、还没有读出的 `model`（设计 1.5）。
 
-    `model` 为 None 表示没有这样的保存；`view` 是视图目录，视图目录不存在时为 None。
-    只在 `pending_save` 之内、视图目录的锁被持有时使用。
+    `readable` 为真且 `model` 为 None 表示没有保存；为假时无法核实。
+    `view` 是视图目录，不存在时为 None。只在持有视图锁时使用。
     """
 
     model: str | None
     view: Path | None
+    readable: bool = True
 
     def drop(self) -> None:
         """从视图用户设置里去掉这个保存，其余的键不动；没有保存时什么都不做。
@@ -821,9 +818,10 @@ class PendingSave:
             return
         path = self.view / SETTINGS_NAME
         document = _read_optional(path)
-        if isinstance(document, dict) and document.get("model") == self.model:
-            del document["model"]
-            _write_if_changed(path, document)
+        if not isinstance(document, dict) or document.get("model") != self.model:
+            return
+        del document["model"]
+        _write_if_changed(path, document)
         self.model = None
 
 
@@ -834,10 +832,9 @@ def pending_save(
     """在视图目录的锁之下给出会话保存、还没有读出的 `model`。
 
     会话里 `/model` 回车保存的选择写在视图用户设置里；随后的 `sync` 按底稿重写
-    用户设置、不带 `model`，所以每一次保存只被读出一次。`profiles.json` 的一切写入
-    都在这把锁之内进行，几个同时运行的 claudex 因此逐个处理，不互相覆盖记录。视图
-    目录或用户设置不存在、不能解析成对象，或者 `model` 不是非空的字符串时，给出的
-    `model` 是 None。
+    用户设置、不带 `model`。本锁只保护当前视图，跨视图的记录另由共享目录锁保护。
+    视图目录或用户设置不存在时没有保存；设置无法读取或 `model` 无效时，
+    `readable` 为假，调用方不能据此认定没有保存。
 
     参数
     ----------
@@ -860,7 +857,7 @@ def pending_save(
         if not view.is_dir():
             yield PendingSave(None, None)
             return
-        yield PendingSave(_saved_model_in(view), view)
+        yield _pending_in(view)
 
 
 def repair(*, lock_timeout: float = VIEW_LOCK_TIMEOUT) -> tuple[str, ...]:

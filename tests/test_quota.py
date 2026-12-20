@@ -27,6 +27,7 @@ CODEX_URL = "https://example.invalid/codex/usage"
 AG_URL = "https://example.invalid/antigravity/quota"
 ACCOUNT = "account-placeholder@example.invalid"
 NOW = int(time.time())
+AG_OBSERVED_AT = 1893456000 - 1  # 合成的首次重置时刻之前一秒
 
 CONFIG = """
 [gateway]
@@ -188,6 +189,32 @@ def _cache_text() -> str:
     return paths.quota_cache_file().read_text(encoding="utf-8")
 
 
+def test_subscription_request_contract(env: Config, fake_gateway: FakeGateway) -> None:
+    quota.refresh(env)
+    calls = {
+        entry["body"]["url"]: entry["body"]
+        for entry in fake_gateway.requests()
+        if entry.get("path") == "/v8/management/requests/api-call"
+        and isinstance(entry["body"], dict)
+    }
+    assert calls[CODEX_URL]["method"] == "GET"
+    assert calls[AG_URL]["method"] == "POST"
+    assert json.loads(calls[AG_URL]["data"]) == {"project": "project-placeholder"}
+    for url in (CODEX_URL, AG_URL):
+        assert calls[url]["header"]["Authorization"] == "Bearer $TOKEN$"
+
+
+def test_balance_redirect_does_not_reach_target(
+    env: Config, fake_services: FakeServices
+) -> None:
+    fake_services.openrouter.redirect(
+        "/api/v1/credits", fake_services.releases.url + "/target"
+    )
+    item = quota.refresh(env).items["or"]
+    assert item.failure == "upstream_error"
+    assert len(fake_services.releases.requests) == 0
+
+
 def test_codex_windows(env: Config) -> None:
     snapshot = quota.refresh(env)
     item = snapshot.items["sub"]
@@ -326,14 +353,15 @@ def test_cli_quota_json_model_signals(
 
 def test_antigravity_all_buckets_with_group_names(env: Config) -> None:
     snapshot = quota.refresh(env)
+    now = AG_OBSERVED_AT
     # 桶里没有模型 id：不论当前是哪个模型，都返回这个来源的全部桶
     for gateway_id in ("model-g", "model-anything"):
-        windows = quota.windows_for(snapshot, "ag", gateway_id)
+        windows = quota.windows_for(snapshot, "ag", gateway_id, now=now)
         assert [(w.label, w.span_seconds) for w in windows] == [
             ("Family A 7d", 604800),
             ("Family A 5h", 18000),
         ]
-    five = quota.windows_for(snapshot, "ag", "model-g")[1]
+    five = quota.windows_for(snapshot, "ag", "model-g", now=now)[1]
     assert five.used_fraction == pytest.approx(0.25)
     assert five.resets_at == 1893456000
     assert [b.group for b in snapshot.items["ag"].buckets] == ["Family A", "Family A"]
@@ -343,7 +371,7 @@ def test_antigravity_two_groups_four_buckets(
     env: Config, fake_gateway: FakeGateway
 ) -> None:
     fake_gateway.set_data(_gateway_data(ag_groups=2))
-    windows = quota.windows_for(quota.refresh(env), "ag", "model-g")
+    windows = quota.windows_for(quota.refresh(env), "ag", "model-g", now=AG_OBSERVED_AT)
     assert [w.label for w in windows] == [
         "Family A 7d",
         "Family A 5h",

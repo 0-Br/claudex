@@ -9,14 +9,35 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from typing import cast
+from typing import cast, override
 from urllib.parse import urlencode
 
 from claudex.output import GatewayError
 
 REQUEST_TIMEOUT = 5.0
 ANTHROPIC_VERSION = "2023-06-01"
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """带认证的请求只交给原目标，重定向作为普通的 HTTP 错误处理。"""
+
+    @override
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        """不为新地址创建请求，也不复制原请求的认证头。"""
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+# 直连来源沿用调用环境里的代理。本机网关的禁代理设置不适用于这条路径。
+AUTHENTICATED_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 class _NotListeningError(GatewayError):
@@ -90,13 +111,14 @@ class GatewayClient:
                     return error.code, error.read()
                 except (OSError, http.client.HTTPException) as broken:
                     # 报错的应答体读到一半中断，同样是请求失败
-                    detail = type(broken).__name__ if query is not None else broken
-                    raise self._failed(method, path, detail) from None
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
-            # 带私有查询参数的管理请求只保留错误类别，避免服务端回显标识。
-            reason = getattr(error, "reason", error)
-            detail = type(reason).__name__ if query is not None else reason
-            raise self._failed(method, path, detail) from None
+                    raise self._failed(method, path, broken) from None
+        except (
+            urllib.error.URLError,
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+        ) as error:
+            raise self._failed(method, path, getattr(error, "reason", error)) from None
 
     def _failed(self, method: str, path: str, reason: object) -> GatewayError:
         """请求没有完成（连不上、超时、应答读到一半中断）时的报错。"""
@@ -106,7 +128,7 @@ class GatewayClient:
             else GatewayError
         )
         return kind(
-            f"请求本机网关 {method} {self._url(path)} 失败：{reason}",
+            f"请求本机网关 {method} {self._url(path)} 失败：{type(reason).__name__}",
             "运行 claudex gateway status 查看网关是否在运行",
         )
 

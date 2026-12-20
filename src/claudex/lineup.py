@@ -1,10 +1,10 @@
 """模型的清单与元数据：网关的模型定义、OpenRouter 目录与配置里的例外，带缓存。
 
 在线清单区分路由出现和来源得到核实，使用逐凭据注册与配置型路由的独有见证核对
-归属。来源筛选不参与注册证据的取得。每个模型的五项元数据按设计
-§5 的次序取第一个有值的：配置里的例外；订阅来源取网关定义、`openrouter` 类来源取
-目录；显示名最后退到上游的 id。参考单价与智能指数取自模型对应的同一个目录条目
-（设计 1.6）。上下文换算成输入上限，小于 `MIN_INPUT` 或者取不到的模型不可用，
+归属。来源筛选不参与注册证据的取得。配置里的例外优先。显示名依次取目录、网关
+定义、上游 id；参考单价与智能指数取自同一目录条目。窗口和档位按来源分别取订阅
+模型的网关定义或 `openrouter` 类来源的目录，不借用其他来源的目录值。
+上下文换算成输入上限，小于 `MIN_INPUT` 或者取不到的模型不可用，
 另列在 `Lineup.unusable` 里（0.5 设计 1.1）。订阅定义优先查询本机网关，离线或
 请求失败时使用对应通道的缓存；OpenRouter 目录在 24 小时内优先使用缓存，显式
 刷新除外。在线取不到目录时仍使用旧缓存。
@@ -36,6 +36,7 @@ from claudex.config import (
     gateway_id_for,
     parse_ref,
     read_gateway_routes,
+    subscription_candidates,
 )
 from claudex.effort import EffortLevel
 from claudex.gateway.client import GatewayClient
@@ -59,7 +60,6 @@ OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 CACHE_SECONDS = 24 * 3600
 FETCH_TIMEOUT = 10.0
 LINEUP_POLL = 0.2
-CACHE_FILE_MODE = 0o600
 TEXT_ONLY = ["text"]
 # 目录缓存里每个条目的分数字段；没有这个字段的缓存是旧格式
 CACHE_SCORE_KEY = "intelligence"
@@ -320,19 +320,11 @@ def _read_json(path: Path) -> dict[str, object] | None:
 
 def _write_json(path: Path, content: Mapping[str, object]) -> None:
     """以同目录的临时文件加改名写入一份缓存，权限 0600。"""
-    directory = paths.ensure_private_dir(path.parent)
-    temporary = directory / f".{path.name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    paths.ensure_private_dir(path.parent)
+    with paths.private_writer(path) as stream:
+        json.dump(content, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _fresh(fetched_at: object, refresh: bool) -> bool:
@@ -1000,16 +992,26 @@ def build_lineup(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Registration:
+    """同轮各模型的凭据可用性，以及至少有一份凭据尚无注册的提供方。"""
+
+    providers: dict[str, dict[str, bool]]
+    empty_providers: frozenset[str]
+
+
 def registered_providers(
     client: GatewayClient, files: Iterable[Mapping[str, object]]
-) -> dict[str, dict[str, bool]]:
+) -> Registration:
     """按模型 ID 和提供方汇总注册，值表示是否至少有一份可用凭据。
 
     需要重新登录的凭据若仍有注册，仍参与同名冲突和在线路由变更的判断。
     """
     providers: dict[str, dict[str, bool]] = {}
+    empty: set[str] = set()
     for entry in files:
-        if entry.get("disabled") is True or entry.get("status") == "disabled":
+        state = quota.credential_state(entry)
+        if state == "disabled":
             continue
         provider = entry.get("provider")
         filename = entry.get("name")
@@ -1021,53 +1023,60 @@ def registered_providers(
             or not name
         ):
             raise GatewayError("无法核实网关的凭据注册：凭据清单缺少提供方或注册标识")
-        usable = quota.credential_usable(entry)
-        for model_id in client.registered_model_ids(name):
+        ids = client.registered_model_ids(name)
+        if not ids:
+            empty.add(provider)
+        for model_id in ids:
             owners = providers.setdefault(model_id, {})
-            owners[provider] = usable or owners.get(provider, False)
-    return providers
+            owners[provider] = state in quota.USABLE_STATES or owners.get(
+                provider, False
+            )
+    return Registration(providers, frozenset(empty))
 
 
 def _proof_for_model(
     model_id: str,
     routes: frozenset[str],
     table: GatewayRoutes,
-    subscriptions: Mapping[str, Mapping[str, bool]] | None,
+    registration: Registration | None,
     subscription_names: Mapping[str, str],
     *,
     cold_loaded: bool,
+    candidates: Mapping[str, set[str]],
 ) -> SourceProof:
-    """将配置型前缀、实时订阅注册与路由见证合在同一份判定中。"""
+    """同名线索决定是否还缺证据，只有实际登记能证明订阅归属。"""
     configured = table.owners(model_id)
     names = {entry.source or "额外配置" for entry in configured}
     if len(configured) > 1 and len(names) == 1:
         return SourceProof(frozenset(), "多个配置条目匹配同一模型 ID，存在来源冲突")
-    if subscriptions is None:
+    if registration is None:
         return SourceProof(frozenset(names), "未能读取逐凭据注册")
-    registered = subscriptions.get(model_id, {})
+    registered = registration.providers.get(model_id, {})
     names.update(
         subscription_names.get(provider, f"订阅通道 {provider}")
         for provider in registered
     )
-    if table.force_prefix:
-        shadowing = [
-            entry
-            for entry in table.entries
-            if entry.prefix and model_id in (entry.alias, entry.upstream)
-        ]
-        if unresolved := [
-            entry
-            for entry in shadowing
-            if not (cold_loaded and f"{entry.prefix}/{entry.alias}" in routes)
-            and not table.prefix_is_observed(entry, routes)
-        ]:
-            pending = all(table.prefix_witnesses(entry) for entry in unresolved)
-            return SourceProof(
-                frozenset(names), "未确认同来源的裸路由已经消失", pending
-            )
+    owners = frozenset(names)
+    if len(owners) > 1:
+        return SourceProof(owners)
+    empty = registration.empty_providers
+    if empty and (empty - registered.keys()) & candidates.get(model_id, set()):
+        return SourceProof(owners, "同名订阅候选的注册清单为空", pending=True)
+    unresolved = [
+        entry
+        for entry in table.shadowing.get(model_id, ())
+        if not (cold_loaded and f"{entry.prefix}/{entry.alias}" in routes)
+        and not table.prefix_is_observed(entry, routes)
+    ]
+    if unresolved:
+        pending = all(table.prefix_witnesses(entry) for entry in unresolved)
+        return SourceProof(owners, "未确认同来源的裸路由已经消失", pending)
+    # 凭据可以自带别名。没有同名线索时，窗口到期后仍按本轮实际注册判断。
+    usable = {provider for provider, ready in registered.items() if ready}
     return SourceProof(
-        frozenset(names),
-        no_usable_credential=bool(registered) and not any(registered.values()),
+        owners,
+        pending=bool(empty - usable),
+        no_usable_credential=bool(registered) and not usable,
     )
 
 
@@ -1075,8 +1084,8 @@ def _verify_sources(
     config: Config,
     found: Lineup,
     table: GatewayRoutes,
-    subscriptions: Mapping[str, Mapping[str, bool]] | None,
-    credentials: CredentialSnapshot | None,
+    registration: Registration | None,
+    credentials: CredentialSnapshot,
 ) -> Lineup:
     """在外层按网关 ID 证明归属，显示过滤不参与证据的取得。"""
     assert found.routable is not None
@@ -1085,6 +1094,12 @@ def _verify_sources(
         for source in config.sources.values()
         if source.type in SUBSCRIPTION_TYPES
     }
+    candidates: dict[str, set[str]] = {}
+    if registration and registration.empty_providers:
+        candidates = subscription_candidates(config, table)
+        for provider in registration.empty_providers:
+            for model_id in found.defined.get(provider, ()):
+                candidates.setdefault(model_id, set()).add(provider)
     read_proof = _COLD_ROUTE_PROOF.get()
     cold_loaded = read_proof is not None and read_proof() == table
     proofs = {
@@ -1092,48 +1107,39 @@ def _verify_sources(
             model_id,
             found.routable,
             table,
-            subscriptions,
+            registration,
             names,
             cold_loaded=cold_loaded,
+            candidates=candidates,
         )
         for model_id in found.routable
     }
-    checked = replace(found, source_proofs=proofs, credentials=credentials)
+    # 保留已知的输入上限问题，不能因来源尚未核实而丢掉停止等待的依据。
     return replace(
-        checked,
+        found,
+        source_proofs=proofs,
+        credentials=credentials,
         models=tuple(
             model
-            for model in checked.models
-            if not checked.source_problem(config, model.ref)
+            for model in found.models
+            if not proofs[model.gateway_id].problem(model.source)
         ),
-        unusable={
-            ref: item
-            for ref, item in checked.unusable.items()
-            if not checked.source_problem(config, ref)
-        },
     )
 
 
 def _registration_snapshot(
     client: GatewayClient,
-    previous: CredentialSnapshot | None,
-    *,
-    failed: bool,
-) -> tuple[CredentialSnapshot, dict[str, dict[str, bool]] | None, bool]:
-    """失败的注册端点本次不重试；成功的空清单仍允许下一轮复查。"""
-    if previous is not None and previous.error is not None:
-        return previous, None, True
+) -> tuple[CredentialSnapshot, Registration | None]:
+    """注册读取失败时仍保留已经取得的凭据清单，供诊断使用。"""
     try:
         files = client.credentials()
     except GatewayError as error:
-        return CredentialSnapshot(None, error), None, True
+        return CredentialSnapshot(None, error), None
     snapshot = CredentialSnapshot(files)
-    if failed:
-        return snapshot, None, True
     try:
-        return snapshot, registered_providers(client, files), False
+        return snapshot, registered_providers(client, files)
     except GatewayError:
-        return snapshot, None, True
+        return snapshot, None
 
 
 def assess_registration(
@@ -1154,18 +1160,17 @@ def assess_registration(
         if missing_definition:
             incomplete.add(source.type)
         proof = (found.source_proofs or {}).get(model_id)
-        if proof is not None and proof.problem(name):
+        if not routing_only:
+            item = found.unusable.get(ref)
+            if item is not None and (
+                item.reason == "insufficient" or not missing_definition
+            ):
+                continue
+        if proof is not None:
             pending |= proof.pending
-            continue
-        if routing_only:
-            pending |= not routed
-            continue
-        item = found.unusable.get(ref)
-        if item is not None and (
-            item.reason == "insufficient" or not missing_definition
-        ):
-            continue
-        pending |= missing_definition or not routed
+            if proof.problem(name):
+                continue
+        pending |= not routed or (not routing_only and missing_definition)
     return WaitDecision(pending, frozenset(incomplete))
 
 
@@ -1191,20 +1196,28 @@ def wait_for_lineup(
     )
     failed_channels: set[str] = set()
     table = read_gateway_routes() if client is not None else None
-    credentials: CredentialSnapshot | None = None
-    registry_failed = False
+    failed_snapshot: CredentialSnapshot | None = None
     while True:
         routable = frozenset(client.models()) if client is not None else None
         cached = _cached_channels() if channels else {}
         definitions = _definitions(channels, client, cached, failed_channels)
         found = _assemble_lineup(config, definitions, catalog, catalog_origin, routable)
         if client is not None and table is not None:
-            credentials, subscriptions, registry_failed = _registration_snapshot(
-                client,
-                credentials,
-                failed=registry_failed,
+            if failed_snapshot is None:
+                credentials, registration = _registration_snapshot(client)
+                if registration is None:
+                    failed_snapshot = credentials
+            else:
+                credentials, registration = failed_snapshot, None
+            found = _verify_sources(config, found, table, registration, credentials)
+        elif routable is not None and _COLD_ROUTE_PROOF.get() is not None:
+            # 在线命令要求核实来源，不能退回只组装元数据的候选清单。
+            unknown = SourceProof(
+                frozenset(), "无法读取网关配置，请运行 claudex doctor"
             )
-            found = _verify_sources(config, found, table, subscriptions, credentials)
+            found = replace(
+                found, models=(), source_proofs=dict.fromkeys(routable, unknown)
+            )
         decision = assess(found)
         if not readonly:
             _save_definitions(

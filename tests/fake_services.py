@@ -37,6 +37,7 @@ class Reply:
     body: bytes
     content_type: str = "application/json"
     truncated: bool = False
+    location: str | None = None
 
 
 @dataclass
@@ -62,6 +63,10 @@ class FakeService:
     ) -> None:
         """登记一条固定的原始字节应答，例如下载的归档。"""
         self.routes[(method, path)] = lambda _request: Reply(status, body, content_type)
+
+    def redirect(self, path: str, location: str) -> None:
+        """将读请求指到另一个临时回环服务。"""
+        self.routes[("GET", path)] = lambda _request: Reply(302, b"", location=location)
 
     def reply_truncated(self, method: str, path: str, body: bytes) -> None:
         """声明应答比实发内容多一个字节，然后关闭连接。"""
@@ -227,6 +232,8 @@ def _handler_class(service: FakeService) -> type[BaseHTTPRequestHandler]:
             else:
                 reply = handler(request)
             self.send_response(reply.status)
+            if reply.location is not None:
+                self.send_header("Location", reply.location)
             self.send_header("Content-Type", reply.content_type)
             self.send_header("Content-Length", str(len(reply.body) + reply.truncated))
             if reply.truncated:

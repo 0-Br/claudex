@@ -108,7 +108,8 @@ def read_source_key(name: str) -> str | None:
         paths.source_key_file(name),
         _SOURCE_KEY,
         None,
-        f"运行 claudex key set {name}，从标准输入重新提供这个来源的 key",
+        f"运行 claudex key set {'-- ' if name.startswith('-') else ''}{name}，"
+        "从标准输入重新提供这个来源的 key",
     )
 
 

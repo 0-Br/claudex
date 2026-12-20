@@ -273,7 +273,7 @@ def _section_keys(ctx: _Context) -> None:
                     section,
                     level,
                     f"来源 {source.name} 没有 key 文件{usage}",
-                    f"运行 claudex key set {source.name}",
+                    f"运行 claudex key set {launch.positional_arg(source.name)}",
                 )
             else:
                 _add(ctx, section, "ok", f"来源 {source.name} 的 key 正常")
@@ -383,7 +383,7 @@ def _check_credential(
             section,
             "warn",
             f"来源 {name} 在网关里没有凭据",
-            f"运行 claudex login {name}",
+            f"运行 claudex login {launch.positional_arg(name)}",
         )
         return
     usable = [entry for entry in entries if quota.credential_usable(entry)]
@@ -391,8 +391,8 @@ def _check_credential(
     # 停用与要重新登录的那一份记问题，与是否被五个位置用到无关（设计 0.5 1.4）。
     # 错误状态的那一份只记提醒
     bad: Level = "warn" if usable else "fail"
-    for entry in entries:
-        label = f"来源 {name} 的凭据 {entry.get('auth_index')}"
+    for index, entry in enumerate(entries, start=1):
+        label = f"来源 {name} 的凭据 {index}"
         state = quota.credential_state(entry)
         if state == "disabled":
             _report_disabled(ctx, section, name, label, entry, bad)
@@ -401,8 +401,9 @@ def _check_credential(
                 ctx,
                 section,
                 "warn",
-                f"{label} 处于错误状态{_status_text(entry)}",
-                f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
+                f"{label} 处于错误状态",
+                f"运行 claudex login {launch.positional_arg(name)} 重新登录；"
+                "如仍失败，查看网关的日志",
             )
         elif state == "sign_in":
             _add(
@@ -410,7 +411,7 @@ def _check_credential(
                 section,
                 bad,
                 f"{label} 需要重新登录：网关自动续期失败",
-                f"运行 claudex login {name}",
+                f"运行 claudex login {launch.positional_arg(name)}",
             )
         elif state == "cooling":
             _add(
@@ -438,16 +439,8 @@ def _check_credential(
         section,
         "fail" if used else "warn",
         f"来源 {name} 没有可用的凭据：{len(entries)} 份都处于错误状态；{usage}",
-        f"运行 claudex login {name} 重新登录",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录",
     )
-
-
-def _status_text(entry: dict[str, object]) -> str:
-    """凭据的 `status_message`（网关已经处理过的说明文字）；为空时不写。"""
-    message = entry.get("status_message")
-    if isinstance(message, str) and message.strip():
-        return f"（网关的说明：{message.strip()}）"
-    return ""
 
 
 def _report_disabled(
@@ -466,18 +459,19 @@ def _report_disabled(
             ctx,
             section,
             level,
-            f"{label} 已被网关停用{_status_text(entry)}：上游以违反服务条款为由停用"
+            f"{label} 已被网关停用：上游以违反服务条款为由停用"
             "这份凭据，申诉入口记录在网关的凭据记录中",
             "按网关凭据记录中的申诉入口提出申诉；或者改用另一个账户，运行 "
-            f"claudex login {name}",
+            f"claudex login {launch.positional_arg(name)}",
         )
         return
     _add(
         ctx,
         section,
         level,
-        f"{label} 已被网关停用{_status_text(entry)}",
-        f"运行 claudex login {name} 重新登录，或者在网关中重新启用这份凭据",
+        f"{label} 已被网关停用",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录，"
+        "或者在网关中重新启用这份凭据",
     )
 
 
@@ -498,7 +492,8 @@ def _check_source_models(
         section,
         level,
         f"来源 {name} 的凭据可用，但网关的清单里没有属于这个来源的模型",
-        f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
+        f"运行 claudex login {launch.positional_arg(name)} 重新登录；"
+        "如仍失败，查看网关的日志",
     )
 
 
@@ -617,8 +612,10 @@ def _section_gateway(ctx: _Context) -> None:
     record = paths.gateway_pid_file()
     if record.exists() and status.pid is None:
         if ctx.fix:
-            record.unlink(missing_ok=True)
-            _add(ctx, section, "ok", "已删除残留的进程记录")
+            if process.remove_stale_record():
+                _add(ctx, section, "ok", "已删除残留的进程记录")
+            else:
+                _add(ctx, section, "info", "检查期间进程记录已变化，未删除")
         else:
             _add(
                 ctx,
@@ -726,7 +723,7 @@ def _section_models(ctx: _Context) -> None:
         raise
     ctx.found = found
     if ctx.client is None:
-        _add(ctx, section, "info", "网关未运行，清单仅取自缓存，未与网关核对")
+        _add(ctx, section, "info", "网关未运行，候选模型取自配置和缓存，未与网关核对")
     # 数据来源一行按来源类型写；openai、anthropic 类来源没有外部数据，不写
     for name, origin in found.origins.items():
         text = lineup.origin_text(config.sources[name].type, origin)
@@ -789,7 +786,8 @@ def _section_models(ctx: _Context) -> None:
                 section,
                 "info",
                 f"{model.ref} 的推理档位未核实，档位原样发给上游",
-                f"运行 claudex probe {model.ref}，将结果写入 [models]",
+                f"运行 claudex probe {launch.positional_arg(model.ref)}，"
+                "按明确的探测结果填写 [models]",
             )
 
 
@@ -894,7 +892,7 @@ def _check_profile(
             section,
             "info",
             f"profile {name} 记住的主模型：{remembered.model}{stale}",
-            f"如需回到 main，运行 claudex profile reset {name}",
+            f"如需回到 main，运行 claudex profile reset {launch.positional_arg(name)}",
         )
 
 
@@ -972,7 +970,7 @@ def _section_profiles(ctx: _Context) -> None:
             "warn",
             f"配置里已没有 profile {orphan}，{paths.profiles_file().name} 中仍留有"
             f" profile {orphan} 记住的主模型 {records[orphan].model}",
-            f"运行 claudex profile reset {orphan}",
+            f"运行 claudex profile reset {launch.positional_arg(orphan)}",
         )
 
 
@@ -1067,26 +1065,30 @@ def _section_view(ctx: _Context) -> None:
         return
     for name in view.OWN_FILES:
         _check_mode(ctx, section, current / name, FILE_MODE, "warn")
+    if state.broken and ctx.fix:
+        rebuilt = view.repair()
+        state = view.inspect()
+        if rebuilt:
+            _add(ctx, section, "ok", f"已重建视图目录里的链接：{'、'.join(rebuilt)}")
     if state.broken:
-        names = "、".join(state.broken)
-        if ctx.fix:
-            rebuilt = view.repair()
-            _add(
-                ctx,
-                section,
-                "ok",
-                f"已重建视图目录里的链接：{'、'.join(rebuilt) or '无'}",
-            )
-        else:
-            _add(
-                ctx,
-                section,
-                "warn",
-                f"视图目录里缺失或指错的链接：{names}",
-                "运行 claudex doctor --fix 重建",
-            )
-    else:
+        _add(
+            ctx,
+            section,
+            "fail" if ctx.fix else "warn",
+            f"视图目录里缺失或指错的链接：{'、'.join(state.broken)}",
+            "核对视图目录的写入权限后重试"
+            if ctx.fix
+            else "运行 claudex doctor --fix 重建",
+        )
+    elif not state.pending and not state.stranded:
         _add(ctx, section, "ok", "视图目录里需要共享的链接均正常")
+    if state.pending:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"下次正常启动时将尝试并入主配置：{'、'.join(state.pending)}",
+        )
     main = view.main_claude_dir()
     if state.independent_login:
         _add(
@@ -1217,7 +1219,7 @@ def run(config_path: Path, *, fix: bool) -> list[Finding]:
                     ctx,
                     name,
                     "fail",
-                    f"本节出错：{type(error).__name__}：{error}",
+                    f"本节出错：{type(error).__name__}",
                     "请将这条输出报告给维护者",
                 )
     order = {name: index for index, (name, _) in enumerate(_SECTIONS)}

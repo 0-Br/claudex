@@ -5,13 +5,11 @@
 """
 
 import json
-import os
 import shlex
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
-from importlib import resources
 from pathlib import Path
 from typing import cast
 
@@ -25,6 +23,7 @@ from conftest import (
     FakeClaude,
     FakeGateway,
     Roots,
+    complete,
     free_port,
     install_version,
 )
@@ -389,7 +388,7 @@ def test_tables() -> None:
 
 def test_entry_point_module(roots: Roots) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "claudex.cli", "nosuchcommand"],
+        [sys.executable, "-I", "-m", "claudex.cli", "nosuchcommand"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -598,6 +597,18 @@ def test_gateway_restart_with_yes(
     assert len(_start_pids(gateway_ready)) == 2
 
 
+def test_restart_invalid_fragment_keeps_gateway(gateway_ready: FakeGateway) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    config = _load()
+    before = process.status(config)
+    original = paths.gateway_config_file().read_bytes()
+    paths.gateway_extra_file().write_text("server: null\n", encoding="utf-8")
+    assert cli.main(["gateway", "restart", "--yes"]) == 1
+    assert process.status(config) == before
+    assert paths.gateway_config_file().read_bytes() == original
+    assert len(_start_pids(gateway_ready)) == 1
+
+
 def test_gateway_restart_aborts_when_stop_fails(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -624,7 +635,7 @@ def test_gateway_restart_reused_is_not_restart(
     def reused(config: Config, *_args: object, **_kwargs: object) -> process.Running:
         return process.Running(None, config.port, started=False, rewritten=False)
 
-    monkeypatch.setattr(process, "ensure_running", reused)
+    monkeypatch.setattr(process, "restart", reused)
     assert cli.main(["gateway", "restart", "--yes"]) == 1
     out = capsys.readouterr().out
     assert "网关已在运行，未重启" in out
@@ -684,6 +695,22 @@ def test_models_with_running_gateway(
     assert "fable 档" not in out
     assert "profile main" in out
     assert CLIENT_KEY not in out
+
+
+def test_models_without_readable_route_table(
+    gateway_ready: FakeGateway,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    paths.gateway_config_file().unlink()
+    assert cli.main(["models", "--json"]) == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["gateway"] == "running"
+    assert not any(model["usable"] for model in payload["models"])
+    assert "无法核实" in output.err
+    assert len(_start_pids(gateway_ready)) == 1
 
 
 def test_models_waits_for_selected_profile_without_starting_gateway(
@@ -748,38 +775,19 @@ def _drop_context_of_model_h() -> None:
     )
 
 
+def test_completion_preserves_literal_model_chars(tmp_path: Path) -> None:
+    words = _completion_refs("  sub/model-$UNSET  Model\n  sub/model-a  A\n", tmp_path)
+    assert words == [r"sub/model-\$UNSET", "sub/model-a"]
+
+
 def _completion_refs(models_output: str, tmp_path: Path) -> list[str]:
     """把 `claudex models` 的输出交给真实的补全脚本，取它补给 `--haiku` 的引用。"""
-    output = tmp_path / "models.txt"
-    output.write_text(models_output, encoding="utf-8")
-    bin_dir = tmp_path / "fake-bin"
-    bin_dir.mkdir()
-    fake = bin_dir / "claudex"
-    fake.write_text(f"#!/bin/sh\ncat {shlex.quote(str(output))}\n", encoding="utf-8")
-    fake.chmod(0o755)
-    script = tmp_path / "completion.bash"
-    script.write_text(
-        (resources.files("claudex") / "templates" / "completion.bash").read_text(
-            encoding="utf-8"
-        ),
-        encoding="utf-8",
+    return complete(
+        tmp_path,
+        cli.completion_script(),
+        ["claudex", "--haiku", ""],
+        models=models_output,
     )
-    driver = (
-        f"source {shlex.quote(str(script))}\n"
-        "COMP_WORDS=(claudex --haiku '')\n"
-        "COMP_CWORD=2\n"
-        "_claudex\n"
-        'printf "%s\\n" "${COMPREPLY[@]}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", driver],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
-        timeout=10,
-    )
-    return result.stdout.split()
 
 
 def test_models_unusable_group_not_completed(
@@ -872,33 +880,52 @@ def test_profile_value_starting_with_dash(
 
 
 def test_help_matches_readme_commands(capsys: pytest.CaptureFixture[str]) -> None:
-    """README 第 9 节写了参数的命令，help 里那一行以同样的用法起头。
-
-    逐行核对的只是第一格恰好一个代码片段的行；`gateway` 一行的第一格有几个片段，
-    另以一条断言核对；`version` 与 `help` 两行不带参数，不核对。
-    """
+    """比对命令身份及完整用法，包括同一格中并列的子命令。"""
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(
         encoding="utf-8"
     )
     section = readme.split("## 9. 命令", 1)[1].split("\n## ", 1)[0]
     assert cli.main(["help"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    checked = 0
+    rows = capsys.readouterr().out.split("\n命令：\n")[1].splitlines()
+    names = {row.split()[0] for row in rows}
+    assert names == set(cli.COMMANDS)
+    documented: set[str] = set()
     for row in section.splitlines():
-        cells = row.split(" | ")
-        first = cells[0].removeprefix("| ")
-        if not (first.startswith("`claudex ") and first.count("`") == 2):
+        if not row.startswith("| `claudex "):
             continue
-        name, _, args = first.strip("`").removeprefix("claudex ").partition(" ")
-        if not args:
+        values = row.split(" | ")[0].split("`")[1::2]
+        name = values[0].split()[1]
+        if name == "gateway":
+            assert values == [
+                "claudex gateway start",
+                "stop",
+                "restart",
+                "status",
+                "install [版本]",
+            ]
+            syntax = "gateway start|stop|restart|status|install [版本]"
+        elif name == "profile":
+            assert values == [
+                "claudex profile reset <名>",
+                "claudex profile reset --all",
+            ]
+            syntax = "profile reset <名>|--all"
+        elif name == "version":
+            assert values == ["claudex version", "claudex help"]
+            assert row.split(" | ")[1].split("`")[1::2] == [
+                *cli.VERSION_ALIASES,
+                *cli.HELP_ALIASES,
+            ]
+            documented.update(("version", "help"))
             continue
-        line = next(item for item in lines if item.startswith(f"  {name} "))
-        assert line.split(None, 1)[1].startswith(f"{name} {args}："), (name, line)
-        checked += 1
-    assert checked >= 7
-    assert "`status`、`install [版本]`" in section
-    gateway = next(item for item in lines if item.startswith("  gateway "))
-    assert "status|install [版本]：" in gateway, gateway
+        else:
+            (usage,) = values
+            syntax = usage.removeprefix("claudex ")
+        documented.add(name)
+        if syntax != name:
+            line = next(item for item in rows if item.split()[0] == name)
+            assert line.split(None, 1)[1].partition("：")[0] == syntax
+    assert documented == names
 
 
 def test_models_filters_missing_and_origins_but_preserves_profile(
@@ -962,6 +989,56 @@ def test_models_json(
 
 # --------------------------------------------------------------------------
 # profile reset
+
+
+def test_profile_reset_separates_all_from_name(write_config: WriteConfig) -> None:
+    path = _write(write_config)
+    path.write_text(path.read_text() + DASH_PROFILE.replace("-x", "--all"))
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    profiles.remember("--all", "sub/model-b", "sub/model-a")
+    assert cli.main(["profile", "reset", "--", "--all", "extra"]) == 2
+    assert set(profiles.read()) == {"main", "--all"}
+    assert cli.main(["profile", "reset", "--", "--all"]) == 0
+    assert set(profiles.read()) == {"main"}
+    assert cli.main(["profile", "reset", "--all"]) == 0
+    assert not profiles.read()
+
+
+@pytest.mark.parametrize("command", ["models", "probe", "key", "login"])
+def test_dash_source_positionals(
+    gateway_ready: FakeGateway,
+    command: str,
+    roots: Roots,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = paths.config_file()
+    path.write_text(path.read_text().replace("oa", "-oa").replace("sub", "-sub"))
+    other = paths.source_key_file("oa")
+    original = other.read_bytes()
+    (roots.data / "auth").mkdir(mode=0o700, parents=True)
+    if command == "key":
+        target = paths.source_key_file("-oa")
+        target.touch(mode=0o600)
+        assert cli.main(["models", "--upstream", "--", "-oa"]) == 1
+        suggestion = capsys.readouterr().err.split("运行 claudex ")[-1].split("，")[0]
+        args = shlex.split(suggestion)
+        assert args == ["key", "set", "--", "-oa"]
+        monkeypatch.setattr("sys.stdin", _Stdin("fake-replacement\n"))
+        assert cli.main(args) == 0
+        assert target.read_bytes() == b"fake-replacement\n"
+        assert other.read_bytes() == original
+    elif command == "login":
+        assert cli.main(["login", "--", "-sub"]) == 0
+        assert (roots.data / "auth" / "codex-fake.json").is_file()
+    elif command == "probe":
+        assert cli.main(["probe", "--", "-sub/model-a"]) == 0
+        assert any(r.get("path") == "/v1/messages" for r in gateway_ready.requests())
+    else:
+        assert cli.main(["models", "--json", "--", "-oa"]) == 0
+        assert [m["ref"] for m in json.loads(capsys.readouterr().out)["models"]] == [
+            "-oa/model-h"
+        ]
 
 
 def test_profile_reset_one(write_config: WriteConfig) -> None:
@@ -1043,6 +1120,9 @@ def test_models_without_gateway(
     assert cli.main(["models"]) == 0
     captured = capsys.readouterr()
     assert "网关未运行" in captured.err
+    assert "未与网关核对" in captured.err
+    assert "仅取自缓存" not in captured.err
+    assert "oa/model-h" in captured.out
     assert "来源 sub（类型 codex）：模型定义未取得，网关与缓存中均没有" in captured.out
     assert _start_pids(gateway_ready) == []
 
@@ -1062,6 +1142,23 @@ def test_models_upstream(
     assert capsys.readouterr().out == "model-h\nmodel-k\n"
     request = fake_services.openrouter.requests[0]
     assert request.headers["authorization"] == f"Bearer {keys['oa']}"
+
+
+def test_upstream_redirect_hides_address_and_does_not_follow(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_services: FakeServices,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = fake_services.openrouter
+    _write(write_config, base_url=f"{service.url}/private-marker")
+    write_keys("oa")
+    service.redirect("/private-marker/models", fake_services.releases.url + "/target")
+    assert cli.main(["models", "oa", "--upstream"]) == 1
+    error = capsys.readouterr().err
+    assert len(fake_services.releases.requests) == 0
+    assert "private-marker" not in error
+    assert "302" in error
 
 
 def test_models_upstream_truncated_body_fails_without_retry(
@@ -1132,19 +1229,61 @@ def test_completion_bash(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def _complete(script: Path, tmp_path: Path, words: list[str], cword: int) -> list[str]:
-    driver = tmp_path / "driver.sh"
-    quoted = " ".join(f"'{w}'" for w in words)
-    driver.write_text(
-        "claudex() { printf 'header\\n  sub/model-a  Model A\\n  oa/model-h  H\\n'; }\n"
-        f"source {script}\n"
-        f"COMP_WORDS=({quoted})\nCOMP_CWORD={cword}\n_claudex\n"
-        'printf "%s\\n" "${COMPREPLY[@]}"\n',
-        encoding="utf-8",
+    assert cword == len(words) - 1
+    return complete(
+        tmp_path,
+        script.read_text(),
+        words,
+        models="header\n  sub/model-a  Model A\n  oa/model-h  H\n",
     )
-    result = subprocess.run(
-        ["bash", str(driver)], capture_output=True, text=True, timeout=30, check=True
+
+
+def test_completion_uses_toml_and_disambiguates_reset(
+    tmp_path: Path,
+    write_config: WriteConfig,
+    capsys: pytest.CaptureFixture[str],
+    roots: Roots,
+) -> None:
+    path = _write(write_config)
+    path.write_text(
+        path.read_text().replace("[sources.oa]", '[ sources . "oa" ]')
+        + DASH_PROFILE.replace("profiles.-x", ' profiles . "--all" ')
     )
-    return result.stdout.split()
+    assert cli.main(["completion", "bash"]) == 0
+    script = tmp_path / "completion.bash"
+    script.write_text(capsys.readouterr().out)
+    assert _complete(script, tmp_path, ["claudex", "key", "set", "o"], 3) == ["oa"]
+    words = ["claudex", "profile", "reset"]
+    assert "--all" not in _complete(script, tmp_path, [*words, ""], 3)
+    candidates = _complete(script, tmp_path, [*words, "--", "--a"], 4)
+    assert candidates == ["--all"]
+    assert not roots.cache.exists()
+    assert not roots.state.exists()
+    profiles.remember("--all", "sub/model-a", "sub/model-a")
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    assert cli.main([*words[1:], "--", *candidates]) == 0
+    assert set(profiles.read()) == {"main"}
+
+
+@pytest.mark.parametrize("command", [["models"], ["key", "set"], ["login"], ["probe"]])
+def test_completion_offers_dash_names_only_after_separator(
+    tmp_path: Path, write_config: WriteConfig, command: list[str]
+) -> None:
+    path = _write(write_config)
+    path.write_text(path.read_text().replace("oa", "-oa").replace("sub", "-sub"))
+    script = cli.completion_script()
+    start = ["claudex", *command]
+    models = "  -oa/model-h  H\n"
+    plain = complete(tmp_path, script, [*start, "-"], models=models)
+    assert "--" in plain
+    assert "-oa" not in plain
+    assert "-oa/model-h" not in plain
+    escaped = complete(tmp_path, script, [*start, "--", "-oa"], models=models)
+    assert escaped == (["-oa/model-h"] if command == ["probe"] else ["-oa"])
+    if command == ["models"]:
+        assert complete(tmp_path, script, [*start, "--profile", "--", "--j"]) == [
+            "--json"
+        ]
 
 
 def test_completion_behaviour(

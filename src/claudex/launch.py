@@ -25,7 +25,9 @@ from typing import Literal, NoReturn, TypedDict, cast
 
 from claudex import effort, keys, lineup, paths, profiles, view
 from claudex.config import (
+    CUSTOM_HEADERS_ENV,
     GENERIC_TYPES,
+    RESERVED_CLIENT_ENV,
     SUBSCRIPTION_TYPES,
     TIERS,
     Config,
@@ -47,17 +49,9 @@ CLAUDE_BIN_ENV = "CLAUDEX_CLAUDE_BIN"
 SESSION_FILE_ENV = "CLAUDEX_SESSION_FILE"
 SESSION_STARTED_ENV = "CLAUDEX_SESSION_STARTED_AT"
 # 启动之前从继承来的环境里清掉的变量
-CLEARED_ENV = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_BASE_URL",
-    SESSION_FILE_ENV,
-)
-CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
+CLEARED_ENV = (*RESERVED_CLIENT_ENV, "ANTHROPIC_BASE_URL", SESSION_FILE_ENV)
 FAST_HEADER_LINE = f"{FAST_HEADER}: fast"
 SESSION_MAX_AGE = 7 * 86400
-SESSION_FILE_MODE = 0o600
 SETTINGS_SUFFIX = ".settings.json"
 RECORD_SUFFIX = ".record.json"
 DIGEST_LENGTH = 16
@@ -197,7 +191,7 @@ def resolve_selection(
 def use_remembered(config: Config, selection: Selection) -> Selection:
     """主模型取 profile 的 `main` 时，记下这个 profile 记住的主模型作为候选。
 
-    配置里的 `main` 与记录里的不同时，在视图目录的锁之内删去记录；记住的模型已经
+    配置里的 `main` 与记录里的不同时，在视图锁和共享锁内复核并删除；记住的模型已经
     不在 profile 的五个位置与 `menu` 里，或者所在的通用来源缺少可用的 key 时，这一次
     从 `main` 开始，记录保留；记录文件读不出时同样从 `main` 开始，不中止。这几种
     情形各提示一行。是否在清单里留到 `settle_remembered` 核对（设计 1.5）。
@@ -208,31 +202,26 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
     profile = config.profiles[name]
     try:
         record = profiles.read().get(name)
+        if record is not None and record.main != profile.main:
+            # 另一个视图也能更新这份记录，条件判断和删除必须在同一把共享锁内。
+            with view.pending_save(), profiles.edit() as records:
+                record = records.get(name)
+                stale = (
+                    records.pop(name)
+                    if record is not None and record.main != profile.main
+                    else None
+                )
+            if stale is not None:
+                note(
+                    f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
+                    f" profile {name} 记住的主模型 {stale.model}；本次从 main 开始"
+                )
+                return selection
     except profiles.RecordsError as error:
         note(
             f"claudex：{error.message}；{error.fix}；本次从 main（{profile.main}）开始"
         )
         return selection
-    if record is not None and record.main != profile.main:
-        # 在锁内再读一次，仍不一致才删：另一个启动可能刚在锁内记下了有效的记录
-        with view.pending_save():
-            try:
-                record = profiles.read().get(name)
-            except profiles.RecordsError as error:
-                note(
-                    f"claudex：{error.message}；{error.fix}；"
-                    f"本次从 main（{profile.main}）开始"
-                )
-                return selection
-            stale = record is not None and record.main != profile.main
-            if stale:
-                profiles.forget(name)
-        if stale and record is not None:
-            note(
-                f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
-                f" profile {name} 记住的主模型 {record.model}；本次从 main 开始"
-            )
-            return selection
     if record is None:
         return selection
     start = f"本次从 main（{profile.main}）开始；记录保留"
@@ -338,9 +327,11 @@ def _proven_saved_owner(
     proof = (found.source_proofs or {}).get(saved)
     if proof is None:
         return None, "未取得运行中的模型注册证据"
-    if len(proof.owners) != 1 or proof.unknown is not None:
+    if len(proof.owners) != 1:
         return None, proof.problem("") or "无法核实模型来源"
     (source,) = proof.owners
+    if problem := proof.problem(source):
+        return None, problem
     channels = {**lineup.cached_definition_ids(), **found.defined}
     _, owners = saved_owner(config, saved, channels)
     eligible = [
@@ -643,17 +634,8 @@ def _write_private(path: Path, content: object) -> None:
     if path.is_file() and path.read_text(encoding="utf-8") == text:
         os.utime(path)
         return
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SESSION_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), SESSION_FILE_MODE)
-            stream.write(text)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(path) as stream:
+        stream.write(text)
 
 
 def _remove_stale(directory: Path, keep: Sequence[Path]) -> None:
@@ -808,6 +790,11 @@ def _slots(selection: Selection) -> list[tuple[str, str, str]]:
     return result
 
 
+def positional_arg(value: str) -> str:
+    """命令建议中的位置值按单个参数引用，短横线起头时先终止选项解析。"""
+    return ("-- " if value.startswith("-") else "") + shlex.quote(value)
+
+
 def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> None:
     """这一次用到的模型所在的通用来源都要有 key；`include_main` 为假时不查主模型。"""
     for index, (label, _option, ref) in enumerate(_slots(selection)):
@@ -817,7 +804,8 @@ def _check_keys(config: Config, selection: Selection, *, include_main: bool) -> 
         if source.type in GENERIC_TYPES and keys.read_source_key(source.name) is None:
             raise LaunchError(
                 f"{label} {ref} 所在的来源 {source.name!r} 缺少 key 文件",
-                f"运行 claudex key set {source.name}，从标准输入提供这个来源的 key",
+                f"运行 claudex key set {positional_arg(source.name)}，"
+                "从标准输入提供这个来源的 key",
             )
 
 
@@ -900,6 +888,10 @@ def _check_lineup(selection: Selection, found: Lineup) -> None:
 
 def _session_env(view_path: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
+    # 状态栏与密钥助手可能在另一个目录里启动，不能再次解释相对根。
+    for name in paths.ROOT_ENVS:
+        if root := env.get(name):
+            env[name] = str(Path(root).absolute())
     headers = env.get(CUSTOM_HEADERS_ENV)
     if headers is not None:
         stripped = _strip_fast_header(headers)

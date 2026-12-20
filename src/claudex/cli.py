@@ -9,6 +9,7 @@ claudex 只在完全认得输入时才启动会话：第一个参数是命令名
 import difflib
 import http.client
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -46,7 +47,11 @@ from claudex.config import (
     load_config,
 )
 from claudex.gateway import install, process, render
-from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
+from claudex.gateway.client import (
+    ANTHROPIC_VERSION,
+    AUTHENTICATED_OPENER,
+    GatewayClient,
+)
 from claudex.output import (
     ClaudexError,
     ConfigError,
@@ -70,10 +75,7 @@ LOGIN_FLAGS: dict[str, list[str]] = {
 LAUNCH_OPTIONS: tuple[str, ...] = (
     "--profile",
     "--model",
-    "--fable",
-    "--opus",
-    "--sonnet",
-    "--haiku",
+    *(f"--{name}" for name in TIERS),
     "--all",
     "--fast",
 )
@@ -94,11 +96,16 @@ class Command:
 # 参数的小工具
 
 
-def _flags(args: Sequence[str], allowed: Sequence[str]) -> tuple[list[str], set[str]]:
-    """把参数分成位置参数与开关；出现无法识别的开关时是用法错误。"""
+def _flags(
+    args: Sequence[str], allowed: Sequence[str], *, allow_values: bool = False
+) -> tuple[list[str], set[str]]:
+    """仅接受名称或引用的命令允许用 `--` 终止选项解析。"""
     positional: list[str] = []
     flags: set[str] = set()
-    for arg in args:
+    for index, arg in enumerate(args):
+        if arg == "--" and allow_values:
+            positional.extend(args[index + 1 :])
+            break
         if arg.startswith("-"):
             if arg not in allowed:
                 accepted = (
@@ -250,15 +257,22 @@ def _take_value(args: list[str], option: str) -> tuple[list[str], str | None]:
 
     与启动选项一样，下一个词一律当作取值，即使它以 `-` 开头。
     """
-    if option not in args:
-        return args, None
-    index = args.index(option)
-    if index + 1 >= len(args):
-        raise UsageError(f"选项 {option} 缺少取值")
-    rest = args[:index] + args[index + 2 :]
-    if option in rest:
-        raise UsageError(f"选项 {option} 重复出现")
-    return rest, args[index + 1]
+    rest: list[str] = []
+    value = None
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            rest.extend((word, *words))
+            break
+        if word != option:
+            rest.append(word)
+        elif value is not None:
+            raise UsageError(f"选项 {option} 重复出现")
+        else:
+            value = next(words, None)
+            if value is None:
+                raise UsageError(f"选项 {option} 缺少取值")
+    return rest, value
 
 
 def _roles(profile: Profile, ref: str) -> list[str]:
@@ -281,7 +295,9 @@ def _role_text(roles: list[str], menu: bool) -> str:
 
 def _models(args: list[str]) -> int:
     args, profile = _take_value(args, "--profile")
-    positional, flags = _flags(args, ("--upstream", "--refresh", "--json"))
+    positional, flags = _flags(
+        args, ("--upstream", "--refresh", "--json"), allow_values=True
+    )
     if len(positional) > 1:
         raise UsageError("models 至多接受一个来源名")
     config = _config()
@@ -334,6 +350,7 @@ def _models(args: list[str]) -> int:
         item
         for item in found.unusable.values()
         if source_name in (None, item.model.source)
+        and not found.source_problem(config, item.model.ref)
     ]
     missing = [
         ref for ref in found.missing if source_name in (None, ref.split("/", 1)[0])
@@ -374,7 +391,7 @@ def _models(args: list[str]) -> int:
         emit(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not status.healthy:
-        note("claudex：网关未运行，清单仅取自缓存，未与网关核对")
+        note("claudex：网关未运行，候选模型未与网关核对；元数据来源见各项说明")
     which = "默认的 profile" if profile is None else "--profile 所选"
     emit(f"profile {profile_name}（{which}）：")
     emit(f"  主模型：{chosen.main}")
@@ -429,7 +446,8 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     key = keys.read_source_key(name)
     if key is None:
         raise KeyFileError(
-            f"来源 {name!r} 没有 key 文件", f"运行 claudex key set {name}"
+            f"来源 {name!r} 没有 key 文件",
+            f"运行 claudex key set {launch.positional_arg(name)}",
         )
     base = (
         render.OPENROUTER_BASE_URL if source.type == "openrouter" else source.base_url
@@ -440,27 +458,25 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
         if source.type == "anthropic"
         else {"Authorization": f"Bearer {key}"}
     )
-    request = urllib.request.Request(url, headers=headers)
+    hint = f"请检查来源 {name} 的地址、网络和 key"
     try:
-        with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT) as response:
+        request = urllib.request.Request(url, headers=headers)
+        with AUTHENTICATED_OPENER.open(request, timeout=UPSTREAM_TIMEOUT) as response:
             payload: object = json.loads(response.read())
     except urllib.error.HTTPError as error:
         error.close()
-        raise GatewayError(f"上游 {url} 返回状态码 {error.code}") from None
-    except (
-        urllib.error.URLError,
-        OSError,
-        ValueError,
-        http.client.IncompleteRead,
-    ) as error:
-        raise GatewayError(f"请求上游 {url} 失败：{error}") from None
+        raise GatewayError(f"上游 {name} 返回状态码 {error.code}", hint) from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise GatewayError(
+            f"请求上游 {name} 失败：{type(error).__name__}", hint
+        ) from None
     data = (
         cast("dict[str, object]", payload).get("data")
         if isinstance(payload, dict)
         else None
     )
     if not isinstance(data, list):
-        raise GatewayError(f"上游 {url} 的应答里没有 data 列表")
+        raise GatewayError(f"上游 {name} 的应答里没有 data 列表", hint)
     ids = [
         str(cast("dict[str, object]", item).get("id"))
         for item in cast("list[object]", data)
@@ -475,58 +491,64 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     return 0
 
 
+def _drop_pending(pending: view.PendingSave) -> None:
+    """客户端不参与视图锁；再次读取失败或保存值变化时保留原记录。"""
+    pending.drop()
+    if pending.model is not None:
+        raise ClaudexError(
+            "视图设置已变化或无法读取，未重置",
+            "请检查视图设置，并确认其他会话不再保存模型后重试",
+        )
+
+
 def _profile(args: list[str]) -> int:
     """`profile reset <名>|--all`：删去 profile 记住的主模型（设计 1.5）。
 
-    在视图目录的锁之下进行，并同时去掉视图用户设置里还没有读出、归属到被重置的
-    profile 的保存（`--all` 时不论归属），使下一次启动确实从 `main` 开始。
+    离线核实当前视图中待处理的保存，确认归属后再删除记录。全量操作不区分归属，
+    但仍需确认设置可读。正在运行的客户端仍可能另行保存。
     """
-    if args[:1] != ["reset"] or len(args[1:]) != 1:
-        raise UsageError(
-            "用法：claudex profile reset <名>，或者 claudex profile reset --all"
-        )
-    # 取值按原样当作名字（profile 名可以以 - 起头），只有 --all 例外
-    name = args[1]
-    if name == "--all":
-        with view.pending_save() as pending:
-            profiles.forget(None)
-            dropped = pending.model
-            pending.drop()
-        if dropped is not None:
-            emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
-        emit("已删除全部 profile 记住的主模型；下次启动时各 profile 均从 main 开始")
-        return 0
-    config = _config()
-    with view.pending_save() as pending:
-        records = profiles.read()
-        if name not in config.profiles and name not in records:
-            known = "、".join(dict.fromkeys([*config.profiles, *records]))
+    match args:
+        case ["reset", "--all"]:
+            name = None
+        case ["reset", "--", name] | ["reset", name]:
+            pass
+        case _:
             raise UsageError(
-                f"配置里没有名为 {name!r} 的 profile，也没有 {name!r} 记住的主模型",
-                f"已有的 profile 与记录是 {known}",
+                "用法：claudex profile reset [--] <名> 或 claudex profile reset --all"
+            )
+    config = None if name is None else _config()
+    record = None
+    with view.pending_save() as pending:
+        if not pending.readable:
+            raise ClaudexError(
+                "无法核实视图设置中保存的主模型，未重置",
+                f"请检查 {view.view_dir() / view.SETTINGS_NAME} 的内容和读取权限后重试",
             )
         dropped = pending.model
-        if dropped is not None:
-            channels = lineup.cached_definition_ids()
-            _refs, owners = launch.saved_owner(config, dropped, channels)
-            if [owner for owner, _ref in owners] == [name]:
-                pending.drop()
-            else:
+        if config is not None and dropped is not None:
+            assert name is not None
+            if not profiles.reset_includes(
+                config, name, dropped, lineup.cached_definition_ids()
+            ):
                 dropped = None
-        record = records.get(name)
-        if record is not None:
-            profiles.forget(name)
+        known = config.profiles.keys() if config is not None else ()
+        with profiles.resetting(name, known) as record:
+            if dropped is not None:
+                _drop_pending(pending)
     if dropped is not None:
         emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
+    if config is None:
+        emit("已清除全部 profile 的共享记忆；其他视图中尚未读取的保存不变")
+        return 0
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
-    emit(f"已删除 profile {name} 记住的主模型 {record.model}；下次启动时从 main 开始")
+    emit(f"已删除 profile {name} 记住的主模型 {record.model}")
     return 0
 
 
 def _key(args: list[str]) -> int:
-    positional, _flags_found = _flags(args, ())
+    positional, _flags_found = _flags(args, (), allow_values=True)
     if positional[:1] != ["set"] or len(positional[1:]) != 1:
         raise UsageError("用法：claudex key set <来源名>，key 从标准输入读入")
     config = _config()
@@ -535,7 +557,7 @@ def _key(args: list[str]) -> int:
     if source.type not in GENERIC_TYPES:
         raise UsageError(
             f"{name!r} 是订阅来源，不需要 key",
-            f"订阅来源使用 claudex login {name} 登录",
+            f"订阅来源使用 claudex login {launch.positional_arg(name)} 登录",
         )
     keys.write_source_key(name, sys.stdin.read())
     emit(f"已写入 {paths.source_key_file(name)}")
@@ -543,7 +565,7 @@ def _key(args: list[str]) -> int:
 
 
 def _login(args: list[str]) -> int:
-    positional, _flags_found = _flags(args, ())
+    positional, _flags_found = _flags(args, (), allow_values=True)
     if len(positional) != 1:
         raise UsageError("用法：claudex login <来源名>")
     config = _config()
@@ -552,7 +574,7 @@ def _login(args: list[str]) -> int:
     if source.type not in SUBSCRIPTION_TYPES:
         raise UsageError(
             f"{name!r} 是通用来源，不需要登录",
-            f"通用来源使用 claudex key set {name} 写入 key",
+            f"请使用 claudex key set {launch.positional_arg(name)} 写入 key",
         )
     for directory in (paths.data_dir(), paths.auth_dir()):
         if not directory.is_dir():
@@ -603,16 +625,14 @@ def _gateway(args: list[str]) -> int:
         if not _confirm("此操作会中断正在经网关通信的会话。是否继续？", flags):
             note("claudex：已取消")
             return 1
-        # stop 报错（例如端口上的网关不是 claudex 启动的）时 restart 随之中止
-        stopped = process.stop(config)
-        emit("网关已停止" if stopped else "网关未运行")
-        if action == "restart":
-            running = process.ensure_running(config, lineup.static_metadata(config))
-            if not running.started:
-                # 两步之间另一个 claudex 抢先启动了网关，这里沿用了它
-                emit(f"网关已在运行，未重启，端口 {running.port}")
-                return 1
-            emit(f"网关已启动，端口 {running.port}")
+        if action == "stop":
+            emit("网关已停止" if process.stop(config) else "网关未运行")
+            return 0
+        running = process.restart(config, lineup.static_metadata(config))
+        if not running.started:
+            emit(f"网关已在运行，未重启，端口 {running.port}")
+            return 1
+        emit(f"网关已启动，端口 {running.port}")
         return 0
     if action == "status":
         _only_flags(rest)
@@ -744,7 +764,7 @@ def _yes_no(value: bool | None) -> str:
 
 
 def _probe(args: list[str]) -> int:
-    refs, _flags_found = _flags(args, ())
+    refs, _flags_found = _flags(args, (), allow_values=True)
     if not refs:
         raise UsageError("用法：claudex probe <模型引用>…")
     config = _config()
@@ -777,9 +797,21 @@ def _probe(args: list[str]) -> int:
 def _completion(args: list[str]) -> int:
     if args != ["bash"]:
         raise UsageError("用法：claudex completion bash")
-    script = resources.files("claudex") / "templates" / "completion.bash"
-    sys.stdout.write(script.read_text(encoding="utf-8"))
+    sys.stdout.write(completion_script())
     return 0
+
+
+def completion_script() -> str:
+    """为 Bash 生成与命令分发一致的候选，复用本次运行的 Python 环境。"""
+    template = resources.files("claudex") / "templates" / "completion.bash"
+    return (
+        template.read_text(encoding="utf-8")
+        .replace("@COMMANDS@", " ".join(COMMANDS))
+        .replace("@OPTIONS@", " ".join(LAUNCH_OPTIONS))
+        .replace("@TIERS@", " ".join(TIERS))
+        .replace("@TIER_OPTIONS@", " | ".join(f"--{tier}" for tier in TIERS))
+        .replace("@PYTHON@", shlex.quote(sys.executable))
+    )
 
 
 def _version(args: list[str]) -> int:
@@ -793,6 +825,8 @@ def _help(args: list[str]) -> int:
     emit("用法：")
     emit("  claudex [启动选项] [-- <交给 claude 的参数>]")
     emit("  claudex <命令> [参数]")
+    emit("  models、probe、login、key set 和 profile reset 可在位置值前写 --")
+    emit("  例如 claudex profile reset -- --all 只重置名为 --all 的 profile")
     emit("")
     emit("启动选项：")
     emit("  --profile <名>   本次启动使用指定的 profile；省略时使用默认的 profile")

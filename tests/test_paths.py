@@ -30,6 +30,38 @@ _ALL_ROOTS = [
 ]
 
 
+def test_relative_state_root_uses_invoking_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", "local-state")
+    assert paths.gateway_boot_log() == tmp_path / "local-state" / "gateway-boot.log"
+
+
+def test_private_writer_keeps_target_on_interrupted_write(tmp_path: Path) -> None:
+    path = tmp_path / "target"
+    path.write_text("original")
+    before = set(tmp_path.iterdir())
+
+    def interrupt() -> None:
+        with paths.private_writer(path) as stream:
+            stream.write("partial")
+            temporary = Path(stream.name)
+            assert temporary.parent == tmp_path
+            assert stat.S_IMODE(temporary.stat().st_mode) == 0o600
+            assert path.read_text() == "original"
+            raise OSError("interrupted")
+
+    with pytest.raises(OSError, match="interrupted"):
+        interrupt()
+    assert path.read_text() == "original"
+    assert set(tmp_path.iterdir()) == before
+    with paths.private_writer(path) as stream:
+        stream.write("replacement")
+    assert path.read_text() == "replacement"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_roots_not_under_real_home() -> None:
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     for root in _ALL_ROOTS:

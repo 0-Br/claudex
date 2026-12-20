@@ -19,13 +19,14 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
 from typing import cast
 
 import yaml
 
 from claudex import __version__, keys, paths
 from claudex.config import (
-    SUBSCRIPTION_TYPES,
     Config,
     GatewayRoute,
     GatewayRoutes,
@@ -33,8 +34,8 @@ from claudex.config import (
     gateway_id_for,
     gateway_routes,
     load_gateway_extra,
-    parse_ref,
     read_gateway_routes,
+    subscription_candidates,
 )
 from claudex.effort import LEVELS, rewrites
 from claudex.gateway.client import GatewayClient
@@ -44,7 +45,6 @@ from claudex.output import ConfigError, GatewayError, KeyFileError
 CONFIG_VERSION = 8
 LISTEN_HOST = "127.0.0.1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-CONFIG_FILE_MODE = 0o600
 # 通用来源的类型 → (网关里的分组, 规则的 protocol, 档位在发往上游的请求体里的路径)
 _SOURCE_LAYOUT: dict[str, tuple[str, str, str]] = {
     "openrouter": ("openai-compatibility", "openai", "reasoning_effort"),
@@ -66,6 +66,17 @@ class RenderResult:
 
     document: dict[str, object]
     skipped_sources: tuple[str, ...]
+
+    @cached_property
+    def digest(self) -> str:
+        """生成文档的输入摘要，网关写回的字段不参与。"""
+        return _digest(self.document)
+
+    def client(self, port: int) -> GatewayClient:
+        """使用本次生成的本机鉴权信息，避免重启后另读一份输入。"""
+        access = cast("dict[str, list[str]]", self.document["access"])
+        management = cast("dict[str, str]", self.document["management"])
+        return GatewayClient(port, access["api-keys"][0], management["secret-key"])
 
     def __repr__(self) -> str:
         """不写出文档，因为其中有 key。"""
@@ -323,25 +334,17 @@ def _write_private(path_name: str, text: str) -> None:
     """在状态目录里以临时文件加改名写入，权限 0600；写配置时按 YAML 回读核对。"""
     directory = paths.ensure_private_dir(paths.state_dir())
     target = directory / path_name
-    temporary = directory / f".{path_name}.{os.getpid()}.tmp"
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CONFIG_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), CONFIG_FILE_MODE)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
+    with paths.private_writer(target) as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
         if target == paths.gateway_config_file():
+            temporary = Path(stream.name)
             reread: object = yaml.safe_load(temporary.read_text(encoding="utf-8"))
             if reread != yaml.safe_load(text):
                 raise GatewayError(
                     f"网关配置 {temporary} 写入之后回读的内容与生成的内容不一致"
                 )
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
@@ -349,7 +352,7 @@ def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
     digest_file = paths.gateway_digest_file()
     if not paths.gateway_config_file().is_file() or not digest_file.is_file():
         return False
-    expected = _digest(render(config, metadata).document)
+    expected = render(config, metadata).digest
     return digest_file.read_text(encoding="utf-8").strip() == expected
 
 
@@ -361,75 +364,43 @@ def _unsafe_transition() -> GatewayError:
     )
 
 
-def _declared_subscription_ids(config: Config) -> set[str]:
-    """列出显式声明的订阅 ID，只用于识别潜在冲突，不作为注册证据。"""
-    ids = {
-        model_id
-        for source in config.sources.values()
-        if source.type in SUBSCRIPTION_TYPES
-        for model_id in source.models or ()
-    }
-    refs = {
-        ref
-        for profile in config.profiles.values()
-        for ref in (
-            profile.main,
-            *profile.tiers.values(),
-            *(item for item in profile.menu if "/" in item),
-        )
-    }
-    refs.update(config.models)
-    for ref in refs:
-        source, model_id = parse_ref(ref)
-        if config.sources[source].type in SUBSCRIPTION_TYPES:
-            ids.add(model_id)
-    return ids
-
-
 def _check_live_transition(
     client: GatewayClient,
     current: GatewayRoutes,
     desired: GatewayRoutes,
     config: Config,
 ) -> None:
-    """拒绝运行中无法区别新旧来源的路由变化。"""
-    ids = {
-        model_id
-        for table in (current, desired)
-        for route in table.entries
-        for model_id in route.possible_ids(force_prefix=table.force_prefix)
-    }
-    changes = {
-        model_id: (current.owners(model_id), desired.owners(model_id))
-        for model_id in ids
-        if current.owners(model_id) != desired.owners(model_id)
-    }
-    if not changes:
-        return
-    bare = {
-        model_id
-        for model_id, (old, new) in changes.items()
-        if any(model_id in (entry.alias, entry.upstream) for entry in old | new)
-    }
-    if not bare and not any(
-        (old and new) or len(new) > 1 for old, new in changes.values()
-    ):
-        return
+    """核对完整 ID。订阅的原名或别名也可能含有斜杠。"""
     try:
         live = frozenset(client.models())
-        subscriptions = (
-            registered_providers(client, client.credentials()) if bare else {}
-        )
+        registration = registered_providers(client, client.credentials())
     except GatewayError:
         raise _unsafe_transition() from None
-    possible_subscriptions = (
-        subscriptions.keys() | _declared_subscription_ids(config) if bare else set()
-    )
-    for model_id, (old, new) in changes.items():
+    ids = current.by_id.keys() | desired.by_id.keys()
+    registered = registration.providers
+    previous = subscription_candidates(config, current)
+    proposed = subscription_candidates(config, desired)
+    possible_subscriptions = registered.keys() | previous.keys() | proposed.keys()
+    for provider, names in current.oauth_changes(
+        desired, ids | live | possible_subscriptions
+    ).items():
+        for name in names:
+            owners = registered.get(name, {}).keys()
+            candidates = previous.get(name, set()) | proposed.get(name, set())
+            if (
+                name in ids
+                or (name in live and not owners)
+                or (owners | candidates) - {provider}
+            ):
+                raise _unsafe_transition()
+    for model_id in ids:
+        old, new = current.owners(model_id), desired.owners(model_id)
+        if old == new:
+            continue
         can_change_owner = (
             bool(old and new)
-            or bool(new and model_id in live and not old)
-            or (model_id in bare and model_id in possible_subscriptions)
+            or bool(new and model_id in live)
+            or model_id in possible_subscriptions
         )
         if not can_change_owner:
             continue
@@ -497,8 +468,23 @@ def sync(
     ConfigError、KeyFileError
         同 `render`。
     """
-    result = render(config, metadata, extra=extra)
-    digest = _digest(result.document)
+    return apply_config(
+        config,
+        render(config, metadata, extra=extra),
+        live_client=live_client,
+        before_route_change=before_route_change,
+    )
+
+
+def apply_config(
+    config: Config,
+    result: RenderResult,
+    *,
+    live_client: GatewayClient | None = None,
+    before_route_change: Callable[[], None] | None = None,
+) -> SyncResult:
+    """应用已核实的渲染结果，不重新读取片段或 key。"""
+    digest = result.digest
     config_file = paths.gateway_config_file()
     digest_file = paths.gateway_digest_file()
     unchanged = (

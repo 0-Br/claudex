@@ -1,8 +1,5 @@
 """起步文件、示例与 bash 补全。"""
 
-import os
-import shlex
-import subprocess
 import tomllib
 from importlib import resources
 from pathlib import Path
@@ -10,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from claudex import cli, config, lineup
-from conftest import Roots
+from conftest import Roots, complete
 
 REPO = Path(__file__).resolve().parent.parent
 EXAMPLES = REPO / "examples"
@@ -83,7 +80,7 @@ def test_claude_extra_example_valid(roots: Roots) -> None:
 
 
 def test_completion_knows_commands_and_options() -> None:
-    script = _template("completion.bash")
+    script = cli.completion_script()
     for name in cli.COMMANDS:
         assert name in script, name
     for option in cli.LAUNCH_OPTIONS:
@@ -99,6 +96,7 @@ def test_completion_knows_commands_and_options() -> None:
         (["claudex", "--profile", ""], ["daily", "sub"]),
         (["claudex", "--fast", "--profile", "d"], ["daily"]),
         (["claudex", "models", "--pro"], ["--profile"]),
+        (["claudex", "models", "--profile", "s"], ["sub"]),
         (["claudex", "--pro"], ["--profile"]),
         (["claudex", "profile", ""], ["reset"]),
         (["claudex", "profile", "reset", ""], ["daily", "sub", "--all"]),
@@ -110,24 +108,7 @@ def test_completion_profile_names(
 ) -> None:
     roots.config.mkdir(mode=0o700)
     (roots.config / "claudex.toml").write_text(_template("claudex.toml"), "utf-8")
-    script = tmp_path / "completion.bash"
-    script.write_text(_template("completion.bash"), encoding="utf-8")
-    driver = (
-        f"source {shlex.quote(str(script))}\n"
-        f"COMP_WORDS=({' '.join(shlex.quote(word) for word in words)})\n"
-        f"COMP_CWORD={len(words) - 1}\n"
-        "_claudex\n"
-        'printf "%s\\n" "${COMPREPLY[@]}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", driver],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, "CLAUDEX_CONFIG_DIR": str(roots.config)},
-        timeout=10,
-    )
-    assert result.stdout.split() == expected
+    assert complete(tmp_path, cli.completion_script(), words) == expected
 
 
 def test_completion_refs_from_models_output(
@@ -137,30 +118,10 @@ def test_completion_refs_from_models_output(
     roots.config.mkdir(mode=0o700)
     (roots.config / "claudex.toml").write_text(_template("claudex.toml"), "utf-8")
     assert cli.main(["models"]) == 0
-    output = tmp_path / "models.txt"
-    output.write_text(capsys.readouterr().out, encoding="utf-8")
-    assert "  主模型：" in output.read_text(encoding="utf-8")
-    bin_dir = tmp_path / "fake-bin"
-    bin_dir.mkdir()
-    fake = bin_dir / "claudex"
-    fake.write_text(f"#!/bin/sh\ncat {shlex.quote(str(output))}\n", encoding="utf-8")
-    fake.chmod(0o755)
-    script = tmp_path / "completion.bash"
-    script.write_text(_template("completion.bash"), encoding="utf-8")
-    driver = (
-        f"source {shlex.quote(str(script))}\n"
-        "COMP_WORDS=(claudex --opus '')\n"
-        "COMP_CWORD=2\n"
-        "_claudex\n"
-        'printf "%s\\n" "${COMPREPLY[@]}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", driver],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
-        timeout=10,
+    output = capsys.readouterr().out
+    assert "  主模型：" in output
+    result = complete(
+        tmp_path, cli.completion_script(), ["claudex", "--opus", ""], models=output
     )
     # 网关没有运行、也没有缓存：清单只有配置里列明、并且写了达标 context 的模型；
     # 取不到上下文的模型列在“不可用”一组，补全不取
@@ -173,7 +134,7 @@ def test_completion_refs_from_models_output(
         "plan/model-e",
         "plan/model-f",
     ]
-    assert result.stdout.split() == expected
+    assert result == expected
 
 
 def test_only_new_templates() -> None:

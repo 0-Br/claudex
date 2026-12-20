@@ -20,7 +20,6 @@ import fcntl
 import http.client
 import json
 import math
-import os
 import time
 import urllib.error
 import urllib.request
@@ -31,11 +30,12 @@ from typing import Literal, cast
 
 from claudex import keys, paths
 from claudex.config import Config, Source
-from claudex.gateway.client import GatewayClient
+from claudex.gateway.client import AUTHENTICATED_OPENER, GatewayClient
 from claudex.output import ClaudexError, GatewayError
 
 # 网关凭据清单里一项的状态，见 `credential_state`
 type CredentialState = Literal["usable", "cooling", "disabled", "sign_in", "error"]
+USABLE_STATES: frozenset[CredentialState] = frozenset({"usable", "cooling"})
 
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # 同一个接口的几个域名，依次尝试
@@ -52,7 +52,6 @@ QUOTA_TYPES = ("codex", "antigravity", "openrouter")
 REQUEST_TIMEOUT = 15.0
 # 缓存比这更旧时，状态栏在后台启动一次刷新
 CACHE_MAX_AGE = 60
-CACHE_FILE_MODE = 0o600
 HTTP_OK = 200
 HTTP_TOO_MANY = 429
 _NAMED_WINDOWS = {"hourly": 3600, "daily": 86_400, "weekly": 604_800}
@@ -378,7 +377,7 @@ def credential_state(entry: Mapping[str, object]) -> CredentialState:
 
 def credential_usable(entry: Mapping[str, object]) -> bool:
     """凭据能不能拿来发请求：停用、需要重新登录与错误状态的不能，冷却中的能。"""
-    return credential_state(entry) in ("usable", "cooling")
+    return credential_state(entry) in USABLE_STATES
 
 
 def _credential(files: list[dict[str, object]], provider: str) -> dict[str, object]:
@@ -466,7 +465,7 @@ def _read_openrouter(source: Source, read: SourceQuota) -> SourceQuota:
         OPENROUTER_CREDITS_URL, headers={"Authorization": f"Bearer {key}"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with AUTHENTICATED_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             payload: object = json.loads(response.read())
     except urllib.error.HTTPError as error:
         error.close()
@@ -599,22 +598,13 @@ def load_cache() -> QuotaSnapshot | None:
 
 
 def _write_cache(snapshot: QuotaSnapshot) -> None:
-    directory = paths.ensure_private_dir(paths.state_dir())
-    target = paths.quota_cache_file()
-    temporary = directory / f".{target.name}.{os.getpid()}.tmp"
+    paths.ensure_private_dir(paths.state_dir())
     content = {
         "written_at": snapshot.written_at,
         "sources": {name: asdict(item) for name, item in snapshot.items.items()},
     }
-    descriptor = os.open(
-        temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(content, stream, ensure_ascii=False)
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    with paths.private_writer(paths.quota_cache_file()) as stream:
+        json.dump(content, stream, ensure_ascii=False)
 
 
 # -----------------------------------------------------------------------------

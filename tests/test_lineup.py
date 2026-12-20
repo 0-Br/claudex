@@ -73,6 +73,28 @@ class StubClient(GatewayClient):
         return list(self._definitions.get(channel, []))
 
 
+def test_registration_keeps_empty_sibling_and_skips_disabled() -> None:
+    calls: list[str] = []
+
+    class Client(StubClient):
+        def registered_model_ids(self, name: str) -> frozenset[str]:
+            calls.append(name)
+            return frozenset() if name == "empty" else frozenset({"model-a"})
+
+    client = Client([], {})
+    files = [
+        {"provider": "codex", "id": "empty"},
+        {"provider": "codex", "name": "full", "quota_blocked": True},
+        {"provider": "antigravity", "name": "off", "status": "disabled"},
+    ]
+    result = lineup.registered_providers(client, files)
+    assert calls == ["empty", "full"]
+    assert result != lineup.registered_providers(client, files[1:])
+    assert result.empty_providers == {"codex"}
+    assert result.providers == {"model-a": {"codex": True}}
+    assert not lineup.registered_providers(client, []).empty_providers
+
+
 ALL_CODEX_IDS = [
     "model-a",
     "model-b",
@@ -355,7 +377,7 @@ def test_wait_does_not_retry_a_failed_management_endpoint(
     found = lineup.wait_for_lineup(
         cfg,
         Client(["model-a", "model-g"], {}),
-        deadline=time.monotonic() + 0.45,
+        deadline=lineup.time.monotonic() + 2 * lineup.LINEUP_POLL,
         assess=lambda current: lineup.assess_registration(cfg, current, wanted),
     )
     assert requests == ["codex", *(["antigravity"] * (2 if other_missing else 1))]
@@ -1153,6 +1175,14 @@ def test_cache_writes_are_atomic_and_private(
     names = sorted(p.name for p in paths.cache_dir().iterdir())
     assert names == ["model-definitions.json", "openrouter-models.json"]
     assert paths.cache_dir().stat().st_mode & 0o777 == 0o700
+    for name in names:
+        path = paths.cache_dir() / name
+        assert path.stat().st_mode & 0o777 == 0o600
+        before = path.read_bytes()
+        with pytest.raises(TypeError):
+            lineup._write_json(path, {"invalid": object()})
+        assert path.read_bytes() == before
+        assert sorted(p.name for p in paths.cache_dir().iterdir()) == names
     del catalog
 
 

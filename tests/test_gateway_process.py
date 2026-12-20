@@ -9,7 +9,7 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +49,7 @@ def _alive(pid: int) -> bool:
     stat_file = Path(f"/proc/{pid}/stat")
     try:
         text = stat_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return text.rsplit(")", 1)[1].split()[0] != "Z"
 
@@ -65,16 +65,93 @@ def _start_pids(fake_gateway: FakeGateway) -> list[int]:
 @pytest.fixture
 def cfg(
     write_config: WriteConfig, write_keys: WriteKeys, fake_gateway: FakeGateway
-) -> Iterator[Config]:
-    """一份只有订阅来源的配置与本机 key；用例结束时结束假网关启动的全部进程。"""
+) -> Config:
+    """只有订阅来源的配置与本机 key，进程由假网关夹具统一回收。"""
+    del fake_gateway
     write_keys()
-    loaded = config.load_config(write_config(_config_text(free_port())))
-    try:
-        yield loaded
-    finally:
-        for pid in _start_pids(fake_gateway):
-            if _alive(pid):
-                os.kill(pid, signal.SIGKILL)
+    return config.load_config(write_config(_config_text(free_port())))
+
+
+def test_stop_rejects_replacement_before_first_sample(
+    write_config: WriteConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = config.load_config(write_config(_config_text(free_port())))
+    file = paths.gateway_pid_file()
+    paths.ensure_private_dir(file.parent)
+    file.write_text(
+        json.dumps(
+            {
+                "pid": 12345,
+                "port": current.port,
+                "binary": "synthetic",
+                "instance_digest": "0" * 64,
+            }
+        )
+    )
+    original = file.read_bytes()
+    monkeypatch.setattr(process, "_alive", lambda _pid: True)
+    monkeypatch.setattr(process, "_is_gateway", lambda _record: True)
+    monkeypatch.setattr(process, "find_untracked", lambda: 12345)
+    monkeypatch.setattr(process, "_start_ticks", lambda _pid: 2)
+    monkeypatch.setattr(
+        process, "_open_handle", lambda _pid: os.open(os.devnull, os.O_RDONLY)
+    )
+    signals: list[int] = []
+
+    def capture(_fd: int, sig: int) -> None:
+        signals.append(sig)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", capture)
+    monkeypatch.setattr(os, "kill", capture)
+    with pytest.raises(GatewayError, match="身份"):
+        process.stop(current)
+    assert not signals
+    assert file.read_bytes() == original
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_process_handle_identity(
+    write_config: WriteConfig, monkeypatch: pytest.MonkeyPatch, reused: bool
+) -> None:
+    """核对身份后原进程退出，只能询问已经绑定的实例。"""
+    current = config.load_config(write_config(_config_text(free_port())))
+    record = process._Record(os.getpid(), current.port, Path("synthetic"))
+    events: list[str] = []
+
+    def opened(pid: int) -> int:
+        assert pid == record.pid
+        events.append("open")
+        return os.open(os.devnull, os.O_RDONLY)
+
+    def verify(_record: object) -> bool:
+        events.append("check")
+        return True
+
+    def sent(_fd: int, sig: int) -> None:
+        if sig:
+            events.append("bound")
+            raise ProcessLookupError
+
+    def unbound(*_args: object) -> None:
+        pytest.fail("不应根据裸 PID 发送信号")
+
+    monkeypatch.setattr(process, "_read_record", lambda: record)
+    monkeypatch.setattr(process, "_is_gateway", verify)
+    monkeypatch.setattr(os, "pidfd_open", opened)
+    monkeypatch.setattr(os, "kill", unbound)
+    monkeypatch.setattr(signal, "pidfd_send_signal", sent)
+    monkeypatch.setattr(
+        process, "_start_ticks", lambda _pid: 1 + int(reused and "open" in events)
+    )
+    if reused:
+        with pytest.raises(GatewayError, match="身份已经变化"):
+            process.stop(current)
+        assert "bound" not in events
+    else:
+        assert process.stop(current)
+        assert events == ["open", "check", "bound"]
 
 
 def _client(cfg: Config) -> GatewayClient:
@@ -173,6 +250,60 @@ def test_opaque_removal_is_refused_until_gateway_stops(
     assert paths.gateway_digest_file().read_bytes() != digest
 
 
+@pytest.mark.parametrize(
+    "change", ["add-alias", "remove-alias", "add-prefixed", "exclude", "include"]
+)
+def test_live_subscription_collision_preserves_all_files(
+    cfg: Config, fake_gateway: FakeGateway, change: str
+) -> None:
+    target = "oa/model-a"
+    alias = {"codex": [{"name": "model-b", "alias": target}]}
+    group = {
+        "name": "oa",
+        "prefix": "oa",
+        "base-url": "https://example.invalid",
+        "keys": [{"api-key": "fake-oa"}],
+        "models": [{"name": "model-a"}],
+    }
+    generic = {"api-keys": {"openai-compatibility": [group]}}
+    both = {**generic, "oauth": {"model-alias": alias}}
+    excluded = {**both, "oauth-excluded-models": {"codex": ["model-b*"]}}
+    before, after = {
+        "add-alias": (generic, both),
+        "remove-alias": (both, generic),
+        "add-prefixed": ({}, generic),
+        "exclude": (both, excluded),
+        "include": (excluded, both),
+    }[change]
+    active = "model-b" if change in ("add-alias", "include") else target
+    fake_gateway.set_data({"definitions": {"codex": [{"id": active}]}})
+    first = process.ensure_running(cfg, {}, extra=before)
+    files = (
+        paths.gateway_config_file(),
+        paths.gateway_digest_file(),
+        paths.gateway_pid_file(),
+    )
+    original = [path.read_bytes() for path in files]
+    for _ in range(2):
+        with pytest.raises(GatewayError, match="无法核实"):
+            process.ensure_running(cfg, {}, extra=after)
+        assert [path.read_bytes() for path in files] == original
+    assert _start_pids(fake_gateway) == [first.pid]
+
+
+def test_equivalent_oauth_keys_keep_proof(cfg: Config) -> None:
+    aliases = {"codex": [{"name": "model-b", "alias": "model-c", "fork": True}]}
+    old = {"oauth-model-alias": aliases}
+    first = process.ensure_running(cfg, {}, extra=old)
+    proof = process.cold_route_proof(cfg, first.pid)
+    assert proof is not None
+    new = {"oauth": {"model-alias": aliases}}
+    assert process.ensure_running(cfg, {}, extra=new).rewritten
+    assert process.cold_route_proof(cfg, first.pid) == proof
+    assert process.ensure_running(cfg, {}, extra={}).rewritten
+    assert process.cold_route_proof(cfg, first.pid) is None
+
+
 def test_observable_prefix_change_and_unrelated_options_can_reload(
     cfg: Config,
     fake_gateway: FakeGateway,
@@ -245,6 +376,7 @@ def test_route_change_and_revert_cannot_restore_startup_proof(cfg: Config) -> No
     assert process.ensure_running(cfg, {}, extra=extra).pid == first.pid
     reset = json.loads(record.read_text(encoding="utf-8"))
     assert "routing_digest" not in reset
+    assert reset["instance_digest"] == data["instance_digest"]
     assert process.cold_route_proof(cfg, first.pid) is None
     assert process.ensure_running(cfg, {}, extra={}).pid == first.pid
     assert json.loads(record.read_text(encoding="utf-8")) == reset
@@ -256,6 +388,7 @@ def test_old_process_record_is_managed_but_never_backfilled(cfg: Config) -> None
     record = paths.gateway_pid_file()
     data = json.loads(record.read_text(encoding="utf-8"))
     del data["routing_digest"]
+    del data["instance_digest"]
     old = json.dumps(data)
     record.write_text(old, encoding="utf-8")
     assert process.ensure_running(cfg, {}).pid == first.pid
@@ -347,16 +480,103 @@ def test_binary_missing(write_config: WriteConfig, write_keys: WriteKeys) -> Non
     assert "claudex gateway install" in (caught.value.fix or "")
 
 
+def test_pidfd_unavailable_prevents_creation(
+    cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(_pid: int) -> int:
+        raise PermissionError
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(os, "pidfd_open", refused)
+        with pytest.raises(GatewayError, match="进程描述符"):
+            process.ensure_running(cfg, {})
+        assert not process.status(cfg).running
+    assert _start_pids(fake_gateway) == []
+
+
+def test_failed_handoff_reaps_gateway(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """描述符已发送、启动方未确认时，创建者负责回收。"""
+    received: list[int] = []
+    receive = process.socket.recv_fds
+
+    def abort(channel: process.socket.socket, size: int, count: int) -> None:
+        raw, descriptors, _, _ = receive(channel, size, count)
+        received.append(int(raw))
+        for fd in descriptors:
+            os.close(fd)
+        raise TimeoutError
+
+    monkeypatch.setattr(process.socket, "recv_fds", abort)
+    with pytest.raises(GatewayError, match="TimeoutError"):
+        process.ensure_running(cfg, {})
+    (pid,) = received
+    assert not _alive(pid)
+    assert not paths.gateway_pid_file().exists()
+
+
+def test_restart_rejects_changed_input_before_stopping(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = process.ensure_running(cfg, {})
+    record = paths.gateway_pid_file().read_bytes()
+    load = config.load_config
+
+    def change(path: Path) -> Config:
+        paths.gateway_extra_file().write_text("debug: true\n", encoding="utf-8")
+        return load(path)
+
+    monkeypatch.setattr(process, "load_config", change)
+    with pytest.raises(GatewayError, match="启动输入已变化"):
+        process.restart(cfg, {})
+    assert process.status(cfg).pid == original.pid
+    assert paths.gateway_pid_file().read_bytes() == record
+
+
+def test_record_failure_cleans_new_gateway(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created: list[int] = []
+
+    def fail(record: process._Record) -> None:
+        created.append(record.pid)
+        raise OSError
+
+    monkeypatch.setattr(process, "_write_record", fail)
+    with pytest.raises(GatewayError):
+        process.ensure_running(cfg, {})
+    (pid,) = created
+    assert not _alive(pid)
+    assert not paths.gateway_pid_file().exists()
+
+
+def test_instance_proof_changes_with_process_start(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = process.ensure_running(cfg, {})
+    assert process.cold_route_proof(cfg, running.pid) is not None
+    monkeypatch.setattr(process, "_start_ticks", lambda _pid: 1)
+    assert process.cold_route_proof(cfg, running.pid) is None
+
+
 def test_ready_timeout_kills_new_process(
-    cfg: Config, fake_gateway: FakeGateway
+    cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_gateway.set_data({"start_delay": 30})
+    created: list[int] = []
+    write = process._write_record
+
+    def observe(record: process._Record) -> None:
+        created.append(record.pid)
+        write(record)
+
+    monkeypatch.setattr(process, "_write_record", observe)
     with pytest.raises(GatewayError) as caught:
-        process.ensure_running(cfg, {}, ready_timeout=0.5)
+        process.ensure_running(cfg, {}, ready_timeout=0)
     assert str(paths.gateway_boot_log()) in (caught.value.fix or "")
-    pids = _start_pids(fake_gateway)
-    assert len(pids) == 1
-    assert not _alive(pids[0])
+    (pid,) = created
+    assert not _alive(pid)
     assert not paths.gateway_pid_file().exists()
 
 
@@ -365,7 +585,7 @@ def test_ready_does_not_retry_after_http_error(
 ) -> None:
     fake_gateway.set_data({"unhealthy": True})
     with pytest.raises(GatewayError, match="503"):
-        process.ensure_running(cfg, {}, ready_timeout=0.5)
+        process.ensure_running(cfg, {})
     requests = [e for e in fake_gateway.requests() if e.get("path") == "/v1/models"]
     assert len(requests) == 1
     (pid,) = _start_pids(fake_gateway)

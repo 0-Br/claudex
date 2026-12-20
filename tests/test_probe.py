@@ -4,7 +4,7 @@
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -280,6 +280,103 @@ def test_probe_requires_prefix_witness_when_target_id_is_always_present(
         assert _messages_for(fake_gateway, "model-a") == 0
 
 
+@pytest.mark.parametrize("later", ["oa/model-h", "model-b", None])
+def test_probe_waits_for_empty_registration(
+    cfg: Config, fake_gateway: FakeGateway, later: str | None
+) -> None:
+    endpoint = "/v8/management/credentials/models"
+    aliases = {"codex": [{"name": "model-a", "alias": "oa/model-h"}]}
+    paths.gateway_extra_file().write_text(
+        json.dumps({"oauth": {"model-alias": aliases}})
+    )
+    entry = credential("codex", "1", "fake@example.invalid")
+    fake_gateway.set_data(
+        {
+            "credentials": [entry],
+            "startup": {endpoint: [{"models": []}]},
+            "registrations": {str(entry["name"]): [later] if later else []},
+        }
+    )
+    (result,) = probe.probe(cfg, ["oa/model-h"])
+    requests = [event.get("path") for event in fake_gateway.requests()]
+    if later is None:
+        assert requests.count(endpoint) > 2
+    else:
+        assert requests.count(endpoint) == 2
+    if later == "model-b":
+        assert result.reply, result.error
+        before_probe = requests[: requests.index("/v1/messages")]
+        assert before_probe.count(endpoint) == 2
+    else:
+        assert (result.reply, _messages_for(fake_gateway, "oa/model-h")) == (False, 0)
+        assert ("冲突" if later else "无法核实") in (result.error or "")
+
+
+@pytest.mark.parametrize("response", [{"models": []}, {"error": "failed"}])
+def test_probe_distinguishes_empty_without_clues_from_failure(
+    cfg: Config, fake_gateway: FakeGateway, response: dict[str, object]
+) -> None:
+    endpoint = "/v8/management/credentials/models"
+    fake_gateway.set_data(
+        {
+            "credentials": [credential("codex", "1", "fake@example.invalid")],
+            "startup": {endpoint: [response]},
+        }
+    )
+    (result,) = probe.probe(cfg, ["oa/model-h"])
+    count = sum(e.get("path") == endpoint for e in fake_gateway.requests())
+    if "models" in response:
+        assert count > 1
+        assert _efforts_sent(fake_gateway, "oa/model-h") == ["low", "high"]
+        assert result.reply, result.error
+    else:
+        assert (count, result.reply, _messages_for(fake_gateway, "oa/model-h")) == (
+            1,
+            False,
+            0,
+        )
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_explicit_subscription_candidate_with_empty_registration(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    visible: bool,
+) -> None:
+    path = paths.config_file()
+    text = path.read_text().replace(
+        'type = "codex"', 'type = "codex"\nmodels = ["model-a", "oa/model-h"]'
+    )
+    path.write_text(text)
+    monkeypatch.setattr(process, "lineup_deadline", lambda *_args, **_kwargs: None)
+    entry = credential("codex", "1", "fake@example.invalid")
+    fake_gateway.set_data({"credentials": [entry] if visible else []})
+    (result,) = probe.probe(config.load_config(path), ["oa/model-h"])
+    assert result.reply is not visible
+    if visible:
+        assert "无法核实" in (result.error or "")
+        assert _messages_for(fake_gateway, "oa/model-h") == 0
+    del cfg
+
+
+def test_no_extra_wait_for_other_credential_of_proven_source(
+    cfg: Config, fake_gateway: FakeGateway
+) -> None:
+    endpoint = "/v8/management/credentials/models"
+    empty = credential("codex", "2", "empty@example.invalid")
+    fake_gateway.set_data(
+        {
+            "credentials": [credential("codex", "1", "user@example.invalid"), empty],
+            "registrations": {str(empty["name"]): []},
+            "definitions": {"codex": [definition("model-a")]},
+        }
+    )
+    (result,) = probe.probe(cfg, ["sub/model-a"])
+    assert result.reply, result.error
+    assert sum(e.get("path") == endpoint for e in fake_gateway.requests()) == 2
+
+
 def test_probe_checks_prefixed_registration_even_without_configured_subscription(
     cfg: Config,
     fake_gateway: FakeGateway,
@@ -469,6 +566,73 @@ def test_truncated_error_reply_recorded_and_rest_continue(
     assert other.reply is True
 
 
+@pytest.mark.parametrize("failure", [400, 401, 403, 429, 500, 503, "transport"])
+def test_uncertain_effort_never_produces_a_suggestion(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | str,
+) -> None:
+    send = GatewayClient.messages
+    attempts: list[object] = []
+
+    def fail_effort(
+        client: GatewayClient, body: Mapping[str, object]
+    ) -> tuple[int, str]:
+        if body["model"] == "model-a" and "output_config" in body:
+            attempts.append(body["output_config"])
+            if isinstance(failure, int):
+                return (
+                    failure,
+                    '{"error":{"type":"invalid_request_error","message":"opaque-marker"}}',
+                )
+            raise GatewayError("模拟传输失败")
+        return send(client, body)
+
+    monkeypatch.setattr(GatewayClient, "messages", fail_effort)
+    first, other = probe.probe(cfg, ["sub/model-a", "oa/model-h"])
+    assert first.reply
+    assert first.error is not None
+    assert "opaque-marker" not in first.error
+    assert not first.suggestion
+    assert attempts == [{"effort": "low"}]
+    assert _messages_for(fake_gateway, "model-a") == 2
+    assert other.reply
+
+
+def test_parameter_name_alone_is_not_a_capability_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = GatewayClient(1, "fake-client", "fake-management")
+    error = {
+        "type": "invalid_request_error",
+        "param": "tools",
+        "message": "max_tokens too small for tools",
+    }
+    monkeypatch.setattr(
+        client, "messages", lambda _body: (400, json.dumps({"error": error}))
+    )
+    with pytest.raises(GatewayError, match="无法判定"):
+        probe._accepted(client, {"tools": [probe.PROBE_TOOL]}, "tools")
+
+
+def test_cli_aborts_after_second_failure_without_reporting_first(
+    cfg: Config,
+    fake_gateway: FakeGateway,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    process.ensure_running(cfg, lineup.static_metadata(cfg))
+    monkeypatch.setattr(GatewayClient, "healthy", lambda _self: False)
+    assert cli.main(["probe", "sub/model-a", "oa/model-k", "oa/model-h"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "中止" in captured.err
+    assert _messages_for(fake_gateway, "model-a") > 1
+    assert _messages_for(fake_gateway, "oa/model-k") == 1
+    assert _messages_for(fake_gateway, "oa/model-h") == 0
+
+
 def test_unhealthy_gateway_aborts_batch(
     cfg: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,6 +663,7 @@ def test_reply_failure_skips_the_rest(cfg: Config) -> None:
     assert dict(result.efforts) == {}
     assert result.error is not None
     assert "500" in result.error
+    assert "boom" not in result.error
 
 
 def test_several_refs(cfg: Config) -> None:
