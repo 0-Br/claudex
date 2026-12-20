@@ -1,6 +1,6 @@
 # claudex
 
-claudex launches Claude Code through a local CLIProxyAPI gateway, so the models Claude Code requests by the names fable, opus, sonnet and haiku can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources and defines profiles; a profile names the model for each of the four levels and for the main session, plus the models to list in Claude Code's `/model` picker. claudex only uses models that accept at least 900,000 input tokens per request, generates the gateway configuration, starts the gateway when needed, remembers the main model you save in `/model` for each profile, and shows the effective reasoning effort, an estimated cost and subscription quota in the status line, with the Artificial Analysis intelligence index (as republished by OpenRouter) in the model list. claudex sessions share your normal Claude Code configuration (transcripts, rules, skills, subagents, hooks, plugins) and never write to your user settings. It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
+claudex launches Claude Code through a local CLIProxyAPI gateway, so the models Claude Code requests by the names fable, opus, sonnet and haiku can be served by backends you choose: subscription channels proxied by the gateway (Codex, Antigravity), OpenRouter, or any OpenAI- or Anthropic-compatible endpoint. One `claudex.toml` names the sources and defines profiles; a profile names the model for each of the four levels and for the main session, plus the models to list in Claude Code's `/model` picker. claudex only uses models that accept at least 900,000 input tokens per request, generates the gateway configuration, starts the gateway when needed, remembers the main model you save in `/model` for each profile, and shows the effective reasoning effort, an estimated cost and subscription quota in the status line, with the Artificial Analysis intelligence index (as republished by OpenRouter) in the model list. claudex shares your Claude Code transcripts, rules, skills, subagents, hooks and plugins without writing to your usual user settings file. Claude Code still saves project settings in the project directory. If you start in your home directory, saving a shared project rule can change your user settings (see Section 8). It is an unofficial personal project and is not affiliated with or endorsed by Anthropic, OpenAI, Google or OpenRouter. Routing a subscription through a gateway may conflict with the providers' terms of service, so use it at your own risk. The rest of this document is in Chinese.
 
 ## 1. 这是什么
 
@@ -12,7 +12,7 @@ claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回
 - claudex 只使用一次请求最多能送入不少于 900000 token 输入的模型，不足或无法取得的模型不可用（第 5.3 节）。压缩由您在 Claude Code 里自己控制，claudex 不为模型设置压缩窗口。
 - 后端不支持所选的推理档位时，按固定的规则换成不超过所选档位的最高一档，并在状态栏里显示实际使用的档位。
 - 状态栏显示按 OpenRouter 标价折算的参考费用与订阅来源的额度；`/model` 与 `claudex models` 显示 Artificial Analysis 的智能指数，取自 OpenRouter 的目录，只作参考。
-- 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、`CLAUDE.md` 与规则、skill、subagent、hook、插件都是同一份；claudex 不改写您的用户设置。
+- 会话与您平时直接运行的 `claude` 共用同一份 Claude 配置：会话记录、`CLAUDE.md` 与规则、skill、subagent、hook、插件都是同一份。claudex 启动器不改写您的用户设置。Claude Code 仍按项目目录保存项目设置。从主目录启动时，保存到共享项目设置的规则可能写入您的用户设置文件（第 8 节）。
 
 本项目处在 0.x 阶段：配置的格式、命令与文件的布局可能在任何一次发布里改变，不承诺向后兼容。
 
@@ -51,7 +51,7 @@ claudex gateway install      # 下载最新的正式发布，核对校验和，�
 
 ## 4. 一个最小的例子
 
-假设您有一个 OpenRouter 的 key，想让四个级别都使用 OpenRouter 上的两个模型。`~/.config/claudex/claudex.toml` 写成：
+假设您已按第 3 节初始化 claudex 并安装网关，希望使用 OpenRouter 上的两个模型。以下是 `~/.config/claudex/claudex.toml` 的完整示例。`vendor/model-c` 和 `vendor/model-d` 都是占位值，请在启动前换成实际的模型 id。
 
 ```toml
 [sources.or]
@@ -66,14 +66,22 @@ sonnet = "or/vendor/model-c"
 haiku = "or/vendor/model-c"
 ```
 
-主会话、fable 级别与 opus 级别使用 `model-d`，sonnet 级别与 haiku 级别使用 `model-c`。只有一个 profile 时，这个 profile 就是默认的 profile；没有写 `menu`，`/model` 里只列出这两个模型。两个模型的上下文由 claudex 从 OpenRouter 的目录取得，都要达到第 5.3 节的约定才能使用。
-
-写入 key，然后启动：
+保存示例后，先为来源 `or` 写入 OpenRouter 的 key，再查询上游的模型 id。下面的 `key.txt` 指您保管的、只含一行 key 的文件，请替换为实际路径。若已为 `or` 写入 key，请跳过第一条命令。
 
 ```bash
-claudex key set or < key.txt   # 从标准输入读入，key 不进入命令行
-claudex                        # 启动一个 Claude Code 会话
+claudex key set or < key.txt
+claudex models or --upstream
 ```
+
+`--upstream` 只列出上游的模型 id。请从中选择两个输入上限均不少于 900000 token 的模型（总窗口与输入上限的区别见第 5.3 节）。在 `models` 列表里填入两个完整的上游 id，再替换 `main`、`fable`、`opus`、`sonnet`、`haiku` 中对应的占位值，保留这五处的 `or/` 前缀。
+
+```bash
+claudex models or --refresh --json
+```
+
+请在 `models` 中找到两个 `ref`，检查 `input_limit` 是否都不小于 900000，`usable` 是否都为 `true`。`gateway` 为 `not_running` 时，清单只列候选模型，启动时还会核对网关的实际登记。如果缺少记录或模型不可用，请检查模型 id 与目录条目（第 5.3 节）。若网关已在运行，`--refresh` 不会将新配置写入网关，配置同步的时机与影响见第 12 节。
+
+确认后运行 `claudex`。首次启动时，提示应显示 profile `daily`，主模型是您填入 `main` 的模型。在 Claude Code 中输入 `/model`，应能看到所选的两个模型。
 
 ## 5. 配置
 

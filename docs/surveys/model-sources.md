@@ -27,7 +27,7 @@ claudex 的来源分为两类：订阅来源（Codex、Antigravity）经网关�
 
 最重要的几处判断：
 
-1. Codex 型号的上下文有三层读数，互不相同：OpenAI 模型页给出总窗口 1,050,000、最大输入 922,000；网关的模型定义照搬上游注册表的 272000、500000 等较小的值；Codex CLI 的缺省窗口又是另一组。经 Codex 订阅通道的实测里，约 87.6 万 token 的输入被接受，所以订阅通道上的输入上限按模型页的 922,000 计是成立的，网关定义的值偏小（§3.1“Codex”）。
+1. OpenAI 模型页的规格、网关模型定义中的窗口与 Codex CLI 的默认窗口各有不同的含义。订阅通道的三次实测中，最长一次输入约 87.6 万 token。仅凭这些读数，无法确认三个受测型号经订阅通道是否达到 90 万 token 的输入门槛，也不能将部分模型页标明的 922000 token 当作订阅通道的实测上限（§3.1“Codex”）。
 2. Antigravity 的模型 id 是 Google 给出的固定清单，id 里的 `-high`、`-low` 是名字的一部分，不固定思考档位；上游注册表会删去旧 id，删去之后网关里就没有这个模型（§3.2“Antigravity”）。
 3. “接受”一个档位只表示上游不拒绝这个参数。经网关时，GPT-5.6 Sol 在一道排程题上 `high` 的 thinking token 只比 `low` 多约三成、区间重叠，其余后端的档位差异更明显（§4.6“经网关时各档位的实测差异”）。
 4. Codex 的 Fast 是 Responses 请求顶层的 `service_tier: "priority"`，只对落到 Codex 后端的请求有效，响应里没有可见的确认信号。GPT-6.2 Sol 不在官方 2026-11-08 的 Fast 名单上，2026-12-05 的交替测速里却明显提速；Antigravity 的执行器没有服务档字段，没有对应 Fast 的档位（§5“Codex 的 Fast 与其他来源的服务档”）。
@@ -68,7 +68,7 @@ DeepSeek 提供 Anthropic 兼容端点 `https://api.deepseek.com/anthropic`。�
 
 `/v1/chat/completions` 与 `/v1/messages` 并存，共用同一鉴权层，两条协议各发送一次带工具声明的请求，都成功：OpenAI 路径返回正确的 `tool_calls`，流式同样正确；Anthropic 路径直接返回 `thinking`、`text`、`tool_use` 三种内容块（实测，2026-09-01；来源 13）。两条路径控制推理档位的方式不同，OpenAI 路径更可预测，见 §4.5“并行智算云”。
 
-平台的 `/v1/models` 与模型广场不同步，上架新模型之后接口可能暂时不列出它；调用方没有某个模型的访问权时，请求返回 403 `team_model_access_denied`。访问权开通之后，经网关的请求要等 403 引起的冷却过去才会再发往上游：冷却期内重探得 503，冷却过期之后带工具定义的探针返回 200，`/v1/models` 随之列出这个模型（实测，2026-09-14；来源 13）。
+平台的 `/v1/models` 与模型广场可能不同步，新上架的模型可能暂时不在接口清单里。一次探测中，上游因模型访问受限返回 403 `team_model_access_denied`，网关随后进入冷却。冷却期间再次探测得到 503，冷却结束后带工具定义的请求返回 200，`/v1/models` 也列出了该模型（实测，2026 年 9 月；来源 13）。因此，仅凭冷却期间的 503 无法判断上游是否仍拒绝访问。
 
 北龙超云的接口 `llmapi.blsc.cn` 与并行智算云是同一套服务、不同的运营主体：两个域名指向同一组服务器，不带 key 的 `/v1/models` 应答一字不差（401、LiteLLM 的错误格式），TLS 证书分属两个主体（实测，2026-12-05；来源 13）。公开资料写北龙超云由中科北龙、长城伟业与并行科技共同发起，是北京超算的运营主体（转述，2026-12-05；来源 13）。所以北龙超云的接口特点按并行智算云的读数理解，两边的 key 与账户分开。
 
@@ -96,7 +96,7 @@ Codex 模型页在 2026-12-03 推荐的是 GPT-6.2 的两款，原文“For dema
 
 | 来源 | GPT-6.2 Astra | GPT-6.2 Sol | GPT-6 Astra、GPT-6 Sol、GPT-6.1 Sol、GPT-6 Luna、GPT-6 Chat Thinking | GPT-6.1 Terra | GPT-5.6 三款 |
 | --- | --- | --- | --- | --- | --- |
-| OpenAI 模型页 | 总窗口 1,050,000，最大输入 922,000，最大输出 128,000 | 同左 | 同左（Chat Thinking 不在模型页上） | 同左 | 同左 |
+| OpenAI 模型页 | 未逐款取得 | 未逐款取得 | 总窗口 1050000，最大输入 922000，最大输出 128000（不含模型页未列出的 Chat Thinking） | 总窗口 1050000，最大输入 922000，最大输出 128000 | 总窗口 1050000，最大输入 922000，最大输出 128000 |
 | 上游注册表 codex-plus 与 codex-team 节 | 272000 | 500000 | 272000 | 500000 | 372000 |
 | 上游注册表 codex-pro 节 | 272000 | 500000 | 272000 | 500000 | 921000 |
 
@@ -104,7 +104,9 @@ Codex 模型页在 2026-12-03 推荐的是 GPT-6.2 的两款，原文“For dema
 
 网关的模型定义取注册表的哪一节，与凭据所属的计划是否有关，未核实：一次读数里网关定义给出的 GPT-5.6 三款是 921000（实测与源码，2026-11-08，CLIProxyAPI 7.3.20；来源 4、5），缺少网关一侧选节的源码读数，可以阅读 CLIProxyAPI 的源码查证。Codex CLI 内置目录的 272000、500000 与 872000 是客户端的窗口，不是模型的上限（实测，2026-11-08；来源 6）。
 
-**订阅通道上的输入上限**。经 Codex 订阅通道（以 ChatGPT 登录的 OAuth）的三次大请求里，GPT-6 Luna 约 87.6 万 token、GPT-6.2 Sol 约 39.8 万 token、GPT-6.2 Astra 约 29.9 万 token 的输入都返回 200；每次在输入开头放一个暗号、末尾请模型复述，三次都答对，说明输入没有被截断（实测，2026-12-05，CLIProxyAPI 8.1.8；来源 7）。由此，订阅通道接受的输入超过网关定义的 272000 与 500000，按模型页的最大输入 922,000 计成立；三款里只有 Luna 的一次接近这个值，其余两款在 50 万以上的长度没有逐款验证。
+**订阅通道实测的输入长度**。经 Codex 订阅通道（以 ChatGPT 登录的 OAuth）向三个型号各发送一次请求。GPT-6 Luna 的输入约为 87.6 万 token，GPT-6.2 Sol 约为 39.8 万 token，GPT-6.2 Astra 约为 29.9 万 token。三次请求都返回 HTTP 200，模型都按末尾的要求复述了输入开头的标记（实测，2026-12-05，CLIProxyAPI 8.1.8；来源 7）。
+
+这些结果只给出了各型号当次接受的请求长度，不能证明输入中间的内容完整保留。Luna 和 Astra 的样本超过了表中各自的注册表读数，Sol 的样本未达到其注册表读数。三个样本均不足 900000 token。订阅通道能否接受 900000 或 922000 token 的输入尚未核实，需要对应型号和订阅通道的明确规格或相应长度的直接验证。
 
 **Codex 客户端目录**。Codex CLI 从服务端取回的模型目录对各型号的描述如下（实测，2026-11-08，`client_version` 0.167.0；来源 6）；十个型号都带有 `available_access_programs: {"cyber": ["standard"]}`。<!-- punct-ok: 字段值的字面 -->
 
@@ -404,7 +406,7 @@ prompt caching 文档写，带缓存的请求之后，后续请求被固定在�
 - GLM 5.3 Flash 的顶层价，2026-09-05、2026-09-20、2026-09-24 分别是 0.075／0.25、0.09／0.30（缓存读 0.018）、0.15／0.50（最后一次等于 CoreWeave，而端点列表的首行是 DeepInfra 的 0.075）；2026-10-05 是 0.15／0.50（缓存读 0.03），与 Together、Fireworks、Z.AI 等十几家端点同价，当天端点视图三十三行里按输入价最低的是 Relace 的 0.035／0.50，DeepInfra 仍是 0.075／0.25；2026-11-09 是 0.0335／0.083，等于按输入价最便宜的 Relace。
 - DeepSeek V4.1 Flash 的顶层价，2026-09-20 是 0.15／0.60（缓存读 0.003），2026-09-24 是 0.10／0.50（等于 OpenInference 与 Relace），2026-10-05 是 0.30／1.20（缓存读 0.006，与 Baidu、Together、SiliconFlow、Parasail、Fireworks 同价），当天端点视图三十行里按输入价最低的是 Relace 的 0.003／2.40，Alibaba 在 15:50 UTC 是 0.15／0.60；2026-11-09 是 0.051／0.567，等于 Wafer 的 `wafer/us`，按输入价排第五。
 - Gemini 3.8 Flash 的顶层价，2026-09-24 至 2026-10-05 是 0.75／3.75，2026-11-09 是 0.825／4.125，等于 Google Vertex 的 `google-vertex/us` 区域端点，高于同一模型的普通端点 0.75／3.75。
-- Alibaba 的 DeepSeek Flash 端点价在 2026-09-24 当天 02:21 与 11:03 之间由 0.15／0.60 涨到 0.30／1.20。
+- 2026-09-24 两次读取端点视图时，Alibaba 的 DeepSeek Flash 端点价从 0.15／0.60 涨到 0.30／1.20。
 
 顶层视图的代表价取自哪家端点，未核实：官方没有写 top provider 的选法，几次对照里代表价有时等于最便宜的端点，有时等于某家中间价位或区域的端点，从价格上分不出规则；同一时刻对照两个视图，才能知道代表价落在哪家。所以目录里的单价与请求所落端点的单价可能相差一倍以上。按输入价与按输出价排出的最低价端点可以不是同一家（2026-11-09 的实例见 §9.2“`:floor` 落到的端点的单价”）。
 
@@ -630,7 +632,7 @@ GPT-5.6 Sol 的模型页在 2026-12-07 同样给出 5／0.5／30，并写“Prom
 10. 官方文档：OpenRouter 公开目录 `curl -sS https://openrouter.ai/api/v1/models`（`jq` 取条数与各 slug 的 `pricing`、`pricing.overrides`、`context_length`、`top_provider`、`reasoning.supported_efforts`、`supported_parameters`、`expiration_date`、`architecture.input_modalities`），端点视图 `https://openrouter.ai/api/v1/models/<slug>/endpoints` 与 `https://openrouter.ai/api/v1/endpoints/zdr`；顶层价 2026-09-05、2026-09-20；2026-09-24 读取，2026-10-05 重读；2026-11-08、2026-11-09（08:15 UTC 前后）、2026-12-03 与 2026-12-05。
 11. 官方文档：`https://api-docs.deepseek.com/quick_start/pricing.md`、`https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md`、`https://api-docs.deepseek.com/updates.md`、`https://api-docs.deepseek.com/guides/kv_cache.md`，2026-11-08 至 2026-11-09；早先的读数 2026-09-24 与 2026-10-05；定价页以网页抓取工具重读（转述），2026-12-03。
 12. 实测：直连 DeepSeek 的 `GET https://api.deepseek.com/models`，只输出型号的字段；对 Anthropic 兼容端点的 `GET https://api.deepseek.com/anthropic/v1/models`（HTTP 404）；2026-11-08。
-13. 实测：并行智算云 `llmapi.paratera.com` 的端点指纹、双协议往返、七个模型的 `reasoning_effort` 穷举与 Anthropic 路径的 `budget_tokens` 读数，2026-09-01；访问权开通前后的探测，2026-09-14；不带 key 的 `curl -sS -m 20` 三条（`GET https://llmapi.paratera.com/v1/models`、`POST` 同一路径与一个不存在的路径）与 `/v1/models` 的 id 清单，2026-11-08；`llmapi.blsc.cn` 与 `llmapi.paratera.com` 的公共 DNS 解析、不带 key 的 `/v1/models` 应答与证书，北龙超云 `/v1/models` 的 id 清单，以及北龙超云发起方的公开资料（转述），2026-12-05。
+13. 实测：并行智算云 `llmapi.paratera.com` 的端点指纹、双协议往返、七个模型的 `reasoning_effort` 穷举与 Anthropic 路径的 `budget_tokens` 读数，2026-09-01；上游返回 403 后网关冷却期间与冷却结束后的探测，2026 年 9 月；不带 key 的 `curl -sS -m 20` 三条（`GET https://llmapi.paratera.com/v1/models`、`POST` 同一路径与一个不存在的路径）与 `/v1/models` 的 id 清单，2026-11-08；`llmapi.blsc.cn` 与 `llmapi.paratera.com` 的公共 DNS 解析、不带 key 的 `/v1/models` 应答与证书，北龙超云 `/v1/models` 的 id 清单，以及北龙超云发起方的公开资料（转述），2026-12-05。
 14. 官方文档：并行智算云模型广场详情页的文字（需登录，页面文字由项目负责人提供），2026-09-14。
 15. 实测：经网关的逐档采样（Codex gpt-5.6-sol 与 gpt-5.6-luna、OpenRouter 与并行智算云的 GLM、Antigravity `gemini-3.8-flash-high`），CLIProxyAPI 7.3.16，2026-09-24；DeepSeek 声明 `thinking.levels` 前后的逐档采样与 Antigravity 自造档位名的 400，2026-08-22；OpenRouter 四条 `:floor` 路由逐档 19 次请求，2026-09-03；`claudex probe` 对十款 Codex 模型的探测，claudex 0.5.0，CLIProxyAPI 8.1.8，2026-12-06。
 16. 源码：CLIProxyAPI 7.3.16（`c404af96`）的 thinking 链路，2026-09-24；`v7.3.16...v7.3.20` 的 compare 补丁里 `internal/thinking/apply.go` 的改动，2026-10-02。
@@ -644,7 +646,7 @@ GPT-5.6 Sol 的模型页在 2026-12-07 同样给出 5／0.5／30，并写“Prom
 24. 官方文档：OpenAI API 定价页 `curl -sSL https://developers.openai.com/api/docs/pricing.md`，2026-11-09；以网页抓取工具读 Standard 表的 GPT-6.2 两行，2026-11-23；以网页抓取工具读 `https://platform.openai.com/docs/pricing`（301 跳转到 `https://developers.openai.com/api/docs/pricing`）的 Standard 表与促销、Ultrafast 的句子，以及 `https://developers.openai.com/api/docs/pricing.md` 的摘要，2026-12-07；以网页抓取工具读 `https://developers.openai.com/api/docs/models/gpt-5.6-sol` 的计价句子、单价与上限，2026-12-07；早先的读数 2026-09-24 与 2026-10-06。
 25. 官方文档：`curl -sSL https://developers.openai.com/api/docs/guides/prompt-caching.md`，2026-11-08 读取，2026-11-09 重读。
 26. 官方文档：`https://openrouter.ai/docs/guides/routing/model-variants/floor.md`、`https://openrouter.ai/docs/guides/routing/provider-selection.md`、`https://openrouter.ai/docs/guides/overview/models.md`、`https://openrouter.ai/docs/guides/best-practices/prompt-caching.md`，2026-11-09（prompt-caching 一页 2026-11-08 另读）；早先的读数 2026-09-24，2026-10-05 重读（只按句子检索）。
-27. 实测：经网关与 OpenRouter 直连的 20 条最小真实请求（2026-09-24 02:23 至 02:36）与 8 条 `GET /api/v1/generation?id=` 查询，另一次独立的复查核对了其中 7 条 generation 记录并于 11:03 重取端点视图，2026-09-24；按带冒号的 id 写的四个级别经网关的在线探测与 `-p` 冒烟，2026-09-28。
+27. 实测：经网关与直连 OpenRouter 两条路径共发送 20 条最小请求，另有 8 条 `GET /api/v1/generation?id=` 查询。独立复查时核对了其中 7 条 generation 记录，并重新读取端点视图，2026-09-24；按带冒号的 id 写的四个级别经网关的在线探测与 `-p` 冒烟，2026-09-28。
 28. 转述：OpenRouter 模型页 `https://openrouter.ai/<slug>` 内嵌数据里逐端点的 `dataPolicy`，并与端点视图的 `provider_name` 对照，2026-11-08。
 29. 官方文档：`https://ai.google.dev/gemini-api/docs/caching.md` 与 `https://ai.google.dev/gemini-api/docs/caching.md?generate-content=true`，2026-11-08。
 30. 源码：claudex 0.5.1 的 `src/claudex/lineup.py`（`_parse_price`、`_catalog_from_cache`、`RESERVE_DEFAULT`）与 `src/claudex/statusline.py`（`_response_cost`），以及 README 第 5.3、7 节，2026-12-07。
