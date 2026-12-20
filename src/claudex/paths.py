@@ -30,7 +30,7 @@ def _root(env: str, xdg: str | None, default: str) -> Path:
     """按“自己的变量、XDG 变量下的 claudex、主目录下的缺省”的次序取一个根。"""
     own = os.environ.get(env)
     if own:
-        return Path(own)
+        return Path(own).absolute()
     if xdg is not None:
         base = os.environ.get(xdg)
         if base and Path(base).is_absolute():

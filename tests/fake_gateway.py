@@ -35,7 +35,8 @@
   `startup`（请求路径到 JSON 对象列表；鉴权通过且未被 `unhealthy` 拒绝时按路径
   依次返回 HTTP 200 和一个对象，耗尽后走常规应答；进度保存在子进程内）。
 - 配置文件旁边的 `fake-gateway-requests.jsonl` 每行记一个事件：启动时记 `event`、
-  `pid`、`argv`、`cwd`、`writable_path`、`umask`；每个请求记 `method`、`path`、
+  `pid`、`start_ticks`、`argv`、`cwd`、`writable_path`、`umask`；每个请求记
+  `method`、`path`、
   `auth`（`client`、`management` 或 `none`）与 JSON 请求体，不记请求头的值；
   `/v1/messages` 另记 `anthropic-version` 请求头的取值（协议版本，不是凭据）。
 
@@ -645,6 +646,9 @@ def main(argv: list[str]) -> None:
         {
             "event": "start",
             "pid": os.getpid(),
+            "start_ticks": int(
+                Path("/proc/self/stat").read_bytes().rsplit(b")", 1)[1].split()[19]
+            ),
             "argv": argv,
             "cwd": str(Path.cwd()),
             "writable_path": writable,
@@ -669,6 +673,9 @@ def main(argv: list[str]) -> None:
     except OSError as error:
         sys.stderr.write(f"fake gateway: listen on {host}:{port} failed: {error}\n")
         os._exit(1)
+    if port == 0:
+        sys.stdout.write(f"{server.server_port}\n")
+        sys.stdout.flush()
     threading.Thread(target=gateway.watch, daemon=True).start()
     try:
         server.serve_forever()

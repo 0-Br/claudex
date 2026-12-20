@@ -745,6 +745,22 @@ def test_gateway_not_running_is_info(ready: Path) -> None:
     assert "info" in _levels(findings, "网关")
 
 
+def test_fix_rechecks_process_record_after_query(
+    ready: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """诊断观察到无进程的旧快照后，启动方已经写好有效的记录。"""
+    current = load_config(ready)
+    process.ensure_running(current, {})
+    record = paths.gateway_pid_file()
+    original = record.read_bytes()
+    stale = process.Status(False, None, current.port, None, None, None, False)
+    monkeypatch.setattr(process, "query_status", lambda _config: (stale, None))
+    findings = _run(ready, fix=True)
+    assert record.exists()
+    assert record.read_bytes() == original
+    assert "已删除残留" not in _text(findings)
+
+
 def test_stale_process_record_removed(ready: Path) -> None:
     process.stop(load_config(ready))
     paths.gateway_pid_file().write_text(json.dumps({"pid": 1, "port": 1}), "utf-8")

@@ -7,8 +7,8 @@
 正在运行的网关的端口与配置不同时报错，不替使用者结束它，因为结束网关会切断正在
 经网关工作的会话。
 
-网关经一个中间进程两次派生：中间进程启动网关、写出它的进程号之后立即退出并被
-等待，网关于是脱离 claudex 的进程树，由系统收养。这样 claudex 之后 `exec claude`
+网关经一个中间进程两次派生：创建者交出进程描述符、收到确认后退出并被等待，
+网关于是脱离 claudex 的进程树，由系统收养。这样 claudex 之后 `exec claude`
 时网关不成为 `claude` 的子进程，网关退出时不会挂在会话下成为僵尸进程。
 
 身份的核对：进程记录里的进程仍在，可执行文件与记录里启动时“网关的链接”所指的
@@ -21,22 +21,25 @@
 """
 
 import fcntl
+import hashlib
 import json
 import os
+import select
 import signal
+import socket
 import subprocess
 import sys
 import time
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from pathlib import Path
 
 from claudex import keys, paths
-from claudex.config import Config, GatewayRoutes, read_gateway_routes
+from claudex.config import Config, GatewayRoutes, load_config, read_gateway_routes
 from claudex.gateway.client import GatewayClient
-from claudex.gateway.render import SyncResult, sync
+from claudex.gateway.render import RenderResult, SyncResult, apply_config, render
 from claudex.lineup import StaticMeta
 from claudex.output import GatewayError, KeyFileError
 
@@ -49,22 +52,34 @@ SPAWN_UMASK = 0o077
 RECORD_FILE_MODE = 0o600
 # 可执行文件被删去之后，`/proc/<pid>/exe` 的链接目标末尾带的后缀
 DELETED_SUFFIX = " (deleted)"
-# 中间进程：以独立的会话启动网关，输出追加到启动日志，写出网关的进程号之后退出，
-# 不等待网关；参数依次是网关的二进制、生成的配置、启动日志
+# 创建者在移交描述符前不回收子进程，内核不能把这个 PID 分配给另一个实例。
 _LAUNCHER = """\
+import os
+import signal
+import socket
 import subprocess
 import sys
 
-binary, config_file, log_file = sys.argv[1:4]
-with open(log_file, "ab") as log:
-    gateway = subprocess.Popen(
-        [binary, "-config", config_file],
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-sys.stdout.write(str(gateway.pid))
+binary, config_file, channel, timeout = sys.argv[1:]
+with socket.socket(fileno=int(channel)) as link:
+    link.settimeout(float(timeout))
+    gateway = subprocess.Popen([binary, "-config", config_file], start_new_session=True)
+    try:
+        handle = os.pidfd_open(gateway.pid)
+    except OSError:
+        # 尚未回收的直接子进程不会被复用，交接失败仍由创建者负责。
+        gateway.kill()
+        gateway.wait(timeout=float(timeout))
+        raise
+    accepted = False
+    try:
+        socket.send_fds(link, [str(gateway.pid).encode()], [handle])
+        accepted = link.recv(1) == b"1"
+    finally:
+        if not accepted and gateway.poll() is None:
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+            gateway.wait(timeout=float(timeout))
+        os.close(handle)
 """
 
 
@@ -223,18 +238,56 @@ def find_untracked() -> int | None:
     return None
 
 
-def _terminate(pid: int, timeout: float) -> bool:
-    """发出终止信号并等待退出；超时之后返回 False。"""
+def _open_handle(pid: int) -> int:
+    """取得实例的控制权；查询不需要系统提供这项能力。"""
     try:
-        os.kill(pid, signal.SIGTERM)
+        return os.pidfd_open(pid)
     except ProcessLookupError:
+        raise
+    except (AttributeError, OSError) as error:
+        raise GatewayError(
+            "无法取得网关进程描述符",
+            "请确认 Linux 内核支持 pidfd_open 且当前环境允许使用",
+        ) from error
+
+
+def _signal(handle: int, sig: int) -> None:
+    """只向已绑定的实例发信号，实例已退出时无需再处理。"""
+    try:
+        signal.pidfd_send_signal(handle, sig)
+    except ProcessLookupError:
+        return
+    except (AttributeError, OSError) as error:
+        raise GatewayError(
+            "无法通过进程描述符发送信号，未能确认网关退出",
+            "请确认当前环境允许使用 pidfd_send_signal",
+        ) from error
+
+
+def _terminate(handle: int, timeout: float, *, force: bool = False) -> bool:
+    """等待描述符可读即表示退出；只对本次新建且启动失败的实例升级信号。"""
+    events = select.poll()
+    events.register(handle, select.POLLIN)
+    _signal(handle, signal.SIGTERM)
+    if events.poll(timeout * 1000):
         return True
-    deadline = time.monotonic() + timeout
-    while _alive(pid):
-        if time.monotonic() >= deadline:
+    if not force:
+        return False
+    _signal(handle, signal.SIGKILL)
+    return bool(events.poll(timeout * 1000))
+
+
+def remove_stale_record() -> bool:
+    """与启动串行，不能根据早先的诊断结果删除刚写入的进程记录。"""
+    with _locked(LOCK_TIMEOUT):
+        record = _read_record()
+        if record is not None and _is_gateway(record):
             return False
-        time.sleep(POLL_SECONDS)
-    return True
+        try:
+            paths.gateway_pid_file().unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 # -----------------------------------------------------------------------------
@@ -266,58 +319,124 @@ def _locked(timeout: float) -> Generator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _spawn(binary: Path) -> int:
-    """经中间进程启动网关，返回网关的进程号。
+def _check_control() -> None:
+    """在创建进程或重启之前，用本进程和零信号核实系统支持。"""
+    handle = _open_handle(os.getpid())
+    try:
+        _signal(handle, 0)
+    finally:
+        os.close(handle)
 
-    `binary` 是进程记录里写下的版本文件；直接执行它而不经网关的链接，启动与记录
-    之间链接被改指时，运行的仍是记录里的那一个版本。中间进程以状态目录为当前
-    目录、`umask 077`、带 `WRITABLE_PATH` 的环境运行，这些都传给它启动的网关。
-    启动日志在这里以 0600 建立并截断，中间进程以追加的方式写入。
-    """
+
+@contextmanager
+def _spawn(binary: Path) -> Generator[int]:
+    """移交成功后，写记录或等待就绪失败都只回收本次创建的实例。"""
     state = paths.ensure_private_dir(paths.state_dir())
     log = paths.gateway_boot_log()
-    os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, RECORD_FILE_MODE))
+    handle = None
+    ready = False
     try:
-        launched = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                _LAUNCHER,
-                str(binary),
-                str(paths.gateway_config_file()),
-                str(log),
-            ],
-            cwd=state,
-            env={**os.environ, "WRITABLE_PATH": str(state)},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            umask=SPAWN_UMASK,
-            timeout=SPAWN_TIMEOUT,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
+        receiver, sender = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with (
+            receiver,
+            sender,
+            os.fdopen(
+                os.open(
+                    log,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND,
+                    RECORD_FILE_MODE,
+                ),
+                "ab",
+            ) as stream,
+        ):
+            receiver.settimeout(SPAWN_TIMEOUT)
+            launcher = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _LAUNCHER,
+                    str(binary),
+                    str(paths.gateway_config_file()),
+                    str(sender.fileno()),
+                    str(SPAWN_TIMEOUT),
+                ],
+                pass_fds=(sender.fileno(),),
+                cwd=state,
+                env={**os.environ, "WRITABLE_PATH": str(state)},
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                umask=SPAWN_UMASK,
+            )
+            sender.close()
+            try:
+                raw, descriptors, _, _ = socket.recv_fds(receiver, 32, 1)
+                if not descriptors:
+                    raise GatewayError(
+                        "启动网关失败，未取得进程描述符", f"查看启动日志 {log}"
+                    )
+                handle = descriptors[0]
+                os.set_inheritable(handle, False)
+                pid = int(raw)
+                receiver.sendall(b"1")
+            finally:
+                receiver.close()
+                try:
+                    code = launcher.wait(timeout=SPAWN_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    launcher.kill()
+                    launcher.wait(timeout=STOP_TIMEOUT)
+                    raise GatewayError(
+                        "启动网关的中间进程未按时退出", f"查看启动日志 {log}"
+                    ) from None
+            if code:
+                raise GatewayError("启动网关的中间进程异常退出", f"查看启动日志 {log}")
+        exited = select.poll()
+        exited.register(handle, select.POLLIN)
+        if exited.poll(0):
+            raise _not_ready(READY_TIMEOUT)
+        yield pid
+        if exited.poll(0):
+            raise GatewayError("新启动的网关在就绪检查期间退出", f"查看启动日志 {log}")
+        ready = True
+    except OSError as error:
         raise GatewayError(
-            f"启动网关的中间进程未在 {SPAWN_TIMEOUT:g} 秒内结束",
-            f"查看启动日志 {log}",
-        ) from None
-    output = launched.stdout.strip()
-    if launched.returncode != 0 or not output.isdigit():
-        detail = launched.stderr.strip().splitlines()[-1:] or ["无输出"]
-        raise GatewayError(
-            f"启动网关失败：{detail[0]}",
-            f"查看启动日志 {log}",
-        )
-    return int(output)
+            f"网关启动或记录失败：{type(error).__name__}", f"查看启动日志 {log}"
+        ) from error
+    finally:
+        if handle is not None:
+            try:
+                if not ready and not _terminate(handle, STOP_TIMEOUT, force=True):
+                    raise GatewayError("启动失败，未能确认新网关已退出")
+            finally:
+                os.close(handle)
+
+
+def _start_ticks(pid: int) -> int:
+    """内核启动以来的时钟滴答数；进程名可能带空格或括号。"""
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+    return int(stat.rsplit(b")", 1)[1].split()[19])
+
+
+def _instance_digest(routes: GatewayRoutes, pid: int) -> str | None:
+    """同一 PID 和配置在重新启动后不再证明旧路由。"""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
+        ticks = _start_ticks(pid)
+    except (OSError, IndexError, ValueError):
+        return None
+    if not boot or ticks < 0:
+        return None
+    return hashlib.sha256(
+        boot + f":{pid}:{ticks}:{routes.routing_digest()}".encode()
+    ).hexdigest()
 
 
 def _started_at(pid: int) -> float | None:
     """用内核的进程启动时间换算单调时钟的起点；无法确认时不推算。"""
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        # comm 可能自带空格或括号，最后一个右括号之后从第 3 字段开始。
-        start_ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        start_ticks = _start_ticks(pid)
         ticks_per_second = os.sysconf("SC_CLK_TCK")
         if start_ticks < 0 or ticks_per_second <= 0:
             return None
@@ -378,14 +497,15 @@ def _require_binary() -> Path:
             f"网关的二进制 {link} 不存在",
             "运行 claudex gateway install 安装网关",
         )
-    return link
+    binary = _linked_binary(link)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise GatewayError("网关的二进制不可执行，请检查安装文件与权限")
+    return binary
 
 
 def _sync_locked(
     config: Config,
-    metadata: Mapping[str, StaticMeta],
-    *,
-    extra: Mapping[str, object] | None,
+    prepared: RenderResult,
 ) -> tuple[SyncResult, _Record | None, GatewayClient, int | None]:
     """持锁识别运行中的网关，统一执行写入前的来源核对。"""
     record = _read_record()
@@ -398,7 +518,7 @@ def _sync_locked(
             "运行 claudex gateway restart，以新的端口重新启动网关；"
             "重启会中断正在经网关通信的会话",
         )
-    client = _client(config)
+    client = prepared.client(config.port)
     code = client.models_status() if record is None else None
     if code not in (None, HTTPStatus.OK):
         raise GatewayError(
@@ -416,10 +536,9 @@ def _sync_locked(
         if record is not None and record.routing_digest is not None:
             _write_record(replace(record, routing_digest=None))
 
-    result = sync(
+    result = apply_config(
         config,
-        metadata,
-        extra=extra,
+        prepared,
         live_client=client if record is not None or code is not None else None,
         before_route_change=invalidate_route_proof,
     )
@@ -429,7 +548,7 @@ def _sync_locked(
 def sync_config(config: Config, metadata: Mapping[str, StaticMeta]) -> SyncResult:
     """核实并同步配置，不启动、不停止网关。"""
     with _locked(LOCK_TIMEOUT):
-        result, _, _, _ = _sync_locked(config, metadata, extra=None)
+        result, _, _, _ = _sync_locked(config, render(config, metadata))
         return result
 
 
@@ -468,32 +587,54 @@ def ensure_running(
     ConfigError、KeyFileError
         生成网关配置时的错误。
     """
-    link = _require_binary()
+    binary = _require_binary()
     with _locked(lock_timeout):
-        result, record, client, status_code = _sync_locked(
-            config, metadata, extra=extra
-        )
-        rewritten = result.rewritten
-        if record is not None:
-            _require_ready(client, record.pid, ready_timeout)
-            return Running(record.pid, config.port, False, rewritten)
-        paths.gateway_pid_file().unlink(missing_ok=True)
-        if status_code == HTTPStatus.OK:
-            return Running(None, config.port, False, rewritten)
-        binary = _linked_binary(link)
-        routes = read_gateway_routes()
-        routing_digest = routes.routing_digest() if routes is not None else None
-        pid = _spawn(binary)
-        _write_record(_Record(pid, config.port, binary, routing_digest))
-        try:
+        prepared = render(config, metadata, extra=extra)
+        return _start_locked(config, binary, prepared, ready_timeout)
+
+
+def _start_locked(
+    config: Config, binary: Path, prepared: RenderResult, ready_timeout: float
+) -> Running:
+    """同步后复用网关或启动已核实的版本。调用方持有网关锁。"""
+    result, record, client, status_code = _sync_locked(config, prepared)
+    if record is not None:
+        _require_ready(client, record.pid, ready_timeout)
+        return Running(record.pid, config.port, False, result.rewritten)
+    paths.gateway_pid_file().unlink(missing_ok=True)
+    if status_code == HTTPStatus.OK:
+        return Running(None, config.port, False, result.rewritten)
+    routes = read_gateway_routes()
+    _check_control()
+    try:
+        with _spawn(binary) as pid:
+            digest = _instance_digest(routes, pid) if routes is not None else None
+            _write_record(_Record(pid, config.port, binary, digest))
             _require_ready(client, pid, ready_timeout)
-        except GatewayError:
-            if not _terminate(pid, STOP_TIMEOUT):
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-            paths.gateway_pid_file().unlink(missing_ok=True)
-            raise
-        return Running(pid, config.port, True, rewritten)
+    except GatewayError:
+        paths.gateway_pid_file().unlink(missing_ok=True)
+        raise
+    return Running(pid, config.port, True, result.rewritten)
+
+
+def restart(config: Config, metadata: Mapping[str, StaticMeta]) -> Running:
+    """先准备启动输入，在停机前核实它们没有改变，再复用同一份输入。"""
+    _check_control()
+    binary = _require_binary()
+    identity = binary.stat()
+    prepared = render(config, metadata)
+    with _locked(LOCK_TIMEOUT):
+        if (
+            load_config(paths.config_file()) != config
+            or _require_binary() != binary
+            or binary.stat() != identity
+            or render(config, metadata).digest != prepared.digest
+        ):
+            raise GatewayError(
+                "重启准备期间启动输入已变化，未停止网关", "请检查配置后重试"
+            )
+        _stop_locked(config, STOP_TIMEOUT)
+        return _start_locked(config, binary, prepared, READY_TIMEOUT)
 
 
 def stop(
@@ -520,32 +661,55 @@ def stop(
         健康而找不到身份相符的进程。
     """
     with _locked(lock_timeout):
-        record = _read_record()
-        pid: int | None = None
-        if record is not None and _is_gateway(record):
-            pid = record.pid
-        else:
-            paths.gateway_pid_file().unlink(missing_ok=True)
-            pid = find_untracked()
-        if pid is None:
-            try:
-                foreign = _client(config).healthy()
-            except KeyFileError:
-                foreign = False
-            if foreign:
-                raise GatewayError(
-                    f"端口 {config.port} 上的网关不是 claudex 启动的",
-                    f"手动结束端口 {config.port} 上的网关进程，再运行 claudex "
-                    "gateway start；或者在 claudex.toml 的 [gateway] 里改用另一个 port",
-                )
-            return False
-        if not _terminate(pid, stop_timeout):
+        return _stop_locked(config, stop_timeout)
+
+
+def _stop_locked(config: Config, stop_timeout: float) -> bool:
+    """停止记录中的实例或由安装目录和配置路径共同识别的网关。"""
+    record = _read_record()
+    if record is not None and not _is_gateway(record):
+        record = None
+    pid = record.pid if record is not None else find_untracked()
+    if pid is None:
+        paths.gateway_pid_file().unlink(missing_ok=True)
+        try:
+            foreign = _client(config).healthy()
+        except KeyFileError:
+            foreign = False
+        if foreign:
+            raise GatewayError(
+                f"端口 {config.port} 上的网关不是 claudex 启动的",
+                f"手动结束端口 {config.port} 上的网关进程，再运行 claudex "
+                "gateway start；或者在 claudex.toml 的 [gateway] 里改用另一个 port",
+            )
+        return False
+    try:
+        started = _start_ticks(pid)
+        handle = _open_handle(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        paths.gateway_pid_file().unlink(missing_ok=True)
+        return False
+    except OSError as error:
+        raise GatewayError("无法核对进程启动时刻，未发送终止信号") from error
+    try:
+        confirmed = (
+            _is_gateway(record) if record is not None else find_untracked() == pid
+        )
+        try:
+            same_instance = confirmed and _start_ticks(pid) == started
+        except OSError:
+            same_instance = False
+        if not same_instance:
+            raise GatewayError("网关进程身份已经变化，未发送终止信号")
+        if not _terminate(handle, stop_timeout):
             raise GatewayError(
                 f"网关进程 {pid} 未在 {stop_timeout:g} 秒内退出",
-                f"稍后重新运行，或者运行 kill -9 {pid}",
+                "请稍后重新检查网关状态",
             )
-        paths.gateway_pid_file().unlink(missing_ok=True)
-        return True
+    finally:
+        os.close(handle)
+    paths.gateway_pid_file().unlink(missing_ok=True)
+    return True
 
 
 def cold_route_proof(config: Config, pid: int | None) -> GatewayRoutes | None:
@@ -563,7 +727,7 @@ def cold_route_proof(config: Config, pid: int | None) -> GatewayRoutes | None:
     table = read_gateway_routes()
     if (
         table is None
-        or table.routing_digest() != record.routing_digest
+        or _instance_digest(table, pid) != record.routing_digest
         or _read_record() != record
     ):
         return None

@@ -617,8 +617,10 @@ def _section_gateway(ctx: _Context) -> None:
     record = paths.gateway_pid_file()
     if record.exists() and status.pid is None:
         if ctx.fix:
-            record.unlink(missing_ok=True)
-            _add(ctx, section, "ok", "已删除残留的进程记录")
+            if process.remove_stale_record():
+                _add(ctx, section, "ok", "已删除残留的进程记录")
+            else:
+                _add(ctx, section, "info", "检查期间进程记录已变化，未删除")
         else:
             _add(
                 ctx,

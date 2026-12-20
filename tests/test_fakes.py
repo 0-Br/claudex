@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -29,6 +30,27 @@ CLIENT = "a" * 64
 MANAGEMENT = "b" * 64
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _READY_TIMEOUT = 10.0
+
+
+def test_gateway_cleanup_identity(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """历史事件中的 PID 已被复用，夹具退出时不能向当前实例发信号。"""
+
+    def unexpected(*_args: object) -> None:
+        pytest.fail("清理向无关进程发送了信号")
+
+    monkeypatch.setattr(os, "kill", unexpected)
+    monkeypatch.setattr(signal, "pidfd_send_signal", unexpected)
+    gateway: FakeGateway = request.getfixturevalue("fake_gateway")
+    gateway.log_file.parent.mkdir(parents=True, exist_ok=True)
+    event = {
+        "event": "start",
+        "pid": os.getpid(),
+        "start_ticks": -1,
+        "argv": ["-config", str(paths.gateway_config_file())],
+    }
+    gateway.log_file.write_text(json.dumps(event) + "\n", encoding="utf-8")
 
 
 def _request(
@@ -60,20 +82,6 @@ def _client(port: int, path: str) -> tuple[int, object]:
 def _management(port: int, path: str, body: object = None) -> tuple[int, object]:
     method = "GET" if body is None else "POST"
     return _request(port, method, path, {"Authorization": f"Bearer {MANAGEMENT}"}, body)
-
-
-def _wait_ready(port: int) -> None:
-    deadline = time.monotonic() + _READY_TIMEOUT
-    while time.monotonic() < deadline:
-        try:
-            status, _payload = _client(port, "/v1/models")
-        except OSError:
-            time.sleep(0.05)
-            continue
-        if status == 200:
-            return
-        time.sleep(0.05)
-    raise AssertionError("假网关没有就绪")
 
 
 def _write_yaml(path: Path, document: dict[str, object]) -> None:
@@ -135,10 +143,9 @@ def running(
     fake_gateway: FakeGateway, roots: Roots, request: pytest.FixtureRequest
 ) -> Iterator[tuple[int, Path]]:
     """启动假网关，返回端口与配置文件；可经间接参数传入启动序列。"""
-    port = free_port()
     config_file = paths.gateway_config_file()
     document = v8_config(
-        port,
+        0,
         CLIENT,
         MANAGEMENT,
         auth_dir=roots.data / "auth",
@@ -152,11 +159,12 @@ def running(
         [str(fake_gateway.binary), "-config", str(config_file)],
         cwd=roots.state,
         env=env,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_ready(port)
+        port = fake_gateway.bound_port(process)
+        assert _client(port, "/v1/models")[0] == 200
         yield port, config_file
     finally:
         process.terminate()
@@ -203,6 +211,25 @@ def test_subprocess_env_reaches_local_and_blocks_external(
     assert _fetch_in_subprocess("http://example.invalid/") == "URLError"
     requests = fake_services.openrouter.requests
     assert [r.path for r in requests] == ["/probe"]
+
+
+def test_subprocess_ignores_external_startup_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    startup = tmp_path / "init.bash"
+    startup.write_text("printf external", encoding="utf-8")
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys; sys.stdout.write('external')", encoding="utf-8"
+    )
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    for cmd in (["bash", "-c", ":"], [sys.executable, "-P", "-c", "pass"]):
+        control = subprocess.run(cmd, capture_output=True, check=True, timeout=10)
+        assert control.stdout == b"external"
+        result = subprocess.run(
+            cmd, env=subprocess_env(), capture_output=True, check=True, timeout=10
+        )
+        assert result.stdout == b""
 
 
 def test_inherited_variables_cleared() -> None:
@@ -308,15 +335,15 @@ def test_gateway_rewrites_config_in_place(running: tuple[int, Path]) -> None:
 
 def test_gateway_keeps_inode(fake_gateway: FakeGateway, roots: Roots) -> None:
     config_file = paths.gateway_config_file()
-    port = free_port()
-    _write_yaml(config_file, v8_config(port, CLIENT, MANAGEMENT, auth_dir=roots.data))
+    _write_yaml(config_file, v8_config(0, CLIENT, MANAGEMENT, auth_dir=roots.data))
     inode = config_file.stat().st_ino
     process = subprocess.Popen(
         [str(fake_gateway.binary), "-config", str(config_file)],
         cwd=roots.home,
+        stdout=subprocess.PIPE,
     )
     try:
-        _wait_ready(port)
+        fake_gateway.bound_port(process)
         deadline = time.monotonic() + _READY_TIMEOUT
         while "$2a$" not in config_file.read_text(encoding="utf-8"):
             assert time.monotonic() < deadline

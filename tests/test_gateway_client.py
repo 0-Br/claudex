@@ -1,7 +1,7 @@
 """`claudex.gateway.client`：对本机网关的请求，以假网关的进程为对端。"""
 
+import socket
 import subprocess
-import time
 from collections.abc import Iterator
 
 import pytest
@@ -14,16 +14,12 @@ from conftest import CLIENT_KEY, MANAGEMENT_KEY, FakeGateway, Roots, free_port
 from fake_gateway import credential, definition, v8_config
 from fake_services import FakeServices
 
-_READY_TIMEOUT = 10.0
 
-
-def _start(
-    fake_gateway: FakeGateway, roots: Roots, port: int
-) -> subprocess.Popen[bytes]:
+def _start(fake_gateway: FakeGateway, roots: Roots) -> subprocess.Popen[bytes]:
     config_file = paths.gateway_config_file()
     config_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = v8_config(
-        port,
+        0,
         CLIENT_KEY,
         MANAGEMENT_KEY,
         auth_dir=roots.data / "auth",
@@ -31,14 +27,15 @@ def _start(
     )
     config_file.write_text(yaml.safe_dump(document), encoding="utf-8")
     return subprocess.Popen(
-        [str(fake_gateway.binary), "-config", str(config_file)], cwd=roots.state
+        [str(fake_gateway.binary), "-config", str(config_file)],
+        cwd=roots.state,
+        stdout=subprocess.PIPE,
     )
 
 
 @pytest.fixture
 def port(fake_gateway: FakeGateway, roots: Roots) -> Iterator[int]:
     """启动假网关并等到就绪，返回端口。"""
-    chosen = free_port()
     fake_gateway.set_data(
         {
             "definitions": {"codex": [definition("model-a")]},
@@ -53,14 +50,9 @@ def port(fake_gateway: FakeGateway, roots: Roots) -> Iterator[int]:
             ],
         }
     )
-    process = _start(fake_gateway, roots, chosen)
-    client = GatewayClient(chosen, CLIENT_KEY, MANAGEMENT_KEY)
-    deadline = time.monotonic() + _READY_TIMEOUT
+    process = _start(fake_gateway, roots)
     try:
-        while not client.healthy():
-            assert time.monotonic() < deadline, "假网关没有就绪"
-            time.sleep(0.05)
-        yield chosen
+        yield fake_gateway.bound_port(process)
     finally:
         process.terminate()
         process.wait(timeout=5)
@@ -175,12 +167,14 @@ def test_wrong_management_key(port: int) -> None:
 
 
 def test_not_listening() -> None:
-    port = free_port()
-    client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
-    assert client.healthy() is False
-    assert client.models_status() is None
-    with pytest.raises(GatewayError) as caught:
-        client.models()
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+        client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
+        assert client.healthy() is False
+        assert client.models_status() is None
+        with pytest.raises(GatewayError) as caught:
+            client.models()
     assert f"127.0.0.1:{port}" in caught.value.message
     _assert_no_keys(caught.value)
 

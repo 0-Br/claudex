@@ -27,7 +27,7 @@ claudex 以一份专用的设置启动 Claude Code，将模型请求经本机回
 
 ## 2. 前置条件
 
-- Linux x86_64，有 `/proc`。
+- Linux x86_64，有 `/proc`。启动、停止或重启网关需要 Linux 5.3 起提供的进程描述符接口（`pidfd_open` 与 `pidfd_send_signal`），运行环境也须允许使用。只读查询不需要进程控制权限。
 - [uv](https://docs.astral.sh/uv/)，以及 uv 管理的 Python 3.12 或更新的版本。
 - Claude Code：`claude` 命令在 `PATH` 上，并且至少运行过一次，以建立 Claude 配置目录（claudex 只使用这个目录，不负责建立）。
 - CLIProxyAPI 网关 v8 的二进制，由 `claudex gateway install` 下载安装（第 3 节）。
@@ -377,6 +377,8 @@ claudex 默认启用两项网关设置：
 
 旧版本留下的网关进程记录仍可用于识别进程，但没有启动时的路由摘要。若 claudex 提示无法核实某个同名模型的来源，请先检查来源与别名。确需重新启动时，请选择不会影响其他会话的时机。无需手工修改或删除进程记录。
 
+重启前，claudex 先核对二进制与生成网关配置所需的本地输入。预检失败时不停止原网关。通过检查后，claudex 只向已确认身份的进程发送终止信号，再使用核对过的输入启动网关。预检不能保证网关接受全部原生设置；如果新进程启动失败，claudex 不自动回滚。
+
 网关命令：
 
 - `claudex gateway start`：网关未运行时启动，等到就绪；输出“网关已启动”或“网关已在运行”。
@@ -397,7 +399,7 @@ claudex 默认启用两项网关设置：
 | 网关的各个版本 | `~/.local/lib/cliproxyapi/` | `CLAUDEX_GATEWAY_DIR` | 每个版本一个子目录 |
 | 网关的链接 | `~/.local/bin/` | `CLAUDEX_BIN_DIR` | 指向当前版本二进制的链接 `cli-proxy-api` |
 
-前四个在设置了对应的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME`、`XDG_CACHE_HOME` 且为绝对路径时，以该变量所指的路径为根。配置目录、数据目录与 `auth/` 只由 `claudex init` 建立，权限 0700；状态与缓存目录在写入时按需建立，权限 0700。启动设置、会话记录与费用缓存七天未被状态栏刷新时，在下次启动时删除。费用缓存丢失后，claudex 只能根据转录重新核算有归属依据的部分。
+表中 `CLAUDEX_*_DIR` 若为相对路径，以调用 claudex 时的工作目录为准。前四个在设置了对应的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME`、`XDG_CACHE_HOME` 且为绝对路径时，以该变量所指的路径为根。配置目录、数据目录与 `auth/` 只由 `claudex init` 建立，权限 0700；状态与缓存目录在写入时按需建立，权限 0700。启动设置、会话记录与费用缓存七天未被状态栏刷新时，在下次启动时删除。费用缓存丢失后，claudex 只能根据转录重新核算有归属依据的部分。
 
 `CLAUDEX_SESSION_STARTED_AT` 由 claudex 在启动客户端前设置，供状态栏区分本次启动与接续前的请求。无需手工设置。
 

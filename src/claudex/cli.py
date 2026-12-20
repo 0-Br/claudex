@@ -603,16 +603,14 @@ def _gateway(args: list[str]) -> int:
         if not _confirm("此操作会中断正在经网关通信的会话。是否继续？", flags):
             note("claudex：已取消")
             return 1
-        # stop 报错（例如端口上的网关不是 claudex 启动的）时 restart 随之中止
-        stopped = process.stop(config)
-        emit("网关已停止" if stopped else "网关未运行")
-        if action == "restart":
-            running = process.ensure_running(config, lineup.static_metadata(config))
-            if not running.started:
-                # 两步之间另一个 claudex 抢先启动了网关，这里沿用了它
-                emit(f"网关已在运行，未重启，端口 {running.port}")
-                return 1
-            emit(f"网关已启动，端口 {running.port}")
+        if action == "stop":
+            emit("网关已停止" if process.stop(config) else "网关未运行")
+            return 0
+        running = process.restart(config, lineup.static_metadata(config))
+        if not running.started:
+            emit(f"网关已在运行，未重启，端口 {running.port}")
+            return 1
+        emit(f"网关已启动，端口 {running.port}")
         return 0
     if action == "status":
         _only_flags(rest)

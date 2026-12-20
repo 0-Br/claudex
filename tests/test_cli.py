@@ -389,7 +389,7 @@ def test_tables() -> None:
 
 def test_entry_point_module(roots: Roots) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "claudex.cli", "nosuchcommand"],
+        [sys.executable, "-I", "-m", "claudex.cli", "nosuchcommand"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -598,6 +598,18 @@ def test_gateway_restart_with_yes(
     assert len(_start_pids(gateway_ready)) == 2
 
 
+def test_restart_invalid_fragment_keeps_gateway(gateway_ready: FakeGateway) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    config = _load()
+    before = process.status(config)
+    original = paths.gateway_config_file().read_bytes()
+    paths.gateway_extra_file().write_text("server: null\n", encoding="utf-8")
+    assert cli.main(["gateway", "restart", "--yes"]) == 1
+    assert process.status(config) == before
+    assert paths.gateway_config_file().read_bytes() == original
+    assert len(_start_pids(gateway_ready)) == 1
+
+
 def test_gateway_restart_aborts_when_stop_fails(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -624,7 +636,7 @@ def test_gateway_restart_reused_is_not_restart(
     def reused(config: Config, *_args: object, **_kwargs: object) -> process.Running:
         return process.Running(None, config.port, started=False, rewritten=False)
 
-    monkeypatch.setattr(process, "ensure_running", reused)
+    monkeypatch.setattr(process, "restart", reused)
     assert cli.main(["gateway", "restart", "--yes"]) == 1
     out = capsys.readouterr().out
     assert "网关已在运行，未重启" in out

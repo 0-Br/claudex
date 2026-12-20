@@ -30,6 +30,14 @@ _ALL_ROOTS = [
 ]
 
 
+def test_relative_state_root_uses_invoking_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", "local-state")
+    assert paths.gateway_boot_log() == tmp_path / "local-state" / "gateway-boot.log"
+
+
 def test_roots_not_under_real_home() -> None:
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     for root in _ALL_ROOTS:

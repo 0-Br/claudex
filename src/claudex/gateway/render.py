@@ -19,6 +19,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from typing import cast
 
 import yaml
@@ -66,6 +67,17 @@ class RenderResult:
 
     document: dict[str, object]
     skipped_sources: tuple[str, ...]
+
+    @cached_property
+    def digest(self) -> str:
+        """生成文档的输入摘要，网关写回的字段不参与。"""
+        return _digest(self.document)
+
+    def client(self, port: int) -> GatewayClient:
+        """使用本次生成的本机鉴权信息，避免重启后另读一份输入。"""
+        access = cast("dict[str, list[str]]", self.document["access"])
+        management = cast("dict[str, str]", self.document["management"])
+        return GatewayClient(port, access["api-keys"][0], management["secret-key"])
 
     def __repr__(self) -> str:
         """不写出文档，因为其中有 key。"""
@@ -349,7 +361,7 @@ def is_current(config: Config, metadata: Mapping[str, StaticMeta]) -> bool:
     digest_file = paths.gateway_digest_file()
     if not paths.gateway_config_file().is_file() or not digest_file.is_file():
         return False
-    expected = _digest(render(config, metadata).document)
+    expected = render(config, metadata).digest
     return digest_file.read_text(encoding="utf-8").strip() == expected
 
 
@@ -497,8 +509,23 @@ def sync(
     ConfigError、KeyFileError
         同 `render`。
     """
-    result = render(config, metadata, extra=extra)
-    digest = _digest(result.document)
+    return apply_config(
+        config,
+        render(config, metadata, extra=extra),
+        live_client=live_client,
+        before_route_change=before_route_change,
+    )
+
+
+def apply_config(
+    config: Config,
+    result: RenderResult,
+    *,
+    live_client: GatewayClient | None = None,
+    before_route_change: Callable[[], None] | None = None,
+) -> SyncResult:
+    """应用已核实的渲染结果，不重新读取片段或 key。"""
+    digest = result.digest
     config_file = paths.gateway_config_file()
     digest_file = paths.gateway_digest_file()
     unchanged = (
