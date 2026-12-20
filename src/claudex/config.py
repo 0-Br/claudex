@@ -15,6 +15,7 @@ import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Literal, cast, get_args
 from urllib.parse import urlsplit
@@ -705,6 +706,49 @@ class GatewayRoutes:
 
     force_prefix: bool
     entries: frozenset[GatewayRoute]
+    # OAuth 规则只是线索。单份凭据可以覆盖全局设置，不能将别名算作已登记。
+    aliases: frozenset[tuple[str, str, str, bool]] = frozenset()
+    exclusions: frozenset[tuple[str, str]] = frozenset()
+
+    @cached_property
+    def by_id(self) -> Mapping[str, frozenset[GatewayRoute]]:
+        """每份配置只展开一次所有可匹配的 ID。"""
+        index: dict[str, set[GatewayRoute]] = {}
+        for route in self.entries:
+            for name in route.possible_ids(force_prefix=self.force_prefix):
+                index.setdefault(name, set()).add(route)
+        return {name: frozenset(routes) for name, routes in index.items()}
+
+    @cached_property
+    def shadowing(self) -> Mapping[str, list[GatewayRoute]]:
+        """强制前缀后，哪些原名和别名仍需核实旧的裸路由是否已消失。"""
+        index: dict[str, list[GatewayRoute]] = {}
+        if self.force_prefix:
+            for route in self.entries:
+                if route.prefix:
+                    for name in {route.alias, route.upstream}:
+                        index.setdefault(name, []).append(route)
+        return index
+
+    def oauth_changes(
+        self, other: "GatewayRoutes", ids: set[str]
+    ) -> dict[str, set[str]]:
+        """按提供方列出变化涉及的原名和别名。排除条件在应用别名之前生效。"""
+        changed: dict[str, set[str]] = {}
+        for provider, raw, alias, fork in self.aliases ^ other.aliases:
+            names = changed.setdefault(provider, set())
+            names.add(alias)
+            if not fork:
+                names.add(raw)
+        for provider, pattern in self.exclusions ^ other.exclusions:
+            names = changed.setdefault(provider, set())
+            names.update(name for name in ids if _matches_pattern(name, pattern))
+            names.update(
+                alias
+                for channel, raw, alias, _ in self.aliases | other.aliases
+                if channel == provider and _matches_pattern(raw, pattern)
+            )
+        return changed
 
     def routing_digest(self) -> str:
         """计算稳定的路由摘要，只取来源身份、模型匹配字段与地址的源。"""
@@ -722,31 +766,38 @@ class GatewayRoutes:
             }
         )
         payload = json.dumps(
-            [self.force_prefix, entries], ensure_ascii=True, separators=(",", ":")
+            [self.force_prefix, entries, sorted(self.aliases), sorted(self.exclusions)],
+            ensure_ascii=True,
+            separators=(",", ":"),
         )
         return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
     def owners(self, model_id: str) -> frozenset[GatewayRoute]:
         """返回可能响应目标 ID 的配置条目。"""
-        return frozenset(
-            route
-            for route in self.entries
-            if route.matches(model_id, force_prefix=self.force_prefix)
-        )
+        return self.by_id.get(model_id, frozenset())
+
+    @cached_property
+    def _witnesses(self) -> dict[tuple[str, str, str], list[GatewayRoute]]:
+        """只用同组同前缀且归属唯一的别名作见证。"""
+        index: dict[tuple[str, str, str], list[GatewayRoute]] = {}
+        for entry in self.entries:
+            if (
+                entry.prefix
+                and self.owners(f"{entry.prefix}/{entry.alias}") == {entry}
+                and not self.owners(entry.alias) - {entry}
+            ):
+                index.setdefault((entry.group, entry.source, entry.prefix), []).append(
+                    entry
+                )
+        return index
 
     def prefix_witnesses(self, target: GatewayRoute) -> tuple[GatewayRoute, ...]:
         """在同一来源中找可独立观察的其他别名。"""
-        if not target.prefix:
-            return ()
+        key = target.group, target.source, target.prefix
         return tuple(
             entry
-            for entry in self.entries
-            if entry.group == target.group
-            and entry.source == target.source
-            and entry.prefix == target.prefix
-            and entry.alias != target.alias
-            and self.owners(f"{entry.prefix}/{entry.alias}") == {entry}
-            and not self.owners(entry.alias) - {entry}
+            for entry in self._witnesses.get(key, ())
+            if entry.alias != target.alias
         )
 
     def prefix_is_observed(self, target: GatewayRoute, routes: frozenset[str]) -> bool:
@@ -776,40 +827,124 @@ def _routing_origin(destination: str) -> tuple[str, str, int]:
         return "", "", 0
 
 
+def _route_items(value: object) -> list[dict[str, object]]:
+    """从原生配置的列表中取出记录，不复制其中的认证材料。"""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _patterns(value: object) -> set[str]:
+    """网关忽略空的排除条件，匹配时不区分大小写。"""
+    if not isinstance(value, list):
+        return set()
+    return {p.strip().lower() for p in value if isinstance(p, str) and p.strip()}
+
+
+def _matches_pattern(name: str, pattern: str) -> bool:
+    """网关只认星号，不解释 shell 的问号与字符组。"""
+    literal = pattern.replace("[", "[[]").replace("?", "[?]")
+    return fnmatch.fnmatchcase(name.lower(), literal)
+
+
+def _group_routes(group: str, source: Mapping[str, object]) -> set[GatewayRoute]:
+    """兼容来源按组登记，其余组的每个 key 可以覆盖组级设置。"""
+    compat = group == "openai-compatibility"
+    if compat and source.get("disabled") is True:
+        return set()
+    routes: set[GatewayRoute] = set()
+    overrides: list[dict[str, object]] = (
+        [{}] if compat else _route_items(source.get("keys"))
+    )
+    for key in overrides:
+        effective = {
+            field: key[field] if key.get(field) is not None else source.get(field)
+            for field in ("prefix", "models", "excluded-models")
+        }
+        prefix = str(effective["prefix"] or "").strip().strip("/")
+        excluded = set() if compat else _patterns(effective["excluded-models"])
+        for item in _route_items(effective["models"]):
+            upstream = str(item.get("name") or "").strip()
+            alias = str(item.get("alias") or "").strip() or upstream
+            if not alias or any(
+                _matches_pattern(alias, pattern) for pattern in excluded
+            ):
+                continue
+            routes.add(
+                GatewayRoute(
+                    group,
+                    str(source.get("name") or "").strip(),
+                    "" if "/" in prefix else prefix,
+                    upstream or alias,
+                    alias,
+                    str(source.get("base-url") or "").strip(),
+                )
+            )
+    return routes
+
+
 def gateway_routes(document: Mapping[str, object]) -> GatewayRoutes:
-    """投影合并后的配置型模型，不将密钥带入来源核对。"""
+    """投影合并后的有效来源与 OAuth 线索，不读取独立凭据。"""
     _, forced = _dig(document, ("routing", "force-model-prefix"))
     groups = document.get("api-keys")
     routes: set[GatewayRoute] = set()
     if isinstance(groups, dict):
         for group, sources in cast("dict[str, object]", groups).items():
-            if not isinstance(sources, list):
-                continue
-            for raw in cast("list[object]", sources):
-                if not isinstance(raw, dict):
-                    continue
-                source = cast("dict[str, object]", raw)
-                models = source.get("models")
-                if not isinstance(models, list):
-                    continue
-                for model in cast("list[object]", models):
-                    if not isinstance(model, dict):
-                        continue
-                    item = cast("dict[str, object]", model)
-                    upstream, alias = item.get("name"), item.get("alias")
-                    if not isinstance(upstream, str) or not upstream:
-                        continue
-                    routes.add(
-                        GatewayRoute(
-                            group,
-                            str(source.get("name") or ""),
-                            str(source.get("prefix") or ""),
-                            upstream,
-                            alias if isinstance(alias, str) and alias else upstream,
-                            str(source.get("base-url") or ""),
-                        )
-                    )
-    return GatewayRoutes(forced is True, frozenset(routes))
+            for source in _route_items(sources):
+                routes.update(_group_routes(group, source))
+
+    def channels(key: str) -> dict[str, object]:
+        """读取文件时，新键即使为空也优先于旧键。"""
+        present, value = _dig(document, ("oauth", key))
+        if not present:
+            value = document.get(f"oauth-{key}")
+        return cast("dict[str, object]", value) if isinstance(value, dict) else {}
+
+    aliases: dict[tuple[str, str], tuple[str, str, str, bool]] = {}
+    for channel, entries in sorted(channels("model-alias").items()):
+        provider = channel.strip().lower()
+        for item in _route_items(entries):
+            name = str(item.get("name") or "").strip()
+            alias = str(item.get("alias") or "").strip()
+            if provider and name and alias and name != alias:
+                aliases.setdefault(
+                    (provider, alias.lower()),
+                    (provider, name, alias, item.get("fork") is True),
+                )
+    exclusions = frozenset(
+        (channel.strip().lower(), pattern)
+        for channel, items in channels("excluded-models").items()
+        if channel.strip()
+        for pattern in _patterns(items)
+    )
+    return GatewayRoutes(
+        forced is True, frozenset(routes), frozenset(aliases.values()), exclusions
+    )
+
+
+def subscription_candidates(
+    config: Config, table: GatewayRoutes
+) -> dict[str, set[str]]:
+    """显式的订阅名称只用于排查同名可能，不凭全局排除推断单份凭据的行为。"""
+    providers: dict[str, set[str]] = {}
+    for provider, name, alias, fork in table.aliases:
+        providers.setdefault(alias, set()).add(provider)
+        if fork:
+            providers.setdefault(name, set()).add(provider)
+    for source in config.sources.values():
+        if source.type in SUBSCRIPTION_TYPES:
+            for name in source.models or ():
+                providers.setdefault(name, set()).add(source.type)
+    refs = set(config.models)
+    for profile in config.profiles.values():
+        refs.update((profile.main, *profile.tiers.values()))
+        refs.update(item for item in profile.menu if "/" in item)
+    for ref in refs:
+        source_name, name = parse_ref(ref)
+        provider = config.sources[source_name].type
+        if provider in SUBSCRIPTION_TYPES:
+            providers.setdefault(name, set()).add(provider)
+    return providers
 
 
 def read_gateway_routes() -> GatewayRoutes | None:

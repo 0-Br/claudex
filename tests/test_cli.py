@@ -698,6 +698,22 @@ def test_models_with_running_gateway(
     assert CLIENT_KEY not in out
 
 
+def test_models_without_readable_route_table(
+    gateway_ready: FakeGateway,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["gateway", "start"]) == 0
+    capsys.readouterr()
+    paths.gateway_config_file().unlink()
+    assert cli.main(["models", "--json"]) == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["gateway"] == "running"
+    assert not any(model["usable"] for model in payload["models"])
+    assert "无法核实" in output.err
+    assert len(_start_pids(gateway_ready)) == 1
+
+
 def test_models_waits_for_selected_profile_without_starting_gateway(
     gateway_ready: FakeGateway, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1060,6 +1076,9 @@ def test_models_without_gateway(
     assert cli.main(["models"]) == 0
     captured = capsys.readouterr()
     assert "网关未运行" in captured.err
+    assert "未与网关核对" in captured.err
+    assert "仅取自缓存" not in captured.err
+    assert "oa/model-h" in captured.out
     assert "来源 sub（类型 codex）：模型定义未取得，网关与缓存中均没有" in captured.out
     assert _start_pids(gateway_ready) == []
 

@@ -36,6 +36,7 @@ from claudex.output import ClaudexError, GatewayError
 
 # 网关凭据清单里一项的状态，见 `credential_state`
 type CredentialState = Literal["usable", "cooling", "disabled", "sign_in", "error"]
+USABLE_STATES: frozenset[CredentialState] = frozenset({"usable", "cooling"})
 
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # 同一个接口的几个域名，依次尝试
@@ -378,7 +379,7 @@ def credential_state(entry: Mapping[str, object]) -> CredentialState:
 
 def credential_usable(entry: Mapping[str, object]) -> bool:
     """凭据能不能拿来发请求：停用、需要重新登录与错误状态的不能，冷却中的能。"""
-    return credential_state(entry) in ("usable", "cooling")
+    return credential_state(entry) in USABLE_STATES
 
 
 def _credential(files: list[dict[str, object]], provider: str) -> dict[str, object]:

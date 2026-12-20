@@ -720,7 +720,7 @@ def _section_models(ctx: _Context) -> None:
         raise
     ctx.found = found
     if ctx.client is None:
-        _add(ctx, section, "info", "网关未运行，清单仅取自缓存，未与网关核对")
+        _add(ctx, section, "info", "网关未运行，候选模型取自配置和缓存，未与网关核对")
     # 数据来源一行按来源类型写；openai、anthropic 类来源没有外部数据，不写
     for name, origin in found.origins.items():
         text = lineup.origin_text(config.sources[name].type, origin)

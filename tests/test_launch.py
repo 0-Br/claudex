@@ -1725,6 +1725,28 @@ def test_launch_unusable_slot_aborts_without_waiting(
     del ready
 
 
+def test_insufficient_limit_never_waits_for_empty_competitor(
+    ready: object, failed_launch: None, fake_gateway: FakeGateway
+) -> None:
+    del ready, failed_launch
+    path = paths.config_file()
+    path.write_text(path.read_text().replace("context = 1000000", "context = 800000"))
+    fake_gateway.set_data(
+        {
+            "definitions": {"codex": [definition("oa/model-h")]},
+            "startup": {"/v8/management/credentials/models": [{"models": []}]},
+        }
+    )
+    assert cli.main(["--all", "oa/model-h"]) == 1
+    assert (
+        sum(
+            e.get("path") == "/v8/management/credentials"
+            for e in fake_gateway.requests()
+        )
+        == 1
+    )
+
+
 def test_launch_waits_for_model_after_rewrite(
     ready: object,
     run_claudex: RunClaudex,
@@ -1826,6 +1848,26 @@ def test_cold_launch_waits_for_required_slots_and_recovers_saved_candidate(
     assert code == 0, err
     assert _main_of(fake_claude, 0) == "model-c"
     assert "取自上次保存" in err
+
+
+def test_launch_checks_late_collision_before_exec(
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+) -> None:
+    del ready
+    endpoint = "/v8/management/credentials/models"
+    fake_gateway.set_data(
+        {
+            "startup": {endpoint: [{"models": []}]},
+            "definitions": {"codex": [definition("oa/model-h")]},
+        }
+    )
+    code, _, err = _run(run_claudex, "--all", "oa/model-h")
+    assert (code, fake_claude.runs()) == (1, [])
+    assert "来源冲突" in err
+    assert sum(e.get("path") == endpoint for e in fake_gateway.requests()) == 2
 
 
 def test_menu_omits_prefixed_id_shared_by_unconfigured_subscription(
@@ -1971,9 +2013,17 @@ def test_launch_remembered_missing_from_lineup_falls_back(
     before = len(fake_gateway.requests())
     code, _out, err = _run(run_claudex)
     assert code == 0, err
-    assert [e.get("path") for e in fake_gateway.requests()[before:]].count(
-        "/v1/models"
-    ) == 2
+    # 新增带前缀的模型要先核对旧路由。改写后只检查一次健康状态、取一轮清单。
+    assert [e.get("path") for e in fake_gateway.requests()[before:]] == [
+        "/v1/models",
+        "/v8/management/credentials",
+        "/v8/management/credentials/models",
+        "/v1/models",
+        "/v1/models",
+        "/v8/management/routing/model-definitions/codex",
+        "/v8/management/credentials",
+        "/v8/management/credentials/models",
+    ]
     assert "sub/model-zz" in err
     assert _main_of(fake_claude, 1) == "model-a"
     assert profiles.read()["main"].model == "sub/model-zz"

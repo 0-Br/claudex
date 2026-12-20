@@ -211,6 +211,60 @@ def test_opaque_removal_is_refused_until_gateway_stops(
     assert paths.gateway_digest_file().read_bytes() != digest
 
 
+@pytest.mark.parametrize(
+    "change", ["add-alias", "remove-alias", "add-prefixed", "exclude", "include"]
+)
+def test_live_subscription_collision_preserves_all_files(
+    cfg: Config, fake_gateway: FakeGateway, change: str
+) -> None:
+    target = "oa/model-a"
+    alias = {"codex": [{"name": "model-b", "alias": target}]}
+    group = {
+        "name": "oa",
+        "prefix": "oa",
+        "base-url": "https://example.invalid",
+        "keys": [{"api-key": "fake-oa"}],
+        "models": [{"name": "model-a"}],
+    }
+    generic = {"api-keys": {"openai-compatibility": [group]}}
+    both = {**generic, "oauth": {"model-alias": alias}}
+    excluded = {**both, "oauth-excluded-models": {"codex": ["model-b*"]}}
+    before, after = {
+        "add-alias": (generic, both),
+        "remove-alias": (both, generic),
+        "add-prefixed": ({}, generic),
+        "exclude": (both, excluded),
+        "include": (excluded, both),
+    }[change]
+    active = "model-b" if change in ("add-alias", "include") else target
+    fake_gateway.set_data({"definitions": {"codex": [{"id": active}]}})
+    first = process.ensure_running(cfg, {}, extra=before)
+    files = (
+        paths.gateway_config_file(),
+        paths.gateway_digest_file(),
+        paths.gateway_pid_file(),
+    )
+    original = [path.read_bytes() for path in files]
+    for _ in range(2):
+        with pytest.raises(GatewayError, match="无法核实"):
+            process.ensure_running(cfg, {}, extra=after)
+        assert [path.read_bytes() for path in files] == original
+    assert _start_pids(fake_gateway) == [first.pid]
+
+
+def test_equivalent_oauth_keys_keep_proof(cfg: Config) -> None:
+    aliases = {"codex": [{"name": "model-b", "alias": "model-c", "fork": True}]}
+    old = {"oauth-model-alias": aliases}
+    first = process.ensure_running(cfg, {}, extra=old)
+    proof = process.cold_route_proof(cfg, first.pid)
+    assert proof is not None
+    new = {"oauth": {"model-alias": aliases}}
+    assert process.ensure_running(cfg, {}, extra=new).rewritten
+    assert process.cold_route_proof(cfg, first.pid) == proof
+    assert process.ensure_running(cfg, {}, extra={}).rewritten
+    assert process.cold_route_proof(cfg, first.pid) is None
+
+
 def test_observable_prefix_change_and_unrelated_options_can_reload(
     cfg: Config,
     fake_gateway: FakeGateway,

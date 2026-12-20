@@ -317,16 +317,14 @@ def no_external_urls(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def instant_lineup_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """经过等待时只推进清单的单调时钟，不改变 HTTP、进程或缓存时钟。"""
-    offset = 0.0
+    now = time.monotonic()
 
     def advance(seconds: float) -> None:
-        nonlocal offset
-        offset += seconds
+        nonlocal now
+        now += seconds
 
     module = importlib.import_module("claudex.lineup")
-    clock = SimpleNamespace(
-        monotonic=lambda: time.monotonic() + offset, sleep=advance, time=time.time
-    )
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance, time=time.time)
     monkeypatch.setattr(module, "time", clock)
 
 

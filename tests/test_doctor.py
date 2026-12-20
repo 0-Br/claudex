@@ -158,6 +158,30 @@ def test_doctor_checks_last_round_credentials_and_lineup(
     ) == 2
 
 
+def test_doctor_rechecks_empty_sibling_before_reporting(
+    ready: Path, fake_gateway: FakeGateway
+) -> None:
+    endpoint = "/v8/management/credentials/models"
+    sibling = credential("antigravity", "2", "other@example.invalid")
+    fake_gateway.set_data(
+        {
+            **_defs(),
+            "credentials": [sibling, credential("codex", "1", "user@example.invalid")],
+            "startup": {endpoint: [{"models": []}]},
+            "registrations": {str(sibling["name"]): ["oa/model-h"]},
+        }
+    )
+    before = len(fake_gateway.requests())
+    findings = _run(ready)
+    seen = [event.get("path") for event in fake_gateway.requests()[before:]]
+    assert seen.count(endpoint) == 4
+    assert any(
+        f.level == "fail" and "oa/model-h" in f.message and "冲突" in f.message
+        for f in _of(findings, "profile")
+    )
+    assert not paths.definitions_cache_file().exists()
+
+
 def test_doctor_waits_for_required_credential_alone(
     ready: Path, fake_gateway: FakeGateway
 ) -> None:

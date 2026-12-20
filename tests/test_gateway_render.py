@@ -413,6 +413,22 @@ def test_sync_writes_private_file(
     assert (captured.out, captured.err) == ("", "")
 
 
+def test_sync_upgrades_missing_commentary_default_once(cfg: Config) -> None:
+    previous = render.render(cfg, META)
+    del previous.document["client"]
+    del previous.document["routing"]
+    render.apply_config(cfg, previous)
+    path = paths.gateway_config_file()
+    assert "client" not in _load(path)
+    assert paths.gateway_digest_file().read_text().strip() == previous.digest
+    assert render.sync(cfg, META).rewritten
+    first = path.stat()
+    assert stat.S_IMODE(first.st_mode) == 0o600
+    assert _load(path)["client"] == {"claude": {"show-codex-commentary": True}}
+    assert not render.sync(cfg, META).rewritten
+    assert path.stat().st_ino == first.st_ino
+
+
 def test_sync_unchanged_inputs_not_written(cfg: Config) -> None:
     render.sync(cfg, META)
     before = paths.gateway_config_file().stat()

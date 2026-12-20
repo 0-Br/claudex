@@ -156,6 +156,10 @@ v7.3.20 只写回管理密钥的哈希一项，没有 `server-id`，写法是截
 - `oauth.model-alias` 只作用于 OAuth 的通道：“NOTE: These aliases do not apply to any of the upstream groups under api-keys.”（官方文档，示例配置，2026-11-29；来源 2）。订阅别名也能写成带斜杠的完整 ID。在强制前缀开启时，通用来源的 `oa/model-a` 先出现在聚合清单里；订阅登记后，同一个 ID 也出现在该订阅凭据的模型清单里。因此，前缀本身不证明来源唯一（实测，2026-12-19，8.1.8、8.1.31；来源 32）。
 - 示例配置另有 `models.catalog`、`models.codex-catalog` 等可选的模型目录来源，“refreshed every 3 hours”（官方文档，2026-11-29；来源 2）。
 
+读取文件时，`oauth.model-alias` 与 `oauth.excluded-models` 各自优先于对应的旧键，判断依据是新键是否存在。`api-keys.openai-compatibility` 保留组级模型与前缀，逐项的 `keys` 转为 `api-key-entries`。`claude` 等分组则按每个 key 展开，非空值可以覆盖组级的 `models`、`prefix` 与 `excluded-models`。这里的空值指 `null`，空列表也会覆盖组级列表。配置模型登记时以别名为 ID，省略别名时使用原名；排除条件不区分大小写，通配符只有 `*`（源码，2026-12-20，8.1.31；来源 38）。
+
+OAuth 的排除先于别名，前缀在别名之后生效。`fork: true` 保留原名，`display-name` 与 `force-mapping` 分别影响目录显示和响应中的模型名。凭据自己的 `model_aliases` 对同名别名优先，非空的 `excluded_models` 取代该凭据的全局排除条件。因此只查阅全局配置不能确认逐凭据的实际注册（官方文档与源码，2026-12-20，8.1.31；来源 38）。
+
 ## 5. 推理档位：`thinking.levels` 与网关的夹紧
 
 核对：2026-11-29
@@ -774,3 +778,4 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 35. 实测：临时 CLIProxyAPI 8.1.8 与 8.1.31，模拟 Codex 上游提供固定的输入、缓存命中与输出计数，分别对照流式开头、末尾与非流式的用量，2026-12-19。
 36. 实测：使用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，对每种来源分别核对入口。订阅凭据的目标注册与冲突对照见 `tests/test_probe.py`、`tests/test_launch.py` 和 `tests/test_doctor.py`，命令为 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py`，2026-12-20。
 37. 源码：同来源 28 的读取命令，路径为 `internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/service_models.go` 与 `sdk/cliproxy/auth/credential_renewal.go`，核对 `requires_sign_in`、`next_action` 和凭据停用条件，2026-12-20，8.1.31。
+38. 官方文档与源码：同来源 28 的读取命令，路径为 `config.example.yaml`、`internal/config/config_v8.go`、`internal/config/config_types.go`、`internal/config/config_normalization.go`、`internal/modelconfig/exclusion.go` 与 `sdk/cliproxy/service_models.go`，核对文件键的优先次序、`ExpandV8Groups`、`applyExcludedModels` 与别名和前缀的登记，2026-12-20，8.1.31。

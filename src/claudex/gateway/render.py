@@ -26,7 +26,6 @@ import yaml
 
 from claudex import __version__, keys, paths
 from claudex.config import (
-    SUBSCRIPTION_TYPES,
     Config,
     GatewayRoute,
     GatewayRoutes,
@@ -34,8 +33,8 @@ from claudex.config import (
     gateway_id_for,
     gateway_routes,
     load_gateway_extra,
-    parse_ref,
     read_gateway_routes,
+    subscription_candidates,
 )
 from claudex.effort import LEVELS, rewrites
 from claudex.gateway.client import GatewayClient
@@ -373,75 +372,43 @@ def _unsafe_transition() -> GatewayError:
     )
 
 
-def _declared_subscription_ids(config: Config) -> set[str]:
-    """列出显式声明的订阅 ID，只用于识别潜在冲突，不作为注册证据。"""
-    ids = {
-        model_id
-        for source in config.sources.values()
-        if source.type in SUBSCRIPTION_TYPES
-        for model_id in source.models or ()
-    }
-    refs = {
-        ref
-        for profile in config.profiles.values()
-        for ref in (
-            profile.main,
-            *profile.tiers.values(),
-            *(item for item in profile.menu if "/" in item),
-        )
-    }
-    refs.update(config.models)
-    for ref in refs:
-        source, model_id = parse_ref(ref)
-        if config.sources[source].type in SUBSCRIPTION_TYPES:
-            ids.add(model_id)
-    return ids
-
-
 def _check_live_transition(
     client: GatewayClient,
     current: GatewayRoutes,
     desired: GatewayRoutes,
     config: Config,
 ) -> None:
-    """拒绝运行中无法区别新旧来源的路由变化。"""
-    ids = {
-        model_id
-        for table in (current, desired)
-        for route in table.entries
-        for model_id in route.possible_ids(force_prefix=table.force_prefix)
-    }
-    changes = {
-        model_id: (current.owners(model_id), desired.owners(model_id))
-        for model_id in ids
-        if current.owners(model_id) != desired.owners(model_id)
-    }
-    if not changes:
-        return
-    bare = {
-        model_id
-        for model_id, (old, new) in changes.items()
-        if any(model_id in (entry.alias, entry.upstream) for entry in old | new)
-    }
-    if not bare and not any(
-        (old and new) or len(new) > 1 for old, new in changes.values()
-    ):
-        return
+    """核对完整 ID。订阅的原名或别名也可能含有斜杠。"""
     try:
         live = frozenset(client.models())
-        subscriptions = (
-            registered_providers(client, client.credentials()) if bare else {}
-        )
+        registration = registered_providers(client, client.credentials())
     except GatewayError:
         raise _unsafe_transition() from None
-    possible_subscriptions = (
-        subscriptions.keys() | _declared_subscription_ids(config) if bare else set()
-    )
-    for model_id, (old, new) in changes.items():
+    ids = current.by_id.keys() | desired.by_id.keys()
+    registered = registration.providers
+    previous = subscription_candidates(config, current)
+    proposed = subscription_candidates(config, desired)
+    possible_subscriptions = registered.keys() | previous.keys() | proposed.keys()
+    for provider, names in current.oauth_changes(
+        desired, ids | live | possible_subscriptions
+    ).items():
+        for name in names:
+            owners = registered.get(name, {}).keys()
+            candidates = previous.get(name, set()) | proposed.get(name, set())
+            if (
+                name in ids
+                or (name in live and not owners)
+                or (owners | candidates) - {provider}
+            ):
+                raise _unsafe_transition()
+    for model_id in ids:
+        old, new = current.owners(model_id), desired.owners(model_id)
+        if old == new:
+            continue
         can_change_owner = (
             bool(old and new)
-            or bool(new and model_id in live and not old)
-            or (model_id in bare and model_id in possible_subscriptions)
+            or bool(new and model_id in live)
+            or model_id in possible_subscriptions
         )
         if not can_change_owner:
             continue

@@ -333,9 +333,11 @@ def _proven_saved_owner(
     proof = (found.source_proofs or {}).get(saved)
     if proof is None:
         return None, "未取得运行中的模型注册证据"
-    if len(proof.owners) != 1 or proof.unknown is not None:
+    if len(proof.owners) != 1:
         return None, proof.problem("") or "无法核实模型来源"
     (source,) = proof.owners
+    if problem := proof.problem(source):
+        return None, problem
     channels = {**lineup.cached_definition_ids(), **found.defined}
     _, owners = saved_owner(config, saved, channels)
     eligible = [

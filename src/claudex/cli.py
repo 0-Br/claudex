@@ -338,6 +338,7 @@ def _models(args: list[str]) -> int:
         item
         for item in found.unusable.values()
         if source_name in (None, item.model.source)
+        and not found.source_problem(config, item.model.ref)
     ]
     missing = [
         ref for ref in found.missing if source_name in (None, ref.split("/", 1)[0])
@@ -378,7 +379,7 @@ def _models(args: list[str]) -> int:
         emit(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not status.healthy:
-        note("claudex：网关未运行，清单仅取自缓存，未与网关核对")
+        note("claudex：网关未运行，候选模型未与网关核对；元数据来源见各项说明")
     which = "默认的 profile" if profile is None else "--profile 所选"
     emit(f"profile {profile_name}（{which}）：")
     emit(f"  主模型：{chosen.main}")

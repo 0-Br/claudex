@@ -886,6 +886,63 @@ def test_routing_digest_ignores_keys_accounts_and_unrelated_options() -> None:
     assert config.gateway_routes(changed).routing_digest() != baseline
 
 
+@pytest.mark.parametrize("key", ["model-alias", "excluded-models"])
+def test_oauth_projection_uses_present_nested_key(key: str) -> None:
+    value = {
+        "codex": (
+            [{"name": "model-a", "alias": "oa/model-b"}]
+            if key == "model-alias"
+            else ["model-*"]
+        )
+    }
+    legacy = {f"oauth-{key}": value}
+    old = config.gateway_routes(legacy)
+    assert old == config.gateway_routes({"oauth": {key: value}})
+    empty = config.gateway_routes({**legacy, "oauth": {key: {}}})
+    assert empty == config.gateway_routes({})
+    assert old.routing_digest() != empty.routing_digest()
+
+
+def test_oauth_projection_fork_not_display_name() -> None:
+    def routes(**fields: object) -> config.GatewayRoutes:
+        entry = {"name": "model-a", "alias": "model-b", **fields}
+        return config.gateway_routes({"oauth": {"model-alias": {"codex": [entry]}}})
+
+    assert routes() == routes(**{"display-name": "Model B"})
+    assert routes().routing_digest() != routes(fork=True).routing_digest()
+
+
+def test_api_key_overrides_apply_only_to_expanded_groups() -> None:
+    source = {
+        "name": "plan",
+        "prefix": "base",
+        "base-url": "https://example.invalid",
+        "models": [{"name": "model-a", "alias": "other"}, {"name": "model-b"}],
+        "excluded-models": ["OTH*"],
+        "keys": [
+            {"api-key": "fake-one", "prefix": "first"},
+            {"api-key": "fake-two", "prefix": None, "excluded-models": []},
+            {
+                "api-key": "fake-three",
+                "prefix": "last",
+                "models": [{"name": "model-c"}],
+            },
+        ],
+    }
+    table = config.gateway_routes({"api-keys": {"claude": [source]}})
+    assert {(r.prefix, r.alias) for r in table.entries} == {
+        ("first", "model-b"),
+        ("base", "other"),
+        ("base", "model-b"),
+        ("last", "model-c"),
+    }
+    compat = config.gateway_routes({"api-keys": {"openai-compatibility": [source]}})
+    assert {(r.prefix, r.alias) for r in compat.entries} == {
+        ("base", "other"),
+        ("base", "model-b"),
+    }
+
+
 def test_gateway_extra_allows_other_server_keys(tmp_path: Path) -> None:
     _write_extra(tmp_path / "config", "server:\n  tls: {enable: false}\n")
     assert config.load_gateway_extra() == {"server": {"tls": {"enable": False}}}
