@@ -2,16 +2,18 @@
 
 记录是状态目录里的一份 JSON，每个 profile 一条：记住的模型引用，以及记下时配置里
 这个 profile 的 `main`。文件的形状是 `{"<profile>": {"model": "<引用>", "main":
-"<引用>"}}`，以临时文件加改名写入，权限 0600。记录的写入都由调用方在视图目录的
-锁之内进行（设计 1.5）。归属只看配置（五个位置与 `menu`）与网关模型定义的缓存，
+"<引用>"}}`，以临时文件加改名写入，权限 0600。各视图共用状态目录的锁；同时处理
+视图设置时先锁视图。离线归属只看配置（五个位置与 `menu`）与网关模型定义的缓存，
 不访问网络：订阅来源的网关 id 就是上游 id，只有缓存里确实出现在其通道的 id 才算
 这个来源的；`menu` 里的通用来源按自己的 `models` 带来模型，订阅来源按同一份缓存与
 自己的 `models`、`exclude` 带来模型。
 """
 
+import fcntl
 import json
 import os
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -19,6 +21,7 @@ from typing import cast
 from claudex import paths
 from claudex.config import (
     GENERIC_TYPES,
+    TIERS,
     Config,
     Profile,
     Source,
@@ -118,22 +121,43 @@ def _write(records: dict[str, Remembered]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def _locked() -> Generator[None]:
+    """锁定共享目录，不锁定会被原子替换的记录文件。"""
+    root = paths.ensure_private_dir(paths.profiles_file().parent)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def edit() -> Generator[dict[str, Remembered]]:
+    """持共享锁读取记录，正常退出且有变化才写入。需要视图锁时先取得视图锁。"""
+    with _locked():
+        original = read()
+        records = original.copy()
+        yield records
+        if records != original:
+            _write(records)
+
+
 def remember(name: str, ref: str, main: str) -> None:
     """记下 profile `name` 记住的主模型 `ref`，以及此刻配置里它的 `main`。"""
-    records = read()
-    records[name] = Remembered(ref, main)
-    _write(records)
+    with edit() as records:
+        records[name] = Remembered(ref, main)
 
 
 def forget(name: str | None) -> None:
-    """删去一个 profile 的记录；`name` 为 None 时删去全部。没有这条记录时什么都不做。"""
+    """删去一个 profile 的记录；`name` 为 None 时删去全部，包括损坏的文件。"""
     if name is None:
-        paths.profiles_file().unlink(missing_ok=True)
-        return
-    records = read()
-    if name in records:
-        del records[name]
-        _write(records)
+        with _locked():
+            paths.profiles_file().unlink(missing_ok=True)
+    else:
+        with edit() as records:
+            records.pop(name, None)
 
 
 def orphans(config: Config) -> list[str]:
@@ -157,6 +181,33 @@ def _offers(source: Source, upstream: str, channels: ChannelIds) -> bool:
     if source.type in GENERIC_TYPES or source.models is not None:
         return True
     return upstream in channels.get(source.type, ())
+
+
+def reset_includes(config: Config, name: str, saved: str, channels: ChannelIds) -> bool:
+    """离线判定待吸收的保存是否只属于目标。缺少必要的订阅证据时不猜测。"""
+    if name not in config.profiles or saved in TIERS:
+        return False
+    refs = refs_for(config, saved, channels)
+    if refs:
+        owners = {attribute(config, ref, channels) for ref in refs}
+        if name not in owners:
+            return False
+        if len(refs) == 1:
+            return True
+    else:
+        profile = config.profiles[name]
+        for source in config.sources.values():
+            ref = f"{source.name}/{saved}"
+            if missing_from_cache(config, ref, channels) and (
+                source.name in profile.menu or contains(config, profile, ref, channels)
+            ):
+                break
+        else:
+            return False
+    raise RecordsError(
+        f"无法离线确认已保存模型的归属，未重置 profile {name}",
+        "请在网关运行时使用 claudex models 核对订阅模型与同名来源，再重试",
+    )
 
 
 def missing_from_cache(config: Config, ref: str, channels: ChannelIds) -> bool:
@@ -207,19 +258,19 @@ def attribute(config: Config, ref: str, channels: ChannelIds) -> str | None:
 def refs_for(config: Config, gateway_id: str, channels: ChannelIds) -> list[str]:
     """网关里的一个 id 对应配置里的哪些模型引用，不访问网络（设计 1.5）。
 
-    id 以某个通用来源的名字加 `/` 起头时，只在这个来源列出的模型里找；否则按订阅
-    来源找：id 就是上游 id，只取这个 id 出现在其通道的定义缓存里、并且没有被来源
-    排除的订阅来源。缓存里没有这个 id 时换不出引用，返回空列表。
+    优先列出前缀匹配的通用来源。订阅来源的完整 id 也可以带斜杠，仍须按配置
+    与定义核对。这里列出的是候选，不能独自证明运行时归属。
     """
     prefix = gateway_id.partition("/")[0]
     source = config.sources.get(prefix)
+    generic: list[str] = []
     if source is not None and source.type in GENERIC_TYPES:
-        return [
+        generic = [
             f"{source.name}/{upstream}"
             for upstream in source.models or ()
             if gateway_id_for(source, upstream) == gateway_id
         ]
-    return [
+    return generic + [
         f"{source.name}/{gateway_id}"
         for source in config.sources.values()
         if source.type not in GENERIC_TYPES and _offers(source, gateway_id, channels)

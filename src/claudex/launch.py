@@ -192,7 +192,7 @@ def resolve_selection(
 def use_remembered(config: Config, selection: Selection) -> Selection:
     """主模型取 profile 的 `main` 时，记下这个 profile 记住的主模型作为候选。
 
-    配置里的 `main` 与记录里的不同时，在视图目录的锁之内删去记录；记住的模型已经
+    配置里的 `main` 与记录里的不同时，在视图锁和共享锁内复核并删除；记住的模型已经
     不在 profile 的五个位置与 `menu` 里，或者所在的通用来源缺少可用的 key 时，这一次
     从 `main` 开始，记录保留；记录文件读不出时同样从 `main` 开始，不中止。这几种
     情形各提示一行。是否在清单里留到 `settle_remembered` 核对（设计 1.5）。
@@ -203,31 +203,26 @@ def use_remembered(config: Config, selection: Selection) -> Selection:
     profile = config.profiles[name]
     try:
         record = profiles.read().get(name)
+        if record is not None and record.main != profile.main:
+            # 另一个视图也能更新这份记录，条件判断和删除必须在同一把共享锁内。
+            with view.pending_save(), profiles.edit() as records:
+                record = records.get(name)
+                stale = (
+                    records.pop(name)
+                    if record is not None and record.main != profile.main
+                    else None
+                )
+            if stale is not None:
+                note(
+                    f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
+                    f" profile {name} 记住的主模型 {stale.model}；本次从 main 开始"
+                )
+                return selection
     except profiles.RecordsError as error:
         note(
             f"claudex：{error.message}；{error.fix}；本次从 main（{profile.main}）开始"
         )
         return selection
-    if record is not None and record.main != profile.main:
-        # 在锁内再读一次，仍不一致才删：另一个启动可能刚在锁内记下了有效的记录
-        with view.pending_save():
-            try:
-                record = profiles.read().get(name)
-            except profiles.RecordsError as error:
-                note(
-                    f"claudex：{error.message}；{error.fix}；"
-                    f"本次从 main（{profile.main}）开始"
-                )
-                return selection
-            stale = record is not None and record.main != profile.main
-            if stale:
-                profiles.forget(name)
-        if stale and record is not None:
-            note(
-                f"claudex：profile {name} 的 main 已改为 {profile.main}，已删除"
-                f" profile {name} 记住的主模型 {record.model}；本次从 main 开始"
-            )
-            return selection
     if record is None:
         return selection
     start = f"本次从 main（{profile.main}）开始；记录保留"

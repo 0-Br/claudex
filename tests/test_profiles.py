@@ -1,13 +1,16 @@
 """`claudex.profiles`：各 profile 记住的主模型（设计 1.5）。"""
 
+import fcntl
 import json
 import stat
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from claudex import config, paths, profiles
+from claudex import config, paths, profiles, view
 from claudex.config import Config
 from claudex.output import LaunchError
 
@@ -70,6 +73,45 @@ def test_remember_round_trip_and_mode() -> None:
     assert path.parent == paths.state_dir()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert profiles.read() == {"a": profiles.Remembered("sub/model-b", "sub/model-a")}
+
+
+def test_different_views_preserve_both_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_read = threading.Event()
+    second_attempt = threading.Event()
+    read = profiles.read
+    lock = fcntl.flock
+
+    def interleave() -> dict[str, profiles.Remembered]:
+        records = read()
+        if not first_read.is_set():
+            first_read.set()
+            assert second_attempt.wait(5)
+        return records
+
+    def observe(fd: int, operation: int) -> None:
+        if first_read.is_set() and operation == fcntl.LOCK_EX:
+            with pytest.raises(BlockingIOError):
+                lock(fd, operation | fcntl.LOCK_NB)
+            second_attempt.set()
+        lock(fd, operation)
+
+    def remember(name: str) -> None:
+        with view._locked(paths.views_root() / name, 2):
+            profiles.remember(name, f"sub/model-{name}", "sub/model-a")
+        # 没有共享锁时，第二次写入会先完成，随后被第一份旧快照覆盖。
+        second_attempt.set()
+
+    monkeypatch.setattr(profiles, "read", interleave)
+    monkeypatch.setattr(fcntl, "flock", observe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(remember, "a")
+        assert first_read.wait(5)
+        second = pool.submit(remember, "b")
+        first.result(timeout=5)
+        second.result(timeout=5)
+    assert set(read()) == {"a", "b"}
 
 
 def test_remember_replaces_only_that_profile() -> None:
@@ -251,6 +293,13 @@ def test_two_subscriptions_each_to_its_profile(
     assert profiles.refs_for(loaded, gateway_id, TWO_CHANNELS) == refs
     found = [profiles.attribute(loaded, ref, TWO_CHANNELS) for ref in refs]
     assert found == ([owner] if owner is not None else [])
+
+
+def test_reset_cannot_assign_registered_subscription_by_prefix(cfg: Config) -> None:
+    channels = {"codex": ["or/vendor-model-d"]}
+    with pytest.raises(profiles.RecordsError, match="归属"):
+        profiles.reset_includes(cfg, "a", "or/vendor-model-d", channels)
+    assert not profiles.reset_includes(cfg, "b", "or/vendor-model-d", channels)
 
 
 def test_orphans(cfg: Config) -> None:

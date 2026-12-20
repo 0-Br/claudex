@@ -709,13 +709,13 @@ def test_use_remembered_main_changed_forgets_under_lock(
     """main 改了而删去记录时，视图目录的锁被持有。"""
     profiles.remember("main", "sub/model-b", "sub/model-old")
     held: list[bool] = []
-    original = profiles.forget
+    original = profiles._write
 
-    def forget(name: str | None) -> None:
+    def write(records: dict[str, profiles.Remembered]) -> None:
         held.append(_lock_is_held())
-        original(name)
+        original(records)
 
-    monkeypatch.setattr(profiles, "forget", forget)
+    monkeypatch.setattr(profiles, "_write", write)
     assert _use(cfg).remembered is None
     assert held == [True]
     assert "main" not in profiles.read()
@@ -776,6 +776,64 @@ def test_use_remembered_unreadable_records(
     err = capsys.readouterr().err
     assert str(path) in err
     assert "删除" in err
+
+
+def test_reset_without_subscription_evidence_preserves_both_files(
+    cfg: Config, capsys: pytest.CaptureFixture[str], fake_gateway: FakeGateway
+) -> None:
+    del cfg
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _save_in_view("model-b")
+    files = (paths.profiles_file(), view.view_dir() / "settings.json")
+    original = [path.read_bytes() for path in files]
+    assert cli.main(["profile", "reset", "main"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "归属" in output.err
+    assert [path.read_bytes() for path in files] == original
+    assert not fake_gateway.requests()
+
+
+@pytest.mark.parametrize("name", ["main", "--all"])
+@pytest.mark.parametrize("problem", ["json", "read", "invalid-model", "reread"])
+def test_reset_requires_readable_view(
+    cfg: Config, name: str, problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del cfg
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _cache_definitions({"codex": ["model-b"]})
+    _save_in_view("model-b")
+    settings = view.view_dir() / "settings.json"
+    if problem == "json":
+        settings.write_text("{bad")
+    elif problem == "invalid-model":
+        settings.write_text('{"model": 42}')
+    original = settings.read_bytes(), paths.profiles_file().read_bytes()
+    read = Path.read_text
+    reads = 0
+
+    def observe(
+        path: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        nonlocal reads
+        if path == settings:
+            reads += 1
+            if problem == "read" or (problem == "reread" and reads == 2):
+                raise PermissionError
+        return read(path, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    assert cli.main(["profile", "reset", name]) == 1
+    assert (settings.read_bytes(), paths.profiles_file().read_bytes()) == original
+
+
+def test_late_absorber_does_not_rewrite_unchanged_selection(cfg: Config) -> None:
+    _cache_definitions({"codex": ["model-b"]})
+    _save_in_view("model-b")
+    assert launch.absorb_from_view(cfg, found=SAVE_PROOF) == "model-b"
+    original = paths.profiles_file().stat()
+    launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
+    assert paths.profiles_file().stat().st_ino == original.st_ino
 
 
 def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:

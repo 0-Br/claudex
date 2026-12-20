@@ -1126,6 +1126,33 @@ def test_broken_link_repaired(ready: Path) -> None:
     assert link.is_symlink()
 
 
+def test_fix_distinguishes_pending_merges_and_failed_links(
+    ready: Path, main_claude: MainClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = view.view_dir()
+    pending = directory / "new-item"
+    pending.write_bytes(b"keep")
+    broken = directory / "CLAUDE.md"
+    broken.unlink()
+    symlink = Path.symlink_to
+
+    def fail_one(
+        path: Path, target: str | Path, target_is_directory: bool = False
+    ) -> None:
+        if path == broken:
+            raise PermissionError
+        symlink(path, target, target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", fail_one)
+    items = _of(_run(ready, fix=True), "视图")
+    assert not any(f.level == "ok" and "已重建" in f.message for f in items)
+    assert any(f.level == "info" and pending.name in f.message for f in items)
+    assert any(f.level == "fail" and broken.name in f.message for f in items)
+    assert pending.read_bytes() == b"keep"
+    assert not (main_claude.dir / pending.name).exists()
+    assert not broken.is_symlink()
+
+
 def test_stranded_entry_reported_with_handling(
     ready: Path, main_claude: MainClaude
 ) -> None:
@@ -1279,6 +1306,7 @@ def test_special_view_files_are_reported_without_fixing_or_merging(
         assert foreign_link.is_symlink()
         assert not login.is_symlink()
         assert login.stat().st_mode == login_mode
+        assert login.read_bytes() == b"synthetic-independent-login"
     assert ordinary.is_symlink()
     for _ in range(2):
         view.sync()

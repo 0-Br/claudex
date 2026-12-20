@@ -1061,26 +1061,30 @@ def _section_view(ctx: _Context) -> None:
         return
     for name in view.OWN_FILES:
         _check_mode(ctx, section, current / name, FILE_MODE, "warn")
+    if state.broken and ctx.fix:
+        rebuilt = view.repair()
+        state = view.inspect()
+        if rebuilt:
+            _add(ctx, section, "ok", f"已重建视图目录里的链接：{'、'.join(rebuilt)}")
     if state.broken:
-        names = "、".join(state.broken)
-        if ctx.fix:
-            rebuilt = view.repair()
-            _add(
-                ctx,
-                section,
-                "ok",
-                f"已重建视图目录里的链接：{'、'.join(rebuilt) or '无'}",
-            )
-        else:
-            _add(
-                ctx,
-                section,
-                "warn",
-                f"视图目录里缺失或指错的链接：{names}",
-                "运行 claudex doctor --fix 重建",
-            )
-    else:
+        _add(
+            ctx,
+            section,
+            "fail" if ctx.fix else "warn",
+            f"视图目录里缺失或指错的链接：{'、'.join(state.broken)}",
+            "核对视图目录的写入权限后重试"
+            if ctx.fix
+            else "运行 claudex doctor --fix 重建",
+        )
+    elif not state.pending and not state.stranded:
         _add(ctx, section, "ok", "视图目录里需要共享的链接均正常")
+    if state.pending:
+        _add(
+            ctx,
+            section,
+            "info",
+            f"下次正常启动时将尝试并入主配置：{'、'.join(state.pending)}",
+        )
     main = view.main_claude_dir()
     if state.independent_login:
         _add(

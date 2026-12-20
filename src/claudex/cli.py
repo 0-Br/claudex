@@ -478,11 +478,21 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
     return 0
 
 
+def _drop_pending(pending: view.PendingSave) -> None:
+    """客户端不参与视图锁；再次读取失败或保存值变化时保留原记录。"""
+    pending.drop()
+    if pending.model is not None:
+        raise ClaudexError(
+            "视图设置已变化或无法读取，未重置",
+            "请检查视图设置，并确认其他会话不再保存模型后重试",
+        )
+
+
 def _profile(args: list[str]) -> int:
     """`profile reset <名>|--all`：删去 profile 记住的主模型（设计 1.5）。
 
-    在视图目录的锁之下进行，并同时去掉视图用户设置里还没有读出、归属到被重置的
-    profile 的保存（`--all` 时不论归属），使下一次启动确实从 `main` 开始。
+    离线核实当前视图中待处理的保存，确认归属后再删除记录。全量操作不区分归属，
+    但仍需确认设置可读。正在运行的客户端仍可能另行保存。
     """
     if args[:1] != ["reset"] or len(args[1:]) != 1:
         raise UsageError(
@@ -490,37 +500,38 @@ def _profile(args: list[str]) -> int:
         )
     # 取值按原样当作名字（profile 名可以以 - 起头），只有 --all 例外
     name = args[1]
-    if name == "--all":
-        with view.pending_save() as pending:
-            profiles.forget(None)
-            dropped = pending.model
-            pending.drop()
-        if dropped is not None:
-            emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
-        emit("已删除全部 profile 记住的主模型；下次启动时各 profile 均从 main 开始")
-        return 0
-    config = _config()
+    config = None if name == "--all" else _config()
+    record = None
     with view.pending_save() as pending:
-        records = profiles.read()
-        if name not in config.profiles and name not in records:
-            known = "、".join(dict.fromkeys([*config.profiles, *records]))
-            raise UsageError(
-                f"配置里没有名为 {name!r} 的 profile，也没有 {name!r} 记住的主模型",
-                f"已有的 profile 与记录是 {known}",
+        if not pending.readable:
+            raise ClaudexError(
+                "无法核实视图设置中保存的主模型，未重置",
+                f"请检查 {view.view_dir() / view.SETTINGS_NAME} 的内容和读取权限后重试",
             )
         dropped = pending.model
-        if dropped is not None:
-            channels = lineup.cached_definition_ids()
-            _refs, owners = launch.saved_owner(config, dropped, channels)
-            if [owner for owner, _ref in owners] == [name]:
-                pending.drop()
-            else:
-                dropped = None
-        record = records.get(name)
-        if record is not None:
-            profiles.forget(name)
+        if config is None:
+            _drop_pending(pending)
+            profiles.forget(None)
+        else:
+            with profiles.edit() as records:
+                if name not in config.profiles and name not in records:
+                    known = "、".join(dict.fromkeys([*config.profiles, *records]))
+                    raise UsageError(
+                        f"配置和记忆中都没有名为 {name!r} 的 profile",
+                        f"已有的 profile 与记录是 {known}",
+                    )
+                if dropped is not None and profiles.reset_includes(
+                    config, name, dropped, lineup.cached_definition_ids()
+                ):
+                    _drop_pending(pending)
+                else:
+                    dropped = None
+                record = records.pop(name, None)
     if dropped is not None:
         emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
+    if config is None:
+        emit("已删除全部 profile 记住的主模型；下次启动时各 profile 均从 main 开始")
+        return 0
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
