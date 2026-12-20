@@ -1599,8 +1599,17 @@ def test_launch_keeps_independent_login_and_splits_old_runtime(
 
 
 def test_launch_execs_claude(
-    ready: object, run_claudex: RunClaudex, fake_claude: FakeClaude
+    ready: object,
+    run_claudex: RunClaudex,
+    fake_claude: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("CLAUDEX_SESSION_STARTED_AT", "1700000000")
+    before = time.time()
     code, _out, err = _run(run_claudex, "--", "--resume", "--model", "x")
     assert code == 0, err
     (run,) = fake_claude.runs()
@@ -1611,6 +1620,18 @@ def test_launch_execs_claude(
     env = run["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CONFIG_DIR"] == str(view.view_dir())
+    assert run["cwd"] == str(work)
+    started = "CLAUDEX_SESSION_STARTED_AT"
+    assert started in env
+    assert before <= float(env[started]) <= time.time()
+    settings_path = Path(argv[1])
+    record_path = Path(
+        json.loads(settings_path.read_text())["env"]["CLAUDEX_SESSION_FILE"]
+    )
+    for file in (settings_path, record_path):
+        content = file.read_text()
+        assert started not in content
+        assert env[started] not in content
     assert run["cleared_env_present"] == []
     # 使用者自己设的压缩窗口照传（设计 1.1 第 11 条）
     assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "123"
