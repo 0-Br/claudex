@@ -391,8 +391,8 @@ def _check_credential(
     # 停用与要重新登录的那一份记问题，与是否被五个位置用到无关（设计 0.5 1.4）。
     # 错误状态的那一份只记提醒
     bad: Level = "warn" if usable else "fail"
-    for entry in entries:
-        label = f"来源 {name} 的凭据 {entry.get('auth_index')}"
+    for index, entry in enumerate(entries, start=1):
+        label = f"来源 {name} 的凭据 {index}"
         state = quota.credential_state(entry)
         if state == "disabled":
             _report_disabled(ctx, section, name, label, entry, bad)
@@ -401,7 +401,7 @@ def _check_credential(
                 ctx,
                 section,
                 "warn",
-                f"{label} 处于错误状态{_status_text(entry)}",
+                f"{label} 处于错误状态",
                 f"运行 claudex login {name} 重新登录；如仍失败，查看网关的日志",
             )
         elif state == "sign_in":
@@ -442,14 +442,6 @@ def _check_credential(
     )
 
 
-def _status_text(entry: dict[str, object]) -> str:
-    """凭据的 `status_message`（网关已经处理过的说明文字）；为空时不写。"""
-    message = entry.get("status_message")
-    if isinstance(message, str) and message.strip():
-        return f"（网关的说明：{message.strip()}）"
-    return ""
-
-
 def _report_disabled(
     ctx: _Context,
     section: str,
@@ -466,7 +458,7 @@ def _report_disabled(
             ctx,
             section,
             level,
-            f"{label} 已被网关停用{_status_text(entry)}：上游以违反服务条款为由停用"
+            f"{label} 已被网关停用：上游以违反服务条款为由停用"
             "这份凭据，申诉入口记录在网关的凭据记录中",
             "按网关凭据记录中的申诉入口提出申诉；或者改用另一个账户，运行 "
             f"claudex login {name}",
@@ -476,7 +468,7 @@ def _report_disabled(
         ctx,
         section,
         level,
-        f"{label} 已被网关停用{_status_text(entry)}",
+        f"{label} 已被网关停用",
         f"运行 claudex login {name} 重新登录，或者在网关中重新启用这份凭据",
     )
 
@@ -1219,7 +1211,7 @@ def run(config_path: Path, *, fix: bool) -> list[Finding]:
                     ctx,
                     name,
                     "fail",
-                    f"本节出错：{type(error).__name__}：{error}",
+                    f"本节出错：{type(error).__name__}",
                     "请将这条输出报告给维护者",
                 )
     order = {name: index for index, (name, _) in enumerate(_SECTIONS)}

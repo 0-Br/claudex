@@ -9,6 +9,8 @@ profile 直接写出主模型与四个级别各用哪个模型，引用在读配
 import fnmatch
 import hashlib
 import json
+import math
+import os
 import re
 import tomllib
 from collections.abc import Mapping
@@ -26,6 +28,9 @@ from yaml.scanner import ScannerError
 from claudex import paths
 from claudex.effort import LEVELS, EffortLevel
 from claudex.output import ConfigError
+
+RESERVED_CLIENT_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL")
+CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 
 type Tier = Literal["fable", "opus", "sonnet", "haiku"]
 type SourceType = Literal["codex", "antigravity", "openrouter", "openai", "anthropic"]
@@ -820,6 +825,31 @@ def read_gateway_routes() -> GatewayRoutes | None:
     return gateway_routes(cast("dict[str, object]", document))
 
 
+def _check_yaml_value(value: object, where: _Where, parents: set[int]) -> None:
+    """只校验生成摘要所需的值域，报错不回显配置值。"""
+    if value is None or isinstance(value, str | int):
+        return
+    if isinstance(value, float) and math.isfinite(value):
+        return
+    if not isinstance(value, dict | list):
+        raise where.fail(
+            f"无法处理 {type(value).__name__} 类型",
+            "请使用 JSON 可表示的值；日期请加引号",
+        )
+    if id(value) in parents:
+        raise where.fail("片段存在循环引用", "请断开 YAML 别名的循环")
+    parents.add(id(value))
+    if isinstance(value, list):
+        for index, item in enumerate(cast("list[object]", value)):
+            _check_yaml_value(item, where / index, parents)
+    else:
+        for key, item in cast("dict[object, object]", value).items():
+            if not isinstance(key, str):
+                raise where.fail("映射键应为字符串", "请给非字符串键加引号")
+            _check_yaml_value(item, where / key, parents)
+    parents.remove(id(value))
+
+
 def load_gateway_extra() -> dict[str, object]:
     """读取并校验 `gateway.extra.yaml`。
 
@@ -854,6 +884,7 @@ def load_gateway_extra() -> dict[str, object]:
         raise ConfigError(f"{path} 的顶层应当是一个映射", "按网关 v8 的布局写")
     document = cast("dict[str, object]", loaded)
     root = _Where(path)
+    _check_yaml_value(document, root, set())
     for key, hint in OLD_EXTRA_KEYS.items():
         if key in document:
             raise (root / key).fail("这是网关旧布局的写法", hint)
@@ -898,6 +929,19 @@ def _yaml_error_text(path: Path, error: yaml.YAMLError) -> str:
     return f"{path} 不是合法的 YAML：{where}，{kind}"
 
 
+def _check_headers(headers: object, location: str) -> None:
+    """在复制自定义请求头之前检查认证头，错误只指出头名。"""
+    if not isinstance(headers, str):
+        raise ConfigError(f"{location} 应为字符串", "每行写一个请求头")
+    for line in headers.splitlines():
+        name = line.partition(":")[0].strip().lower()
+        if name in ("authorization", "x-api-key"):
+            raise ConfigError(
+                f"{location} 不接受认证头 {name}",
+                "请移除该头，使用来源的 key 或登录凭据",
+            )
+
+
 def load_claude_extra() -> dict[str, object]:
     """读取 `claude.extra.json`，作为启动设置的基底。
 
@@ -909,8 +953,11 @@ def load_claude_extra() -> dict[str, object]:
     异常
     ----------
     ConfigError
-        不是合法的 JSON，或者顶层不是对象。
+        JSON 无效、环境设置与启动器冲突，或者片段与继承环境提供了认证头。
     """
+    _check_headers(
+        os.environ.get(CUSTOM_HEADERS_ENV, ""), f"环境变量 {CUSTOM_HEADERS_ENV}"
+    )
     path = paths.claude_extra_file()
     if not path.exists():
         return {}
@@ -925,4 +972,14 @@ def load_claude_extra() -> dict[str, object]:
         ) from None
     if not isinstance(loaded, dict):
         raise ConfigError(f"{path} 的顶层应当是一个 JSON 对象")
-    return cast("dict[str, object]", loaded)
+    document = cast("dict[str, object]", loaded)
+    where = _Where(path) / "env"
+    env = _table(document.get("env", {}), where)
+    for name in RESERVED_CLIENT_ENV:
+        if name in env:
+            raise (where / name).fail(
+                "该变量由启动器管理", "请从片段移除，在 claudex 中配置来源和主模型"
+            )
+    if CUSTOM_HEADERS_ENV in env:
+        _check_headers(env[CUSTOM_HEADERS_ENV], f"{path} 里 env.{CUSTOM_HEADERS_ENV}")
+    return document

@@ -44,9 +44,15 @@ _claudex_refs() {
   claudex models 2>/dev/null | sed -n 's/^  \([a-z0-9-]*\/[^ ]*\).*/\1/p'
 }
 
-# 以候选词填写 COMPREPLY
+# 动态候选按行匹配，不让 shell 展开模型名中的特殊字符。
 _claudex_reply() {
-  mapfile -t COMPREPLY < <(compgen -W "$1" -- "$2")
+  local candidate
+  COMPREPLY=()
+  while IFS= read -r candidate; do
+    [[ -n $candidate && $candidate == "$2"* ]] || continue
+    printf -v candidate '%q' "$candidate"
+    COMPREPLY+=("$candidate")
+  done <<<"${1// /$'\n'}"
 }
 
 _claudex() {

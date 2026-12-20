@@ -188,6 +188,32 @@ def _cache_text() -> str:
     return paths.quota_cache_file().read_text(encoding="utf-8")
 
 
+def test_subscription_request_contract(env: Config, fake_gateway: FakeGateway) -> None:
+    quota.refresh(env)
+    calls = {
+        entry["body"]["url"]: entry["body"]
+        for entry in fake_gateway.requests()
+        if entry.get("path") == "/v8/management/requests/api-call"
+        and isinstance(entry["body"], dict)
+    }
+    assert calls[CODEX_URL]["method"] == "GET"
+    assert calls[AG_URL]["method"] == "POST"
+    assert json.loads(calls[AG_URL]["data"]) == {"project": "project-placeholder"}
+    for url in (CODEX_URL, AG_URL):
+        assert calls[url]["header"]["Authorization"] == "Bearer $TOKEN$"
+
+
+def test_balance_redirect_does_not_reach_target(
+    env: Config, fake_services: FakeServices
+) -> None:
+    fake_services.openrouter.redirect(
+        "/api/v1/credits", fake_services.releases.url + "/target"
+    )
+    item = quota.refresh(env).items["or"]
+    assert item.failure == "upstream_error"
+    assert len(fake_services.releases.requests) == 0
+
+
 def test_codex_windows(env: Config) -> None:
     snapshot = quota.refresh(env)
     item = snapshot.items["sub"]

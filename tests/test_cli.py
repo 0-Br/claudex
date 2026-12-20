@@ -760,6 +760,11 @@ def _drop_context_of_model_h() -> None:
     )
 
 
+def test_completion_preserves_literal_model_chars(tmp_path: Path) -> None:
+    words = _completion_refs("  sub/model-$UNSET  Model\n  sub/model-a  A\n", tmp_path)
+    assert words == [r"sub/model-\$UNSET", "sub/model-a"]
+
+
 def _completion_refs(models_output: str, tmp_path: Path) -> list[str]:
     """把 `claudex models` 的输出交给真实的补全脚本，取它补给 `--haiku` 的引用。"""
     output = tmp_path / "models.txt"
@@ -1074,6 +1079,23 @@ def test_models_upstream(
     assert capsys.readouterr().out == "model-h\nmodel-k\n"
     request = fake_services.openrouter.requests[0]
     assert request.headers["authorization"] == f"Bearer {keys['oa']}"
+
+
+def test_upstream_redirect_hides_address_and_does_not_follow(
+    write_config: WriteConfig,
+    write_keys: WriteKeys,
+    fake_services: FakeServices,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service = fake_services.openrouter
+    _write(write_config, base_url=f"{service.url}/private-marker")
+    write_keys("oa")
+    service.redirect("/private-marker/models", fake_services.releases.url + "/target")
+    assert cli.main(["models", "oa", "--upstream"]) == 1
+    error = capsys.readouterr().err
+    assert len(fake_services.releases.requests) == 0
+    assert "private-marker" not in error
+    assert "302" in error
 
 
 def test_models_upstream_truncated_body_fails_without_retry(

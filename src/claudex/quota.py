@@ -31,7 +31,7 @@ from typing import Literal, cast
 
 from claudex import keys, paths
 from claudex.config import Config, Source
-from claudex.gateway.client import GatewayClient
+from claudex.gateway.client import AUTHENTICATED_OPENER, GatewayClient
 from claudex.output import ClaudexError, GatewayError
 
 # 网关凭据清单里一项的状态，见 `credential_state`
@@ -466,7 +466,7 @@ def _read_openrouter(source: Source, read: SourceQuota) -> SourceQuota:
         OPENROUTER_CREDITS_URL, headers={"Authorization": f"Bearer {key}"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with AUTHENTICATED_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             payload: object = json.loads(response.read())
     except urllib.error.HTTPError as error:
         error.close()

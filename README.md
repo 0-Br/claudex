@@ -191,11 +191,13 @@ OpenRouter 目录缓存 24 小时，`claudex models --refresh` 可以提前刷�
 
 `gateway.extra.yaml` 按 CLIProxyAPI v8 的布局写网关自己的设置，claudex 将这份文件并入生成的网关配置：映射逐层合并；`api-keys` 与 `requests.payload` 之下的各个列表，片段的项在前，claudex 生成的项在后。监听的地址与端口、两枚本机 key、OAuth 凭据目录、缓存库的位置，以及与 claudex 来源同名的上游项，由 claudex 生成，片段里写了会报错。旧布局的写法（顶层的 `host`、`port`、`auth-dir`、`openai-compatibility` 等）同样报错，并指向 v8 的写法。
 
-需要逐层合并的配置项应当写成映射。例如只需保留 claudex 生成的监听设置时，可以省略 `server`，也可以写 `server: {}`。单独写一行 `server:` 表示空值，会遮蔽生成的设置，因此 claudex 会报错。
+网关片段使用字符串键，值应能用 JSON 表示。日期一类的文本请加引号，避免 YAML 将它解析为日期对象。需要逐层合并的配置项应当写成映射。例如只需保留 claudex 生成的监听设置时，可以省略 `server`，也可以写 `server: {}`。单独写一行 `server:` 表示空值，会遮蔽生成的设置，因此 claudex 会报错。
 
 `claude.extra.json` 是 Claude Code 启动设置的基底。claudex 生成的键覆盖其中的同名键，其余原样保留。`modelSettings` 以网关模型 id 为键，同一模型内按字段合并。例如，`examples/claude.extra.json` 为 `or/vendor-model-c` 设置了 `effortLevel` 和 `autoCompactWindow`。claudex 写入这个模型的 `maxEffortLevel` 时，会保留前两项；如果片段也指定了 `maxEffortLevel`，以 claudex 生成的上限为准。
 
-`env.ANTHROPIC_CUSTOM_HEADERS` 可以写入自定义请求头，每行一个。片段里的设置优先于继承的环境变量。`X-Claudex-Tier` 是保留头，claudex 会从两处去掉这个头，只在指定 `--fast` 时添加一次。
+请在 `claudex.toml` 里选定模型，使用 `claudex key set` 或 `claudex login` 配置来源。`claude.extra.json` 的 `env` 不接受 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_MODEL`。自定义请求头中也不能包含 `Authorization` 或 `x-api-key`，无论来自片段还是继承的环境。存在冲突时，claudex 会在准备网关之前报错。
+
+`env.ANTHROPIC_CUSTOM_HEADERS` 可以写入其他自定义请求头，每行一个。片段里的设置优先于继承的环境变量。`X-Claudex-Tier` 是保留头，claudex 会从两处去掉这个头，只在指定 `--fast` 时添加一次。
 
 ## 6. 启动与选模型
 
@@ -327,6 +329,8 @@ Claude Code 在视图目录里新建的其他文件或目录，claudex 会在下
 | profile | 逐个 profile 列出五个位置与 `menu`，标出不在清单里或者不可用的模型（不拦启动）；各 profile 记住的主模型；配置里已经删除、只剩记录的 profile |
 | Claude Code | 检查 `CLAUDEX_CLAUDE_BIN` 指定的文件或 `PATH` 上的 `claude` 是否可执行，另报版本查询结果；检查能否找到状态栏渲染器的程序 |
 | 视图 | 共享链接是否完整；独立登录文件的位置和待拆分的旧链接；其他未能并入您配置的条目与处理办法；claudex 一侧的设置改动（只写键的路径与改动的种类）；您的用户设置里的 `model` 是不是网关的模型 id；用户设置里有没有从主目录启动时会作为项目设置生效的模型一类的键 |
+
+同一来源的多份凭据按本次清单中的顺序编号。诊断不显示凭据标识和上游返回的状态原文。
 
 网关未运行时，依赖网关的各项标为说明，不算问题。`--fix` 只修复几类确定的问题：收紧文件与目录的权限，删除残留的进程记录，重新生成与输入不一致的网关配置，刷新缓存，重建视图目录里缺失或指错的链接，删除 0.1 遗留的状态文件。`--fix` 不触碰 claudex 一侧的设置改动，不搬动视图目录里不是链接的条目，对您的 Claude 配置只读取。
 
@@ -477,6 +481,7 @@ claudex 默认启用两项网关设置：
 
 - key 只从权限为 0600 的文件读取，只写入权限为 0600 的网关配置，不进入命令行参数、日志、错误信息、启动设置与缓存。
 - 网关只监听回环地址；claudex 对本机网关的请求不经环境里的代理。
+- claudex 访问本机网关、直连上游查询模型或查询 OpenRouter 余额时不跟随 HTTP 重定向。请配置最终服务地址。订阅额度由网关代为查询，网关向服务商发出的请求和网关自己的日志由网关管理。
 - 生成的网关配置、key 文件、OAuth 凭据目录与网关的日志都含凭据或凭据的片段，备份与同步时请排除这些文件与目录。
 - 视图目录可能含有独立的登录凭据。即使跳过链接，备份工具也可能收录这些文件；跟随链接时还会读到共享的凭据、会话记录和其他配置。请将视图目录与 Claude 配置目录同样保护。
 - 下载的网关归档先核对校验和与成员的路径，再解包。

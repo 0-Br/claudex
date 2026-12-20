@@ -499,6 +499,7 @@ def test_reply_failure_skips_the_rest(cfg: Config) -> None:
     assert dict(result.efforts) == {}
     assert result.error is not None
     assert "500" in result.error
+    assert "boom" not in result.error
 
 
 def test_several_refs(cfg: Config) -> None:

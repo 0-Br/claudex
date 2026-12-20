@@ -967,6 +967,30 @@ def _write_claude_extra(tmp_path: Path, text: str) -> None:
     (directory / "claude.extra.json").write_text(text, encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "field", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"]
+)
+def test_claude_extra_rejects_reserved_env(tmp_path: Path, field: str) -> None:
+    _write_claude_extra(tmp_path, '{"env": {"' + field + '": "private-marker"}}')
+    with pytest.raises(ConfigError) as caught:
+        config.load_claude_extra()
+    assert field in caught.value.message
+    assert "private-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "raw", ["2030-01-01", "{1: private-marker, text: 2}", "&item [*item]"]
+)
+def test_gateway_extra_rejects_unrepresentable_values(tmp_path: Path, raw: str) -> None:
+    directory = tmp_path / "config"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    (directory / "gateway.extra.yaml").write_text(f"extra: {raw}\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as caught:
+        config.load_gateway_extra()
+    assert "extra" in caught.value.message
+    assert "private-marker" not in str(caught.value)
+
+
 def test_claude_extra_missing_is_empty() -> None:
     assert config.load_claude_extra() == {}
 

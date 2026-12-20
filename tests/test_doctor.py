@@ -428,12 +428,12 @@ def test_credential_one_usable_is_enough(
 def test_credential_error_is_warn_not_usable(
     ready: Path, fake_gateway: FakeGateway
 ) -> None:
-    """错误状态的凭据：记提醒并附上 status_message；它不算可用，没有 ok 的行。"""
+    """错误状态的凭据不算可用，提醒不复述外部提供的文本。"""
     _with_credentials(
         fake_gateway,
         credential(
             "codex",
-            "1",
+            "synthetic-index",
             "u@example.invalid",
             status="error",
             unavailable=True,
@@ -443,7 +443,8 @@ def test_credential_error_is_warn_not_usable(
     findings = _sub_findings(ready)
     errored = [f for f in findings if "的凭据 1 处于错误状态" in f.message]
     assert [f.level for f in errored] == ["warn"]
-    assert "token expired" in errored[0].message
+    assert "token expired" not in errored[0].message
+    assert "synthetic-index" not in _text(findings)
     # 这一份只记提醒；来源因此没有可用的凭据，由汇总的一行记问题
     fails = [f for f in findings if f.level == "fail"]
     assert [f.message.split("：")[0] for f in fails] == ["来源 sub 没有可用的凭据"]
@@ -464,7 +465,7 @@ def test_credential_error_beside_usable_is_warn(
     assert "fail" not in {f.level for f in findings}
 
 
-def test_credential_disabled_shows_status_message(
+def test_credential_disabled_hides_status_message(
     ready: Path, fake_gateway: FakeGateway
 ) -> None:
     _with_credentials(
@@ -479,9 +480,8 @@ def test_credential_disabled_shows_status_message(
         ),
     )
     findings = _sub_findings(ready)
-    assert any(
-        f.level == "fail" and "disabled (invalid grant)" in f.message for f in findings
-    )
+    assert any(f.level == "fail" and "停用" in f.message for f in findings)
+    assert "disabled (invalid grant)" not in _text(findings)
 
 
 def test_credential_only_errors_used_is_fail(
@@ -1303,8 +1303,9 @@ def test_section_error_does_not_stop_others(
     findings = _run(ready)
     assert {f.section for f in findings} == SECTIONS
     assert any(
-        f.level == "fail" and "injected" in f.message for f in _of(findings, "视图")
+        f.level == "fail" and "RuntimeError" in f.message for f in _of(findings, "视图")
     )
+    assert "injected" not in _text(findings)
 
 
 def test_fix_leaves_main_config_untouched(ready: Path, main_claude: MainClaude) -> None:

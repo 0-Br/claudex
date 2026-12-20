@@ -121,6 +121,23 @@ def test_registry_failure_does_not_expose_name_query_or_body(
     _assert_no_keys(caught.value)
 
 
+@pytest.mark.parametrize("management", [False, True])
+def test_gateway_redirect_stops_at_first_service(
+    fake_services: FakeServices, management: bool
+) -> None:
+    service = fake_services.openrouter
+    path = "/v8/management/credentials" if management else "/v1/models"
+    service.redirect(path, fake_services.releases.url + "/target")
+    client = GatewayClient(
+        int(service.url.rsplit(":", 1)[1]), CLIENT_KEY, MANAGEMENT_KEY
+    )
+    with pytest.raises(GatewayError) as caught:
+        (client.credentials if management else client.models)()
+    assert len(fake_services.releases.requests) == 0
+    assert "302" in caught.value.message
+    _assert_no_keys(caught.value)
+
+
 def test_api_call(port: int) -> None:
     client = GatewayClient(port, CLIENT_KEY, MANAGEMENT_KEY)
     status, body = client.api_call(

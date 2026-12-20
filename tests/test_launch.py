@@ -1192,6 +1192,36 @@ def test_settings_fast_headers_from_inherited(
     assert headers == "X-A: 1\nX-Claudex-Tier: fast"
 
 
+@pytest.mark.parametrize("header", ["Authorization", "x-API-Key"])
+@pytest.mark.parametrize("source", ["extra", "inherited"])
+def test_auth_headers_rejected_before_start(
+    ready: object,
+    roots: Roots,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_claude: FakeClaude,
+    fake_gateway: FakeGateway,
+    run_claudex: RunClaudex,
+    source: str,
+    header: str,
+) -> None:
+    del ready
+    value = f"X-Keep: 1\n{header}: private-marker"
+    if source == "extra":
+        (roots.config / "claude.extra.json").write_text(
+            json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": value}}), encoding="utf-8"
+        )
+    else:
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", value)
+    result = run_claudex("--fast")
+    assert result.returncode == 1
+    error = result.stderr
+    assert header.lower() in error.lower()
+    assert "private-marker" not in error
+    assert fake_gateway.requests() == []
+    assert fake_claude.runs() == []
+    assert not paths.sessions_dir().exists()
+
+
 def test_settings_fast_headers_from_extra(
     cfg: Config, roots: Roots, monkeypatch: pytest.MonkeyPatch
 ) -> None:

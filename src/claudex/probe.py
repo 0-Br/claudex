@@ -10,7 +10,6 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
 
 from claudex import keys, lineup
 from claudex.config import GENERIC_TYPES, Config, gateway_id_for, parse_ref
@@ -24,7 +23,6 @@ from claudex.output import ConfigError, GatewayError, UsageError
 PROBE_TIMEOUT = 120.0
 MAX_TOKENS = 32
 HTTP_OK = 200
-ERROR_TEXT_LIMIT = 200
 INPUT_SOURCE_TYPES = ("openrouter", "openai")
 PROMPT = "Reply with the single word OK."
 PROBE_TOOL = {
@@ -50,7 +48,7 @@ class ProbeResult:
     `reply` 为假时其余各项没有检验：`tools` 与 `image` 为 None，`efforts` 为空。
     `tools` 表示是否接受工具声明，不验证模型是否调用了工具。
     `efforts` 是检验过的档位到是否被接受；`efforts_note` 说明没有检验全部五档的原因。
-    `error` 是应答失败时的状态码与上游的消息；`suggestion` 是可以写入配置的几行。
+    `error` 说明失败类别或状态码，不复述应答。`suggestion` 给出配置建议。
     """
 
     ref: str
@@ -70,21 +68,6 @@ def _base(gateway_id: str) -> dict[str, object]:
         "max_tokens": MAX_TOKENS,
         "messages": [{"role": "user", "content": PROMPT}],
     }
-
-
-def _error_text(status: int, text: str) -> str:
-    message = text
-    try:
-        loaded: object = json.loads(text)
-    except json.JSONDecodeError:
-        loaded = None
-    if isinstance(loaded, dict):
-        error = cast("dict[str, object]", loaded).get("error")
-        if isinstance(error, dict):
-            message = str(cast("dict[str, object]", error).get("message", text))
-        elif isinstance(error, str):
-            message = error
-    return f"状态码 {status}：{message[:ERROR_TEXT_LIMIT]}"
 
 
 def _accepted(client: GatewayClient, body: Mapping[str, object]) -> bool:
@@ -137,14 +120,17 @@ def _probe_one(
     model = item.model if item is not None else found.get(ref)
     gateway_id = model.gateway_id if model else gateway_id_for(source, upstream)
     try:
-        status, text = client.messages(_base(gateway_id))
+        status, _text = client.messages(_base(gateway_id))
     except GatewayError as error:
         _require_healthy(health, ref)
         return ProbeResult(ref, gateway_id, reply=False, error=_skipped(error))
     if status != HTTP_OK:
         _require_healthy(health, ref)
         return ProbeResult(
-            ref, gateway_id, reply=False, error=_error_text(status, text)
+            ref,
+            gateway_id,
+            reply=False,
+            error=f"请求失败，状态码 {status}；请检查来源与网关状态",
         )
     try:
         return _checks(client, ref, gateway_id, model, source.type)

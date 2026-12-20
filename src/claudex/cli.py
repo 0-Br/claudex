@@ -46,7 +46,11 @@ from claudex.config import (
     load_config,
 )
 from claudex.gateway import install, process, render
-from claudex.gateway.client import ANTHROPIC_VERSION, GatewayClient
+from claudex.gateway.client import (
+    ANTHROPIC_VERSION,
+    AUTHENTICATED_OPENER,
+    GatewayClient,
+)
 from claudex.output import (
     ClaudexError,
     ConfigError,
@@ -440,27 +444,25 @@ def _upstream_models(config: Config, name: str, *, as_json: bool) -> int:
         if source.type == "anthropic"
         else {"Authorization": f"Bearer {key}"}
     )
-    request = urllib.request.Request(url, headers=headers)
+    hint = f"请检查来源 {name} 的地址、网络和 key"
     try:
-        with urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT) as response:
+        request = urllib.request.Request(url, headers=headers)
+        with AUTHENTICATED_OPENER.open(request, timeout=UPSTREAM_TIMEOUT) as response:
             payload: object = json.loads(response.read())
     except urllib.error.HTTPError as error:
         error.close()
-        raise GatewayError(f"上游 {url} 返回状态码 {error.code}") from None
-    except (
-        urllib.error.URLError,
-        OSError,
-        ValueError,
-        http.client.IncompleteRead,
-    ) as error:
-        raise GatewayError(f"请求上游 {url} 失败：{error}") from None
+        raise GatewayError(f"上游 {name} 返回状态码 {error.code}", hint) from None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise GatewayError(
+            f"请求上游 {name} 失败：{type(error).__name__}", hint
+        ) from None
     data = (
         cast("dict[str, object]", payload).get("data")
         if isinstance(payload, dict)
         else None
     )
     if not isinstance(data, list):
-        raise GatewayError(f"上游 {url} 的应答里没有 data 列表")
+        raise GatewayError(f"上游 {name} 的应答里没有 data 列表", hint)
     ids = [
         str(cast("dict[str, object]", item).get("id"))
         for item in cast("list[object]", data)
