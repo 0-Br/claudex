@@ -4,7 +4,6 @@
 网关与 `claude` 都是假的。每个启动的用例之后断言伪造的主设置没有变化。
 """
 
-import fcntl
 import json
 import os
 import stat
@@ -35,6 +34,7 @@ from conftest import (
     MainClaude,
     Roots,
     free_port,
+    lock_held,
 )
 from fake_gateway import credential, definition
 from fake_services import OPENROUTER_CATALOG, FakeServices
@@ -560,14 +560,7 @@ def test_absorb_from_view_records_under_view_lock(
     original = profiles.remember
 
     def remember(name: str, ref: str, main: str) -> None:
-        with lock.open("a") as other:
-            try:
-                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                held.append(True)
-            else:
-                fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-                held.append(False)
+        held.append(lock_held(lock))
         original(name, ref, main)
 
     monkeypatch.setattr(profiles, "remember", remember)
@@ -693,14 +686,7 @@ def test_use_remembered_candidate(cfg: Config) -> None:
 
 def _lock_is_held() -> bool:
     root = paths.ensure_private_dir(paths.views_root())
-    lock = root / f"{view.view_dir().name}.lock"
-    with lock.open("a") as other:
-        try:
-            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-        return False
+    return lock_held(root / f"{view.view_dir().name}.lock")
 
 
 def test_use_remembered_main_changed_forgets_under_lock(
@@ -746,6 +732,13 @@ def test_use_remembered_rereads_under_lock(
 def test_reset_keeps_pending_save_held_by_several(cfg: Config) -> None:
     """保存的模型同时属于被重置的与别的 profile（不归属）：reset 不去掉它。"""
     _save_in_view("or/vendor-model-c")
+    # 未排除订阅同名时拒绝重置；明确排除后，两项共享的通用模型仍不属于单项。
+    assert cli.main(["profile", "reset", "main"]) == 1
+    assert _view_model() == "or/vendor-model-c"
+    path = paths.config_file()
+    path.write_text(
+        path.read_text().replace('type = "codex"', 'type = "codex"\nexclude = ["or/*"]')
+    )
     assert cli.main(["profile", "reset", "main"]) == 0
     assert _view_model() == "or/vendor-model-c"
 
@@ -836,6 +829,65 @@ def test_late_absorber_does_not_rewrite_unchanged_selection(cfg: Config) -> None
     assert paths.profiles_file().stat().st_ino == original.st_ino
 
 
+@pytest.mark.parametrize("name", ["main", "--all"])
+@pytest.mark.parametrize("failure", ["shared", "view", "restore"])
+def test_reset_commit_failure_preserves_pending(
+    cfg: Config,
+    name: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del cfg
+    _cache_definitions({"codex": ["model-b"]})
+    profiles.remember("main", "sub/model-b", "sub/model-a")
+    _save_in_view("model-b")
+    shared, settings = paths.profiles_file(), view.view_dir() / "settings.json"
+    saved, original = settings.read_bytes(), shared.read_bytes()
+    unlink, replace_file = Path.unlink, Path.replace
+
+    def fail_drop(file: Path, missing_ok: bool = False) -> None:
+        if failure == "shared" and file == shared:
+            raise PermissionError
+        unlink(file, missing_ok=missing_ok)
+
+    def fail_write(file: Path, target: Path) -> Path:
+        if (failure != "shared" and target == settings) or (
+            failure == "restore" and target == shared
+        ):
+            raise PermissionError
+        return replace_file(file, target)
+
+    monkeypatch.setattr(Path, "unlink", fail_drop)
+    monkeypatch.setattr(Path, "replace", fail_write)
+    assert cli.main(["profile", "reset", name]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert settings.read_bytes() == saved
+    if failure == "restore":
+        assert not shared.exists()
+        assert "恢复失败" in captured.err
+        assert "视图" in captured.err
+    else:
+        assert shared.read_bytes() == original
+
+
+def test_reset_does_not_promise_other_view_start(
+    cfg: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del cfg
+    _save_in_view("model-b")
+    other = view.view_dir() / "settings.json"
+    before = other.read_bytes()
+    monkeypatch.setenv("CLAUDEX_MAIN_CLAUDE_DIR", str(tmp_path / "other"))
+    assert cli.main(["profile", "reset", "--all"]) == 0
+    assert "下次启动" not in capsys.readouterr().out
+    assert other.read_bytes() == before
+
+
 def test_reset_drops_pending_save_of_that_profile(cfg: Config) -> None:
     """保存之后、下一次启动之前 reset：待读出的保存一并去掉，下一次启动不记回去。"""
     _cache_definitions({"codex": ["model-a", "model-b"]})
@@ -884,17 +936,16 @@ def test_late_absorber_redoes_same_value_after_reset(
     assert capsys.readouterr().err == ""
 
 
-def test_late_absorber_records_once_cache_arrives(
+def test_late_absorber_records_once_registration_is_verified(
     cfg: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """启动开头定义缓存缺失、换不出引用；同步之前缓存已取回，
-    同一个值这时按归属记下，不重复打印开头那条提示。"""
+    """定义不变，补齐注册证据后重试相同保存值，不重复提示。"""
+    _cache_definitions({"codex": ["model-a", "model-b"]})
     launch.absorb_saved_model(
         cfg, "model-b", found=replace(SAVE_PROOF, source_proofs={})
     )
     assert profiles.read() == {}
     assert "未记录" in capsys.readouterr().err
-    _cache_definitions({"codex": ["model-a", "model-b"]})
     launch.late_absorber(cfg, "model-b", found=SAVE_PROOF)("model-b")
     assert profiles.read()["main"].model == "sub/model-b"
     assert capsys.readouterr().err == ""
@@ -1654,6 +1705,34 @@ def test_launch_keeps_independent_login_and_splits_old_runtime(
     assert len(fake_claude.runs()) == 3
     assert main_claude.snapshot() == snapshot
     del ready
+
+
+def test_relative_root_survives_child_directory_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDEX_STATE_DIR", "relative-state")
+    env = launch._session_env(tmp_path / "view")
+    child = tmp_path / "child"
+    child.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "from claudex.paths import state_dir; import sys; "
+                "sys.stdout.write(str(state_dir()))"
+            ),
+        ],
+        cwd=child,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert result.stdout == str(tmp_path / "relative-state")
 
 
 def test_launch_execs_claude(

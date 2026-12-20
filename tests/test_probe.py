@@ -600,6 +600,22 @@ def test_uncertain_effort_never_produces_a_suggestion(
     assert other.reply
 
 
+def test_parameter_name_alone_is_not_a_capability_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = GatewayClient(1, "fake-client", "fake-management")
+    error = {
+        "type": "invalid_request_error",
+        "param": "tools",
+        "message": "max_tokens too small for tools",
+    }
+    monkeypatch.setattr(
+        client, "messages", lambda _body: (400, json.dumps({"error": error}))
+    )
+    with pytest.raises(GatewayError, match="无法判定"):
+        probe._accepted(client, {"tools": [probe.PROBE_TOOL]}, "tools")
+
+
 def test_cli_aborts_after_second_failure_without_reporting_first(
     cfg: Config,
     fake_gateway: FakeGateway,

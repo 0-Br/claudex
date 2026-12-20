@@ -120,6 +120,7 @@ class _Record:
     port: int
     binary: Path
     routing_digest: str | None = None
+    instance_digest: str | None = None
 
 
 # -----------------------------------------------------------------------------
@@ -150,13 +151,24 @@ def _read_record() -> _Record | None:
     ):
         return None
     digest = loaded.get("routing_digest")
-    return _Record(pid, port, Path(binary), digest if isinstance(digest, str) else None)
+    identity = loaded.get("instance_digest")
+    if "instance_digest" in loaded and (not isinstance(identity, str) or not identity):
+        raise GatewayError("网关进程记录的实例身份无效，请核实网关状态")
+    return _Record(
+        pid,
+        port,
+        Path(binary),
+        digest if isinstance(digest, str) else None,
+        identity if isinstance(identity, str) else None,
+    )
 
 
 def _write_record(record: _Record) -> None:
     """原子写入进程记录；无启动证据时不写摘要字段。"""
     paths.ensure_private_dir(paths.state_dir())
     content = {"pid": record.pid, "port": record.port, "binary": str(record.binary)}
+    if record.instance_digest is not None:
+        content["instance_digest"] = record.instance_digest
     if record.routing_digest is not None:
         content["routing_digest"] = record.routing_digest
     with paths.private_writer(paths.gateway_pid_file()) as stream:
@@ -410,8 +422,8 @@ def _start_ticks(pid: int) -> int:
     return int(stat.rsplit(b")", 1)[1].split()[19])
 
 
-def _instance_digest(routes: GatewayRoutes, pid: int) -> str | None:
-    """同一 PID 和配置在重新启动后不再证明旧路由。"""
+def _instance_digest(routes: GatewayRoutes | None, pid: int) -> str | None:
+    """省略路由时只验证实例，路由证明撤销后仍可安全管理进程。"""
     try:
         boot = Path("/proc/sys/kernel/random/boot_id").read_bytes().strip()
         ticks = _start_ticks(pid)
@@ -419,9 +431,10 @@ def _instance_digest(routes: GatewayRoutes, pid: int) -> str | None:
         return None
     if not boot or ticks < 0:
         return None
-    return hashlib.sha256(
-        boot + f":{pid}:{ticks}:{routes.routing_digest()}".encode()
-    ).hexdigest()
+    identity = boot + f":{pid}:{ticks}".encode()
+    if routes is not None:
+        identity += b":" + routes.routing_digest().encode()
+    return hashlib.sha256(identity).hexdigest()
 
 
 def _started_at(pid: int) -> float | None:
@@ -599,8 +612,13 @@ def _start_locked(
     _check_control()
     try:
         with _spawn(binary) as pid:
+            identity = _instance_digest(None, pid)
+            if identity is None:
+                raise GatewayError(
+                    "无法核实新网关的实例身份，请检查进程状态与 /proc 权限"
+                )
             digest = _instance_digest(routes, pid) if routes is not None else None
-            _write_record(_Record(pid, config.port, binary, digest))
+            _write_record(_Record(pid, config.port, binary, digest, identity))
             _require_ready(client, pid, ready_timeout)
     except GatewayError:
         paths.gateway_pid_file().unlink(missing_ok=True)
@@ -658,9 +676,9 @@ def stop(
 def _stop_locked(config: Config, stop_timeout: float) -> bool:
     """停止记录中的实例或由安装目录和配置路径共同识别的网关。"""
     record = _read_record()
-    if record is not None and not _is_gateway(record):
+    pid = record.pid if record is not None and _alive(record.pid) else find_untracked()
+    if record is not None and pid != record.pid:
         record = None
-    pid = record.pid if record is not None else find_untracked()
     if pid is None:
         paths.gateway_pid_file().unlink(missing_ok=True)
         try:
@@ -690,8 +708,14 @@ def _stop_locked(config: Config, stop_timeout: float) -> bool:
             same_instance = confirmed and _start_ticks(pid) == started
         except OSError:
             same_instance = False
+        if record is not None and record.instance_digest is not None:
+            same_instance = (
+                same_instance and _instance_digest(None, pid) == record.instance_digest
+            )
         if not same_instance:
-            raise GatewayError("网关进程身份已经变化，未发送终止信号")
+            raise GatewayError(
+                "网关进程身份已经变化，未发送终止信号", "请核对网关状态和进程记录"
+            )
         if not _terminate(handle, stop_timeout):
             raise GatewayError(
                 f"网关进程 {pid} 未在 {stop_timeout:g} 秒内退出",

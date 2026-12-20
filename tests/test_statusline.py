@@ -806,12 +806,40 @@ def test_ambiguous_usage_stays_partial_across_unrelated_responses(
     assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), True)
 
 
-def test_contradictory_unreferenced_blocks_retract_single_request(
+def test_unidentified_new_message_keeps_confirmed_charge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload, path = _meter_payload(tmp_path, monkeypatch)
-    _append_rows(path, _request_row("one"), _block("", "first"), _block("", "other", 1))
+    _append_rows(path, _request_row("a"), _block("a", "first"), _block("", "other"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.08), True)
+
+
+def test_unrelated_request_allows_late_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path,
+        _request_row("a"),
+        _request_row("b"),
+        _block("", "m"),
+        _request_row("x", model="other"),
+    )
     assert statusline.settle(payload, _priced_record()) == (None, True)
+    _append_rows(path, _block("a", "m", 1), _block("b", "n"))
+    assert statusline.settle(payload, _priced_record()) == (pytest.approx(0.16), False)
+
+
+@pytest.mark.parametrize("reference", ["", "one"])
+def test_only_proven_conflict_retracts_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reference: str
+) -> None:
+    payload, path = _meter_payload(tmp_path, monkeypatch)
+    _append_rows(
+        path, _request_row("one"), _block("", "first"), _block(reference, "other", 1)
+    )
+    amount = None if reference else pytest.approx(0.08)
+    assert statusline.settle(payload, _priced_record()) == (amount, True)
 
 
 @pytest.mark.parametrize("message_id", [True, False])

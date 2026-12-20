@@ -85,7 +85,10 @@ def _accepted(client: GatewayClient, body: Mapping[str, object], feature: str) -
         error = payload.get("error") if isinstance(payload, dict) else None
         if isinstance(error, dict) and error.get("type") == "invalid_request_error":
             message = error.get("message")
-            if error.get("param") in (feature, f"output_config.{feature}"):
+            if error.get("param") in (
+                feature,
+                f"output_config.{feature}",
+            ) and error.get("code") in ("unsupported_parameter", "unsupported_value"):
                 return False
             if isinstance(message, str) and re.search(
                 rf"\b(?:rejected|unsupported|invalid)\s+{feature}\b"

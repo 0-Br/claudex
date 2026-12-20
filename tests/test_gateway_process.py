@@ -72,6 +72,45 @@ def cfg(
     return config.load_config(write_config(_config_text(free_port())))
 
 
+def test_stop_rejects_replacement_before_first_sample(
+    write_config: WriteConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = config.load_config(write_config(_config_text(free_port())))
+    file = paths.gateway_pid_file()
+    paths.ensure_private_dir(file.parent)
+    file.write_text(
+        json.dumps(
+            {
+                "pid": 12345,
+                "port": current.port,
+                "binary": "synthetic",
+                "instance_digest": "0" * 64,
+            }
+        )
+    )
+    original = file.read_bytes()
+    monkeypatch.setattr(process, "_alive", lambda _pid: True)
+    monkeypatch.setattr(process, "_is_gateway", lambda _record: True)
+    monkeypatch.setattr(process, "find_untracked", lambda: 12345)
+    monkeypatch.setattr(process, "_start_ticks", lambda _pid: 2)
+    monkeypatch.setattr(
+        process, "_open_handle", lambda _pid: os.open(os.devnull, os.O_RDONLY)
+    )
+    signals: list[int] = []
+
+    def capture(_fd: int, sig: int) -> None:
+        signals.append(sig)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", capture)
+    monkeypatch.setattr(os, "kill", capture)
+    with pytest.raises(GatewayError, match="身份"):
+        process.stop(current)
+    assert not signals
+    assert file.read_bytes() == original
+
+
 @pytest.mark.parametrize("reused", [False, True])
 def test_process_handle_identity(
     write_config: WriteConfig, monkeypatch: pytest.MonkeyPatch, reused: bool
@@ -112,7 +151,7 @@ def test_process_handle_identity(
         assert "bound" not in events
     else:
         assert process.stop(current)
-        assert events[-3:] == ["open", "check", "bound"]
+        assert events == ["open", "check", "bound"]
 
 
 def _client(cfg: Config) -> GatewayClient:
@@ -337,6 +376,7 @@ def test_route_change_and_revert_cannot_restore_startup_proof(cfg: Config) -> No
     assert process.ensure_running(cfg, {}, extra=extra).pid == first.pid
     reset = json.loads(record.read_text(encoding="utf-8"))
     assert "routing_digest" not in reset
+    assert reset["instance_digest"] == data["instance_digest"]
     assert process.cold_route_proof(cfg, first.pid) is None
     assert process.ensure_running(cfg, {}, extra={}).pid == first.pid
     assert json.loads(record.read_text(encoding="utf-8")) == reset
@@ -348,6 +388,7 @@ def test_old_process_record_is_managed_but_never_backfilled(cfg: Config) -> None
     record = paths.gateway_pid_file()
     data = json.loads(record.read_text(encoding="utf-8"))
     del data["routing_digest"]
+    del data["instance_digest"]
     old = json.dumps(data)
     record.write_text(old, encoding="utf-8")
     assert process.ensure_running(cfg, {}).pid == first.pid

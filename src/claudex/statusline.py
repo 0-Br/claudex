@@ -515,7 +515,11 @@ def _response_identity(
     if last is not None:
         if continuous:
             return last.reference
-        if not meter.outstanding and last.signature.model == model:
+        if (
+            not meter.outstanding
+            and last.signature.model == model
+            and last.signature.message == message_id
+        ):
             return last.reference
         # 复用消息 ID 需要新的请求边界；单独重复序号零也可能只是重复记录。
         if (
@@ -695,13 +699,17 @@ def _advance_meter(
             meter.finish_blocks()
             meter.outstanding.clear()
         elif kind == "api-request":
-            # 后续请求可以先于上一次响应的最后几个块写入。
-            if meter.last is not None:
+            # 其他模型的请求不改变当前响应的候选范围。
+            _request_row(meter, entry)
+            key = entry.get("id")
+            request = meter.requests.get(key) if isinstance(key, str) else None
+            if meter.last is not None and (
+                request is None or request[1] == meter.last.signature.model
+            ):
                 if meter.last.reference:
                     meter.last = meter.last._replace(new_request=True)
                 else:
                     meter.finish_blocks()
-            _request_row(meter, entry)
         elif kind == "assistant":
             _apply_response(meter, entry, record, since)
     if meter.offset != previous:

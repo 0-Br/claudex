@@ -32,6 +32,23 @@ _claudex_reply() {
   done <<<"${1// /$'\n'}"
 }
 
+# 选项尚未终止时，名称不能变成同名选项。先补分隔符，再补原名。
+_claudex_positional() {
+  local names=$1 cur=$2 word choices="" separator=""
+  shift 2
+  while IFS= read -r word; do
+    if [[ $word == -* ]]; then
+      separator=--
+    else
+      choices+=" $word"
+    fi
+  done <<<"$names"
+  for word in "$@"; do
+    [[ $'\n'$names$'\n' == *$'\n'"$word"$'\n'* ]] || choices+=" $word"
+  done
+  _claudex_reply "$choices $separator" "$cur"
+}
+
 _claudex() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD - 1]}
   local commands="@COMMANDS@" options="@OPTIONS@" tiers="@TIERS@"
@@ -42,6 +59,13 @@ _claudex() {
     return 0
   fi
   for ((index = 1; index < COMP_CWORD; index++)); do
+    if [[ $command == models && ${COMP_WORDS[index]} == --profile ]]; then
+      if ((index + 2 == COMP_CWORD)); then
+        prev=""
+      fi
+      index=$((index + 1))
+      continue
+    fi
     [[ ${COMP_WORDS[index]} == -- ]] || continue
     case $command in
       profile) _claudex_reply "$(_claudex_names profiles)" "$cur" ;;
@@ -72,9 +96,10 @@ _claudex() {
       fi
       names=$(_claudex_names sources) || names=""
       if [[ $command == models ]]; then
-        names+=" --profile --upstream --refresh --json"
+        _claudex_positional "$names" "$cur" --profile --upstream --refresh --json
+      else
+        _claudex_positional "$names" "$cur"
       fi
-      _claudex_reply "$names" "$cur"
       ;;
     profile)
       if ((COMP_CWORD == 2)); then
@@ -99,7 +124,7 @@ _claudex() {
     completion) _claudex_reply bash "$cur" ;;
     doctor) _claudex_reply "--fix --json" "$cur" ;;
     quota) _claudex_reply "--refresh --json" "$cur" ;;
-    probe) _claudex_reply "$(_claudex_refs)" "$cur" ;;
+    probe) _claudex_positional "$(_claudex_refs)" "$cur" ;;
     -*) _claudex_reply "$options --" "$cur" ;;
   esac
   return 0

@@ -302,6 +302,13 @@ def test_reset_cannot_assign_registered_subscription_by_prefix(cfg: Config) -> N
     assert not profiles.reset_includes(cfg, "b", "or/vendor-model-d", channels)
 
 
+def test_reset_checks_missing_sibling_even_with_one_known_owner(cfg: Config) -> None:
+    # a 明确包含通用模型，c 的订阅菜单没有可供排除同名可能的定义。
+    with pytest.raises(profiles.RecordsError, match="归属"):
+        profiles.reset_includes(cfg, "a", "or/vendor-model-d", {})
+    assert not profiles.reset_includes(cfg, "b", "or/vendor-model-d", {})
+
+
 def test_orphans(cfg: Config) -> None:
     profiles.remember("gone", "sub/model-b", "sub/model-b")
     profiles.remember("a", "sub/model-b", "sub/model-a")

@@ -29,7 +29,7 @@ from claudex.config import (
     gateway_id_for,
     parse_ref,
 )
-from claudex.output import ConfigError, LaunchError
+from claudex.output import ClaudexError, ConfigError, LaunchError, UsageError
 
 # 网关模型定义的缓存里各订阅通道的 id，形状同 `lineup.cached_definition_ids`
 type ChannelIds = Mapping[str, Collection[str]]
@@ -152,6 +152,49 @@ def forget(name: str | None) -> None:
             records.pop(name, None)
 
 
+@contextmanager
+def resetting(name: str | None, known: Collection[str]) -> Generator[Remembered | None]:
+    """先更新共享记忆，清除视图保存失败时在同一把锁内恢复原文件。"""
+    path = paths.profiles_file()
+    with _locked():
+        try:
+            records = read() if name is not None else {}
+            if name is not None and name not in known and name not in records:
+                names = "、".join(dict.fromkeys([*known, *records]))
+                raise UsageError(
+                    f"配置和记忆中都没有名为 {name!r} 的 profile",
+                    f"已有的 profile 与记录是 {names}",
+                )
+            removed = records.pop(name, None) if name is not None else None
+            original = None
+            if removed is not None or name is None:
+                try:
+                    original = path.read_bytes().decode("utf-8")
+                except FileNotFoundError:
+                    original = None
+                if original is not None:
+                    _write(records)
+        except (OSError, UnicodeError) as error:
+            raise RecordsError(
+                "共享记忆未能重置，未改动视图保存", f"请检查 {path} 的权限和内容"
+            ) from error
+        try:
+            yield removed
+        except (OSError, ClaudexError) as error:
+            if original is not None:
+                try:
+                    with paths.private_writer(path) as stream:
+                        stream.write(original)
+                except OSError as recovery:
+                    raise RecordsError(
+                        "视图保存未能清除，共享记忆已修改且恢复失败",
+                        f"请检查 {path} 的写入权限和磁盘空间，核对保存的主模型后重试",
+                    ) from recovery
+            raise RecordsError(
+                "视图保存未能清除，共享记忆已保持原状", "请检查视图设置和写入权限后重试"
+            ) from error
+
+
 def orphans(config: Config) -> list[str]:
     """记录里有、配置里已经没有的 profile，按记录的次序。"""
     return [name for name in read() if name not in config.profiles]
@@ -180,22 +223,24 @@ def reset_includes(config: Config, name: str, saved: str, channels: ChannelIds) 
     if name not in config.profiles or saved in TIERS:
         return False
     refs = refs_for(config, saved, channels)
-    if refs:
-        owners = {attribute(config, ref, channels) for ref in refs}
-        if name not in owners:
-            return False
-        if len(refs) == 1:
-            return True
-    else:
-        profile = config.profiles[name]
-        for source in config.sources.values():
-            ref = f"{source.name}/{saved}"
-            if missing_from_cache(config, ref, channels) and (
-                source.name in profile.menu or contains(config, profile, ref, channels)
-            ):
-                break
-        else:
-            return False
+    owners = {attribute(config, ref, channels) for ref in refs}
+    uncertain: set[str] = set()
+    for source in config.sources.values():
+        ref = f"{source.name}/{saved}"
+        if not missing_from_cache(config, ref, channels):
+            continue
+        # 未取得定义时，按选择范围判断哪些 profile 可能受影响，不假定该模型已登记。
+        possible = [
+            profile_name
+            for profile_name, profile in config.profiles.items()
+            if source.name in profile.menu or contains(config, profile, ref, channels)
+        ]
+        if len(possible) == 1:
+            uncertain.add(possible[0])
+    if name not in owners and name not in uncertain:
+        return False
+    if name in owners and len(refs) == 1 and not uncertain - {name}:
+        return True
     raise RecordsError(
         f"无法离线确认已保存模型的归属，未重置 profile {name}",
         "请在网关运行时使用 claudex models 核对订阅模型与同名来源，再重试",

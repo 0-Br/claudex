@@ -1265,6 +1265,27 @@ def test_completion_uses_toml_and_disambiguates_reset(
     assert set(profiles.read()) == {"main"}
 
 
+@pytest.mark.parametrize("command", [["models"], ["key", "set"], ["login"], ["probe"]])
+def test_completion_offers_dash_names_only_after_separator(
+    tmp_path: Path, write_config: WriteConfig, command: list[str]
+) -> None:
+    path = _write(write_config)
+    path.write_text(path.read_text().replace("oa", "-oa").replace("sub", "-sub"))
+    script = cli.completion_script()
+    start = ["claudex", *command]
+    models = "  -oa/model-h  H\n"
+    plain = complete(tmp_path, script, [*start, "-"], models=models)
+    assert "--" in plain
+    assert "-oa" not in plain
+    assert "-oa/model-h" not in plain
+    escaped = complete(tmp_path, script, [*start, "--", "-oa"], models=models)
+    assert escaped == (["-oa/model-h"] if command == ["probe"] else ["-oa"])
+    if command == ["models"]:
+        assert complete(tmp_path, script, [*start, "--profile", "--", "--j"]) == [
+            "--json"
+        ]
+
+
 def test_completion_behaviour(
     tmp_path: Path, write_config: WriteConfig, capsys: pytest.CaptureFixture[str]
 ) -> None:

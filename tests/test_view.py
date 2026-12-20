@@ -18,7 +18,7 @@ import pytest
 from claudex import paths, view
 from claudex.output import LaunchError
 from claudex.view import Change
-from conftest import MainClaude, Roots
+from conftest import MainClaude, Roots, lock_held
 
 type Doc = dict[str, object]
 
@@ -619,14 +619,7 @@ def _saved(lock_timeout: float = view.VIEW_LOCK_TIMEOUT) -> str | None:
 
 
 def _lock_held() -> bool:
-    """另开一个描述符取视图目录的锁：取不到说明锁正被持有。"""
-    with _lock_path().open("a") as other:
-        try:
-            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(other.fileno(), fcntl.LOCK_UN)
-        return False
+    return lock_held(_lock_path())
 
 
 def _lock_path() -> Path:

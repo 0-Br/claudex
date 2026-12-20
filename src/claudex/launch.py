@@ -888,6 +888,10 @@ def _check_lineup(selection: Selection, found: Lineup) -> None:
 
 def _session_env(view_path: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
+    # 状态栏与密钥助手可能在另一个目录里启动，不能再次解释相对根。
+    for name in paths.ROOT_ENVS:
+        if root := env.get(name):
+            env[name] = str(Path(root).absolute())
     headers = env.get(CUSTOM_HEADERS_ENV)
     if headers is not None:
         stripped = _strip_fast_header(headers)

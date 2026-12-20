@@ -525,34 +525,25 @@ def _profile(args: list[str]) -> int:
                 f"请检查 {view.view_dir() / view.SETTINGS_NAME} 的内容和读取权限后重试",
             )
         dropped = pending.model
-        if config is None:
-            _drop_pending(pending)
-            profiles.forget(None)
-        else:
+        if config is not None and dropped is not None:
             assert name is not None
-            with profiles.edit() as records:
-                if name not in config.profiles and name not in records:
-                    known = "、".join(dict.fromkeys([*config.profiles, *records]))
-                    raise UsageError(
-                        f"配置和记忆中都没有名为 {name!r} 的 profile",
-                        f"已有的 profile 与记录是 {known}",
-                    )
-                if dropped is not None and profiles.reset_includes(
-                    config, name, dropped, lineup.cached_definition_ids()
-                ):
-                    _drop_pending(pending)
-                else:
-                    dropped = None
-                record = records.pop(name, None)
+            if not profiles.reset_includes(
+                config, name, dropped, lineup.cached_definition_ids()
+            ):
+                dropped = None
+        known = config.profiles.keys() if config is not None else ()
+        with profiles.resetting(name, known) as record:
+            if dropped is not None:
+                _drop_pending(pending)
     if dropped is not None:
         emit(f"已删除会话中尚未读取的已保存主模型 {dropped}")
     if config is None:
-        emit("已删除全部 profile 记住的主模型；下次启动时各 profile 均从 main 开始")
+        emit("已清除全部 profile 的共享记忆；其他视图中尚未读取的保存不变")
         return 0
     if record is None:
         emit(f"profile {name} 没有记住的主模型")
         return 0
-    emit(f"已删除 profile {name} 记住的主模型 {record.model}；下次启动时从 main 开始")
+    emit(f"已删除 profile {name} 记住的主模型 {record.model}")
     return 0
 
 

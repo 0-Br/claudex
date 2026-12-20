@@ -15,6 +15,7 @@ HOME 下伪造一份使用者的 Claude 配置（`~/.claude/` 与 `~/.claude.jso
 `run_claudex`（以子进程运行 claudex 的入口）。
 """
 
+import fcntl
 import hashlib
 import importlib
 import json
@@ -461,6 +462,16 @@ def fake_claude(
     monkeypatch.setenv("CLAUDEX_CLAUDE_BIN", str(script))
     monkeypatch.setenv(RECORD_ENV, str(record_file))
     return FakeClaude(script, record_file)
+
+
+def lock_held(path: Path) -> bool:
+    """通过另一个描述符的非阻塞申请判断锁是否已被持有。"""
+    with path.open("a") as other:
+        try:
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 def complete(
