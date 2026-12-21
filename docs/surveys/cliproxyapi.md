@@ -284,6 +284,7 @@ v8 的管理接口在 `/v8/management` 之下，每次请求都带 `Authorizatio
 
 - `quota` 是 `{"observed_at": …, "signals": {…}}`，`signals` 的键是上游的响应头，例如 `X-Codex-Primary-Used-Percent`、`X-Codex-Primary-Window-Minutes`、`X-Codex-Secondary-Window-Minutes`、`X-Codex-Plan-Type`、`X-Codex-Active-Limit`（实测，2026-12-01，8.1.8；来源 6、7）。
 - `model_quotas` 按模型 id 各有一份同样形状的记录，图像一类的模型在其中（实测，2026-12-01，8.1.8；来源 6）。
+- 逐模型信号中的 `X-Codex-Secondary-Window-Minutes` 可以是字符串 `"0"`，同时账户用量接口可以只返回一个有效的主窗口。这个零值不表示账户额度为零。它是否为上游约定的次窗口缺失标记，尚无官方说明可核实（实测，2026-12-21，CLIProxyAPI 8.1.31；来源 39）。
 - 这些信号是网关最近一次从上游响应头记下的值。一次读数里，账户级信号的窗口时长与 Codex 用量接口同时报出的窗口时长不同，这组信号推断来自一次图像请求的响应头（推断，单一来源，2026-11-08，CLIProxyAPI 7.3.20；来源 7）。所以信号反映的是最近一次请求所属的额度，不一定是文本请求的额度窗口。
 - v0 的管理接口里同样的清单在 `auth-files` 之下（实测，2026-11-08，CLIProxyAPI 7.3.20；来源 7）。
 - `model_quotas` 里也有文本模型的记录：一次读数里出现了三款 Codex 的文本模型；清单里还有一款图像模型，它的重置时刻已经过去一周，仍然留在清单里（实测，2026-12-05，8.1.8；来源 11）。
@@ -779,3 +780,4 @@ v7 中期另有一批行为变化，v8 承袭，只读了发布说明，没有�
 36. 实测：独立的五来源入口实验复用 `tests/conftest.py` 的临时根、假客户端、假网关和假目录，步骤见 §16.1“升级时的分来源核对”。仓库中的 `uv run --locked python -m pytest tests/test_probe.py tests/test_launch.py tests/test_doctor.py` 可以复核订阅凭据的目标注册与冲突等情形，不能单独复现当日五来源的全部入口实验，2026-12-20。
 37. 源码：同来源 28 的读取命令，路径为 `internal/api/handlers/management/auth_files.go`、`sdk/cliproxy/service_models.go` 与 `sdk/cliproxy/auth/credential_renewal.go`，核对 `requires_sign_in`、`next_action` 和凭据停用条件，2026-12-20，8.1.31。
 38. 官方文档与源码：同来源 28 的读取命令，路径为 `config.example.yaml`、`internal/config/config_v8.go`、`internal/config/config_types.go`、`internal/config/config_normalization.go`、`internal/modelconfig/exclusion.go` 与 `sdk/cliproxy/service_models.go`，核对文件键的优先次序、`ExpandV8Groups`、`applyExcludedModels` 与别名和前缀的登记，2026-12-20，8.1.31。
+39. 实测：对照 `GET /v8/management/credentials` 中 `model_quotas` 的窗口时长字段与 §8.1“Codex 的用量接口”中的窗口结构，2026-12-21，CLIProxyAPI 8.1.31。`tests/test_quota.py` 的 `test_zero_model_window_does_not_block_weekly_quota` 使用合成数据复核该组合，不依赖真实账户。

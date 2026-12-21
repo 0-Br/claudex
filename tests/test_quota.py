@@ -253,7 +253,7 @@ def test_window_labels_without_span() -> None:
     }
     windows = quota._codex_windows(body)
     assert [w.label for w in windows] == ["主窗口", "次窗口"]
-    signals = quota._model_signals(
+    signals, errors = quota._model_signals(
         {
             "model_quotas": {
                 "model-x": {
@@ -266,6 +266,7 @@ def test_window_labels_without_span() -> None:
             }
         }
     )
+    assert not errors
     assert [w.label for w in signals[0][1]] == ["主窗口", "次窗口"]
 
 
@@ -530,23 +531,151 @@ def test_failure_keeps_last_good_data(env: Config, fake_gateway: FakeGateway) ->
     assert second.items["ag"].failure is None
 
 
+@pytest.mark.parametrize("minutes", ["0", 0])
+def test_zero_model_window_does_not_block_weekly_quota(
+    env: Config, fake_gateway: FakeGateway, minutes: str | int
+) -> None:
+    data = _gateway_data()
+    calls = cast("list[dict[str, object]]", data["api_calls"])
+    calls[0]["body"] = json.dumps(
+        {
+            "rate_limit": {
+                "primary_window": {"limit_window_seconds": 604800, "used_percent": 25},
+                "secondary_window": None,
+            }
+        }
+    )
+    files = cast("list[dict[str, object]]", data["credentials"])
+    files[0]["model_quotas"] = {
+        "model-a": {
+            "signals": {
+                "X-Codex-Primary-Used-Percent": "0",
+                "X-Codex-Primary-Window-Minutes": "10080",
+                "X-Codex-Secondary-Used-Percent": "0",
+                "X-Codex-Secondary-Window-Minutes": minutes,
+            }
+        }
+    }
+    fake_gateway.set_data(data)
+    item = quota.refresh(env).items["sub"]
+    assert item.failure is None
+    (account,) = item.windows
+    assert account.span_seconds == 604800
+    assert account.used_fraction == pytest.approx(0.25)
+    (primary,) = dict(item.model_signals)["model-a"]
+    assert primary.span_seconds == 604800
+    assert primary.used_fraction == pytest.approx(0)
+    assert not item.model_signal_errors
+    urls = [
+        r["body"]["url"]
+        for r in fake_gateway.requests()
+        if r.get("path") == "/v8/management/requests/api-call"
+        and isinstance(r["body"], dict)
+    ]
+    assert urls.count(CODEX_URL) == 1
+
+
 @pytest.mark.parametrize("used", [-1, 101, "NaN", "Infinity"])
-def test_invalid_model_signal_preserves_old_quota(
+def test_invalid_model_signal_keeps_fresh_account_and_valid_windows(
     env: Config,
     fake_gateway: FakeGateway,
     used: int | str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    previous = quota.refresh(env).items["sub"]
+    monkeypatch.setattr(quota.time, "time", lambda: NOW)
+    quota.refresh(env)
+    data = _gateway_data()
+    calls = cast("list[dict[str, object]]", data["api_calls"])
+    calls[0]["body"] = json.dumps(
+        {
+            "rate_limit": {"primary_window": {"used_percent": 35}},
+            "credits": {"balance": "4.5"},
+        }
+    )
+    files = cast("list[dict[str, object]]", data["credentials"])
+    files[0]["model_quotas"] = {
+        "model-image-a": {
+            "signals": {
+                "X-Codex-Primary-Used-Percent": used,
+                "X-Codex-Secondary-Used-Percent": "15",
+            }
+        },
+        "model-b": {"signals": {"X-Codex-Primary-Used-Percent": "45"}},
+    }
+    fake_gateway.set_data(data)
+    monkeypatch.setattr(quota.time, "time", lambda: NOW + 60)
+    snapshot = quota.refresh(env)
+    current = snapshot.items["sub"]
+    assert current.failure is None
+    assert current.read_at == NOW + 60
+    assert current.credits == pytest.approx(4.5)
+    (account,) = current.windows
+    assert account.used_fraction == pytest.approx(0.35)
+    assert current.model_signal_errors == ("model-image-a",)
+    signals = dict(current.model_signals)
+    (secondary,) = signals["model-image-a"]
+    assert secondary.used_fraction == pytest.approx(0.15)
+    assert signals["model-b"][0].used_fraction == pytest.approx(0.45)
+    assert quota.load_cache() == snapshot
+
+
+def test_failed_account_still_updates_model_signals(
+    env: Config, fake_gateway: FakeGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quota.time, "time", lambda: NOW)
+    old = quota.refresh(env).items["sub"]
+    data = _gateway_data(codex_status=500)
+    files = cast("list[dict[str, object]]", data["credentials"])
+    files[0]["model_quotas"] = {
+        "model-b": {"signals": {"X-Codex-Primary-Used-Percent": "55"}},
+        "model-c": {
+            "observed_at": "invalid",
+            "signals": {"X-Codex-Primary-Used-Percent": "20"},
+        },
+    }
+    fake_gateway.set_data(data)
+    monkeypatch.setattr(quota.time, "time", lambda: NOW + 60)
+    item = quota.refresh(env).items["sub"]
+    assert item.failure == "upstream_error"
+    assert item.read_at == old.read_at
+    assert item.failed_at == NOW + 60
+    assert item.windows == old.windows
+    assert list(dict(item.model_signals)) == ["model-b"]
+    assert item.model_signal_errors == ("model-c",)
+    fake_gateway.set_data(_gateway_data())
+    recovered = quota.refresh(env).items["sub"]
+    assert recovered.failure is None
+    assert not recovered.model_signal_errors
+
+
+def test_model_errors_reported_separately_in_cli(
+    env: Config, fake_gateway: FakeGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
     data = _gateway_data()
     files = cast("list[dict[str, object]]", data["credentials"])
     files[0]["model_quotas"] = {
-        "model-image-a": {"signals": {"X-Codex-Primary-Used-Percent": used}}
+        "model-a": {
+            "signals": {
+                "X-Codex-Primary-Used-Percent": "30",
+                "X-Codex-Primary-Window-Minutes": -1,
+                "X-Codex-Secondary-Used-Percent": "20",
+                "X-Codex-Secondary-Reset-After-Seconds": "invalid-placeholder",
+            }
+        }
     }
     fake_gateway.set_data(data)
-    current = quota.refresh(env).items["sub"]
-    assert current.failure == "response_invalid"
-    assert current.model_signals == previous.model_signals
-    assert current.read_at == previous.read_at
+    assert cli.main(["quota", "--refresh"]) == 0
+    out = capsys.readouterr().out
+    assert any("[!]" in line and "model-a" in line for line in out.splitlines())
+    assert "invalid-placeholder" not in out
+    assert "invalid-placeholder" not in _cache_text()
+    assert cli.main(["quota", "--json"]) == 0
+    item = json.loads(capsys.readouterr().out)["sources"]["sub"]
+    assert item["failure"] is None
+    assert item["model_signal_errors"] == ["model-a"]
+    assert item["model_signals"] == []
+    assert item["windows"]
+    assert quota.load_cache() is not None
 
 
 @pytest.mark.parametrize(
@@ -564,6 +693,7 @@ def test_invalid_quota_cache_structure_is_unavailable(payload: object) -> None:
     [
         ("reset_at", float("nan")),
         ("limit_window_seconds", float("inf")),
+        ("limit_window_seconds", 0),
         ("reset_at", 10**100),
     ],
 )
