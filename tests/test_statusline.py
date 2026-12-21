@@ -1362,6 +1362,31 @@ def test_partial_settlement_visible_in_builtin_and_slots(
         assert out.count("部分") == 1
 
 
+def test_signal_error_does_not_mark_account_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(statusline.time, "time", lambda: NOW)
+    snapshot = _snapshot(_window("7d", 0.25, 604800))
+    paths.ensure_private_dir(paths.state_dir())
+    quota._write_cache(snapshot)
+    path = paths.quota_cache_file()
+    data = json.loads(path.read_text())
+    sub = data["sources"]["sub"]
+    sub.pop("model_signal_errors", None)
+    path.write_text(json.dumps(data))
+    assert quota.load_cache() == snapshot
+    sub["model_signal_errors"] = ["model-a"]
+    path.write_text(json.dumps(data))
+    updated = quota.load_cache()
+    assert updated is not None
+    assert updated.items["sub"].model_signal_errors == ("model-a",)
+    info = statusline.extra(_payload(), _record(), updated, cost_estimated=False)
+    assert info.windows == snapshot.items["sub"].windows
+    assert info.windows
+    assert "额度旧值" not in statusline.format_extra(info)
+    assert "额度旧值" not in str(statusline.to_slots(info))
+
+
 def test_failed_quota_marks_previous_success_in_both_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

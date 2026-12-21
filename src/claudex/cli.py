@@ -735,14 +735,16 @@ def _quota(args: list[str]) -> int:
         for model_id, windows in item.model_signals:
             texts = "；".join(_window_text(w, item.read_at) for w in windows)
             emit(f"  模型 {model_id}：{texts}")
+        for model_id in item.model_signal_errors:
+            emit(f"  [!] 模型 {model_id}：额度信号无效，已跳过异常窗口")
         for bucket in item.buckets:
             emit(f"  {_window_text(bucket.window, item.read_at)}")
         if item.balance is not None:
             emit(f"  余额 ${item.balance:.2f}")
         if item.failure is not None:
-            emit(f"  [!] 最近一次读取失败：{item.failure}")
+            emit(f"  [!] 最近一次账户额度读取失败：{item.failure}")
         if item.read_at is None:
-            emit("  尚未读取")
+            emit("  尚未取得账户额度")
     return 0
 
 

@@ -4,8 +4,8 @@ Codex 来源的用量窗口与 credits、Antigravity 来源按桶的额度，经
 的凭据代发请求取得；网关在凭据清单里按模型记下的额度信号一并读出。`openrouter` 类
 来源的账户余额直连 OpenRouter 取得。
 
-结果写入状态目录的额度缓存，每个来源带最近一次成功读取的时刻；某个来源失败时
-保留上一次成功的数据，并记下失败的类别与时刻。缓存与输出里没有账户标识与 key。
+结果写入状态目录的额度缓存。账户查询失败时保留上一次成功的数据与读取时刻，
+并记下失败类别与时刻。逐模型额度信号独立更新。缓存与输出里没有账户标识与 key。
 同一时刻只有一个刷新：刷新在一把不等待的锁之下进行，拿不到锁时直接返回现有的缓存。
 
 上游的地址、请求与应答的键取自真实应答的读数：Codex 的 `rate_limit` 两个窗口与
@@ -94,6 +94,9 @@ class Bucket:
     group: str
 
 
+type _ModelSignals = tuple[tuple[str, tuple[QuotaWindow, ...]], ...]
+
+
 @dataclass(frozen=True)
 class SourceQuota:
     """一个来源的额度读数。
@@ -102,7 +105,8 @@ class SourceQuota:
     类别与时刻，最近一次成功之后没有失败时为 None。`windows` 是 Codex 的用量窗口，
     `credits` 是 Codex 的 credits，`model_signals` 是网关从响应头记下的逐模型额度
     信号（文本模型也有，不只图像模型），`buckets` 是 Antigravity 的桶，`balance` 是
-    OpenRouter 的余额（美元）。
+    OpenRouter 的余额（美元）。`model_signal_errors` 列出信号异常的模型 ID，
+    不改变账户的 `read_at`、`failure` 或 `failed_at`。
     """
 
     source: str
@@ -112,9 +116,10 @@ class SourceQuota:
     failed_at: int | None = None
     windows: tuple[QuotaWindow, ...] = ()
     credits: float | None = None
-    model_signals: tuple[tuple[str, tuple[QuotaWindow, ...]], ...] = ()
+    model_signals: _ModelSignals = ()
     buckets: tuple[Bucket, ...] = ()
     balance: float | None = None
+    model_signal_errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -249,59 +254,74 @@ def _codex_credits(body: Mapping[str, object]) -> float | None:
     return None
 
 
+def _signal_window(
+    signals: Mapping[str, object], part: str, fallback: str, observed: int | None
+) -> QuotaWindow | None:
+    """逐模型响应头中，零分钟不表示有效窗口；缺少时长仍可显示使用比例。"""
+    prefix = f"X-Codex-{part}-"
+    if prefix + "Used-Percent" not in signals:
+        return None
+    raw_minutes = signals.get(prefix + "Window-Minutes")
+    minutes = _number(raw_minutes)
+    if minutes == 0:
+        return None
+    used = _fraction(signals[prefix + "Used-Percent"], scale=100)
+    raw_after = signals.get(prefix + "Reset-After-Seconds")
+    after = _number(raw_after)
+    if (raw_minutes is not None and minutes is None) or (
+        raw_after is not None and after is None
+    ):
+        raise _SourceError("response_invalid")
+    span = _parse_span(minutes * 60) if minutes is not None else None
+    resets = (
+        _parse_time(observed + after)
+        if observed is not None and after is not None
+        else None
+    )
+    return QuotaWindow(
+        _span_label(span, fallback), used, resets, span, recorded_at=observed
+    )
+
+
 def _model_signals(
     entry: Mapping[str, object],
-) -> tuple[tuple[str, tuple[QuotaWindow, ...]], ...]:
-    """凭据清单里网关按模型记下的额度信号（键是上游的响应头名）。
-
-    每个窗口的 `recorded_at` 是信号的观测时刻。
-    """
+) -> tuple[_ModelSignals, tuple[str, ...]]:
+    """返回可用的逐模型窗口与有异常的模型 ID。观测时刻由同一模型的窗口共用。"""
     model_quotas = entry.get("model_quotas")
     if not isinstance(model_quotas, dict):
-        return ()
+        return (), ()
     result: list[tuple[str, tuple[QuotaWindow, ...]]] = []
+    errors: dict[str, None] = {}
     for model_id, raw in cast("dict[str, object]", model_quotas).items():
-        record = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
-        signals = record.get("signals")
-        if not isinstance(signals, dict):
+        if not isinstance(raw, dict):
+            errors[model_id] = None
             continue
-        signal_map = cast("dict[str, object]", signals)
-        observed = _parse_time(record.get("observed_at"))
+        signals = raw.get("signals")
+        if signals is None:
+            continue
+        if not isinstance(signals, dict):
+            errors[model_id] = None
+            continue
+        try:
+            observed = _parse_time(raw.get("observed_at"))
+        except _SourceError:
+            errors[model_id] = None
+            continue
         windows: list[QuotaWindow] = []
         for part, fallback in (
             ("Primary", PRIMARY_LABEL),
             ("Secondary", SECONDARY_LABEL),
         ):
-            percent = f"X-Codex-{part}-Used-Percent"
-            if percent not in signal_map:
+            try:
+                window = _signal_window(signals, part, fallback, observed)
+            except _SourceError:
+                errors[model_id] = None
                 continue
-            used = _fraction(signal_map[percent], scale=100)
-            raw_minutes = signal_map.get(f"X-Codex-{part}-Window-Minutes")
-            minutes = _number(raw_minutes)
-            raw_after = signal_map.get(f"X-Codex-{part}-Reset-After-Seconds")
-            after = _number(raw_after)
-            if (raw_minutes is not None and minutes is None) or (
-                raw_after is not None and after is None
-            ):
-                raise _SourceError("response_invalid")
-            span = _parse_span(minutes * 60) if minutes is not None else None
-            resets = (
-                _parse_time(observed + after)
-                if observed is not None and after is not None
-                else None
-            )
-            windows.append(
-                QuotaWindow(
-                    _span_label(span, fallback),
-                    used,
-                    resets,
-                    span,
-                    recorded_at=observed,
-                )
-            )
+            if window is not None:
+                windows.append(window)
         if windows:
-            result.append((str(model_id), tuple(windows)))
-    return tuple(result)
+            result.append((model_id, tuple(windows)))
+    return tuple(result), tuple(errors)
 
 
 def _ag_buckets(body: Mapping[str, object]) -> tuple[Bucket, ...]:
@@ -425,7 +445,6 @@ def _read_codex(
         read,
         windows=_codex_windows(body),
         credits=_codex_credits(body),
-        model_signals=_model_signals(entry),
     )
 
 
@@ -568,6 +587,10 @@ def _item_from(raw: dict[str, object]) -> SourceQuota:
         windows=windows,
         credits=_cache_number(raw.get("credits")),
         model_signals=model_signals,
+        model_signal_errors=tuple(
+            _cache_text(name)
+            for name in _cache_list(raw.get("model_signal_errors", []))
+        ),
         buckets=buckets,
         balance=_cache_number(raw.get("balance")),
     )
@@ -616,17 +639,26 @@ def _refresh_source(
     client: GatewayClient | None,
     files: list[dict[str, object]] | None,
     now: int,
+    previous: SourceQuota,
 ) -> SourceQuota:
-    """读取一个来源；成功时是一份新的读数，失败时抛 `_SourceError`。"""
+    """账户读取失败时保留旧值。Codex 逐模型信号来自凭据清单，不依赖账户请求。"""
     read = SourceQuota(source.name, source.type, read_at=now)
-    if source.type == "openrouter":
-        return _read_openrouter(source, read)
-    if client is None or files is None:
-        raise _SourceError("management_error")
-    entry = _credential(files, source.type)
-    if source.type == "codex":
-        return _read_codex(client, entry, read)
-    return _read_antigravity(client, entry, read)
+    entry = None
+    try:
+        if source.type == "openrouter":
+            return _read_openrouter(source, read)
+        if client is None or files is None:
+            raise _SourceError("management_error")
+        entry = _credential(files, source.type)
+        if source.type == "antigravity":
+            return _read_antigravity(client, entry, read)
+        read = _read_codex(client, entry, read)
+    except _SourceError as failure:
+        read = replace(previous, failure=failure.kind, failed_at=now)
+    if source.type == "codex" and entry is not None:
+        signals, errors = _model_signals(entry)
+        return replace(read, model_signals=signals, model_signal_errors=errors)
+    return read
 
 
 def refresh(config: Config) -> QuotaSnapshot:
@@ -660,10 +692,7 @@ def refresh(config: Config) -> QuotaSnapshot:
                 if old is not None and old.source_type == source.type
                 else SourceQuota(source.name, source.type)
             )
-            try:
-                items[source.name] = _refresh_source(source, client, files, now)
-            except _SourceError as failure:
-                items[source.name] = replace(base, failure=failure.kind, failed_at=now)
+            items[source.name] = _refresh_source(source, client, files, now, base)
         snapshot = QuotaSnapshot(items, now)
         _write_cache(snapshot)
         return snapshot
